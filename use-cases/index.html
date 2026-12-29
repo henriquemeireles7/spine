@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en" data-preset="paper" data-theme="light" data-root="/spine/">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Use Cases — spine</title>
+<meta name="description" content="Opinionated, single-binary full-stack Blood framework composing web, SQLite WAL, auth, jobs, payments, UI, and workflows.">
+<link rel="canonical" href="https://henriquemeireles7.github.io/spine/use-cases/">
+<meta property="og:site_name" content="spine · getzenyOS">
+<meta property="og:title" content="Use Cases — spine">
+<meta property="og:description" content="Opinionated, single-binary full-stack Blood framework composing web, SQLite WAL, auth, jobs, payments, UI, and workflows.">
+<meta property="og:url" content="https://henriquemeireles7.github.io/spine/use-cases/">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Use Cases — spine">
+<meta name="twitter:description" content="Opinionated, single-binary full-stack Blood framework composing web, SQLite WAL, auth, jobs, payments, UI, and workflows.">
+<style>:root{
+  --bui-bg:#faf9f6;
+  --bui-surface:#ffffff;
+  --bui-surface-2:#f2efe9;
+  --bui-fg:#111214;
+  --bui-muted:#4b5563;
+  --bui-border:#d9d4c9;
+  --bui-accent:#9f1239;
+  --bui-accent-hover:#881337;
+  --bui-accent-fg:#ffffff;
+  --bui-accent-soft:#fff1f2;
+  --bui-ok:#166534;
+  --bui-ok-bg:#ecfdf5;
+  --bui-warn:#92400e;
+  --bui-warn-bg:#fffbeb;
+  --bui-err:#991b1b;
+  --bui-err-bg:#fef2f2;
+  --bui-code-bg:#14171f;
+  --bui-code-fg:#f1f5f9;
+  --bui-radius:10px;
+  --bui-shadow:0 1px 2px rgba(17,18,20,.05),0 6px 20px rgba(17,18,20,.04);
+  --bui-font:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+  --bui-mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+}
+html[data-theme="dark"]{
+  --bui-bg:#0c0e12;
+  --bui-surface:#141820;
+  --bui-surface-2:#1c222e;
+  --bui-fg:#f3f4f6;
+  --bui-muted:#9ca3af;
+  --bui-border:#2a3242;
+  --bui-accent:#fb7185;
+  --bui-accent-hover:#fda4af;
+  --bui-accent-fg:#0c0e12;
+  --bui-accent-soft:#2b141c;
+  --bui-ok:#4ade80;
+  --bui-ok-bg:#0f291e;
+  --bui-warn:#fbbf24;
+  --bui-warn-bg:#2a200b;
+  --bui-err:#f87171;
+  --bui-err-bg:#2c1416;
+  --bui-code-bg:#090b0f;
+  --bui-code-fg:#e2e8f0;
+  --bui-shadow:0 1px 3px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bui-bg);color:var(--bui-fg);font-family:var(--bui-font);line-height:1.6;min-height:100vh;display:flex;flex-direction:column}
+a{color:var(--bui-accent);text-underline-offset:3px}
+:focus-visible{outline:2px solid var(--bui-accent);outline-offset:2px;border-radius:4px}
+.bui-skip{position:absolute;left:-9999px;top:0}
+.bui-skip:focus{left:1rem;top:1rem;background:var(--bui-accent);color:var(--bui-accent-fg);padding:.55rem .85rem;border-radius:6px;z-index:100;text-decoration:none;font-weight:600}
+
+/* Navbar */
+.bui-navbar{position:sticky;top:0;z-index:40;background:var(--bui-surface);border-bottom:1px solid var(--bui-border)}
+.bui-navbar-inner{max-width:1160px;margin:0 auto;padding:.75rem 1.25rem;display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap}
+.bui-brand{display:inline-flex;align-items:center;gap:.5rem;font-weight:800;font-size:1.05rem;text-decoration:none;color:var(--bui-fg);letter-spacing:-.025em;white-space:nowrap}
+.bui-brand-dot{width:10px;height:10px;border-radius:3px;background:var(--bui-accent);display:inline-block}
+.bui-nav{display:flex;align-items:center;gap:.25rem;flex-wrap:wrap}
+.bui-nav-link{color:var(--bui-muted);text-decoration:none;font-size:.88rem;font-weight:500;padding:.35rem .55rem;border-radius:7px;white-space:nowrap}
+.bui-nav-link:hover,.bui-nav-link[aria-current="page"]{color:var(--bui-fg);background:var(--bui-surface-2)}
+.bui-nav-link[aria-current="page"]{font-weight:650}
+.bui-nav-actions{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
+
+/* Buttons & Badges */
+.bui-btn{display:inline-flex;align-items:center;justify-content:center;gap:.4rem;padding:.48rem .9rem;min-height:38px;border-radius:8px;font-weight:600;font-size:.88rem;text-decoration:none;border:1px solid var(--bui-border);cursor:pointer;background:var(--bui-surface);color:var(--bui-fg);font-family:inherit;transition:background .12s,border-color .12s}
+.bui-btn:hover{background:var(--bui-surface-2)}
+.bui-btn--primary{background:var(--bui-accent);color:var(--bui-accent-fg);border-color:var(--bui-accent)}
+.bui-btn--primary:hover{background:var(--bui-accent-hover);border-color:var(--bui-accent-hover)}
+.bui-btn--ghost{background:transparent;border-color:transparent}
+.bui-btn--ghost:hover{background:var(--bui-surface-2);border-color:var(--bui-border)}
+.bui-btn--sm{padding:.32rem .65rem;min-height:32px;font-size:.82rem}
+.bui-kbd{font-family:var(--bui-mono);font-size:.74rem;padding:.1rem .35rem;border:1px solid var(--bui-border);border-radius:5px;background:var(--bui-surface-2);color:var(--bui-muted)}
+.bui-badge{display:inline-flex;align-items:center;gap:.3rem;font-family:var(--bui-mono);font-size:.75rem;font-weight:600;padding:.2rem .55rem;border-radius:999px;border:1px solid var(--bui-border);background:var(--bui-surface-2);color:var(--bui-fg)}
+.bui-badge--ok{background:var(--bui-ok-bg);color:var(--bui-ok);border-color:currentColor}
+.bui-badge--warn{background:var(--bui-warn-bg);color:var(--bui-warn);border-color:currentColor}
+.bui-badge--err{background:var(--bui-err-bg);color:var(--bui-err);border-color:currentColor}
+.bui-badge--accent{background:var(--bui-accent-soft);color:var(--bui-accent);border-color:var(--bui-accent)}
+
+/* Main layout */
+.bui-main{max-width:1160px;width:100%;margin:0 auto;padding:2rem 1.25rem 4rem;flex:1}
+.bui-hero{padding:1.75rem 0 2rem;border-bottom:1px solid var(--bui-border);margin-bottom:2rem}
+.bui-kicker{display:inline-flex;align-items:center;gap:.45rem;font-family:var(--bui-mono);font-size:.76rem;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--bui-accent);margin-bottom:.65rem;flex-wrap:wrap}
+h1{font-size:clamp(1.95rem,4vw,2.9rem);line-height:1.12;letter-spacing:-.035em;margin:.2rem 0 .8rem}
+h2{font-size:clamp(1.35rem,2.4vw,1.7rem);letter-spacing:-.025em;margin:2.2rem 0 .85rem}
+h3{font-size:1.05rem;letter-spacing:-.015em;margin:0 0 .45rem}
+.bui-lead{font-size:1.08rem;color:var(--bui-muted);max-width:68ch;margin:0 0 1.4rem}
+.bui-actions{display:flex;gap:.65rem;flex-wrap:wrap;align-items:center}
+.bui-meta-row{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:1.1rem}
+
+/* Grids & Cards */
+.bui-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem;margin:1.25rem 0 2rem}
+.bui-grid--2{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:1.1rem;margin:1.25rem 0 2rem}
+.bui-card{background:var(--bui-surface);border:1px solid var(--bui-border);border-radius:var(--bui-radius);padding:1.25rem;box-shadow:var(--bui-shadow)}
+.bui-card p{margin:0;color:var(--bui-muted);font-size:.94rem}
+.bui-card p+p{margin-top:.55rem}
+.bui-card ul{margin:.55rem 0 0;padding-left:1.15rem;color:var(--bui-muted);font-size:.93rem}
+.bui-card li+li{margin-top:.35rem}
+
+/* Code blocks with copy */
+.bui-code-wrap{position:relative;margin:.85rem 0 1.25rem}
+.bui-code{margin:0;background:var(--bui-code-bg);color:var(--bui-code-fg);border:1px solid var(--bui-border);border-radius:var(--bui-radius);padding:1rem 1.15rem;padding-right:4.8rem;overflow-x:auto;font-family:var(--bui-mono);font-size:.84rem;line-height:1.55;tab-size:2;white-space:pre}
+.bui-copy-btn{position:absolute;top:.55rem;right:.55rem;font-family:var(--bui-mono);font-size:.74rem;font-weight:600;padding:.25rem .55rem;border-radius:6px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:#f8fafc;cursor:pointer}
+.bui-copy-btn:hover{background:rgba(255,255,255,.18)}
+code{font-family:var(--bui-mono);font-size:.88em;background:var(--bui-surface-2);padding:.1rem .32rem;border-radius:4px}
+pre code{background:transparent;padding:0;font-size:inherit}
+
+/* Tables (Comparison) */
+.bui-table-wrap{overflow-x:auto;border:1px solid var(--bui-border);border-radius:var(--bui-radius);background:var(--bui-surface);margin:1.25rem 0 2rem}
+.bui-table{width:100%;border-collapse:collapse;font-size:.92rem;min-width:580px}
+.bui-table th,.bui-table td{padding:.8rem 1rem;text-align:left;border-bottom:1px solid var(--bui-border);vertical-align:top}
+.bui-table th{background:var(--bui-surface-2);font-weight:700;font-size:.84rem;text-transform:uppercase;letter-spacing:.04em;color:var(--bui-muted)}
+.bui-table tr:last-child td{border-bottom:none}
+.bui-table td:first-child{font-weight:650;color:var(--bui-fg);width:20%}
+.bui-table td.bui-col-ours{background:var(--bui-accent-soft);color:var(--bui-fg);font-weight:500}
+
+/* Playground Studio */
+.pg-shell{background:var(--bui-surface);border:1px solid var(--bui-border);border-radius:12px;overflow:hidden;box-shadow:var(--bui-shadow);margin:1.25rem 0 2rem}
+.pg-header{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;padding:.85rem 1.1rem;background:var(--bui-surface-2);border-bottom:1px solid var(--bui-border)}
+.pg-title{font-weight:700;font-size:.95rem;display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
+.pg-body{padding:1.15rem}
+.pg-split{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:1rem}
+.pg-toolbar{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin:.75rem 0}
+.pg-textarea,.pg-input,.pg-select{width:100%;font-family:var(--bui-mono);font-size:.84rem;line-height:1.5;padding:.75rem .9rem;border:1px solid var(--bui-border);border-radius:8px;background:var(--bui-bg);color:var(--bui-fg)}
+.pg-textarea{min-height:175px;resize:vertical}
+.pg-input,.pg-select{font-family:var(--bui-font);font-size:.9rem;min-height:38px}
+.pg-output{background:var(--bui-code-bg);color:var(--bui-code-fg);border-radius:8px;padding:.9rem 1rem;font-family:var(--bui-mono);font-size:.82rem;line-height:1.55;overflow-x:auto;white-space:pre-wrap;min-height:110px}
+.pg-tabs{display:flex;gap:.35rem;flex-wrap:wrap;border-bottom:1px solid var(--bui-border);padding-bottom:.65rem;margin-bottom:1rem}
+.pg-tab{padding:.4rem .8rem;border-radius:7px;border:1px solid var(--bui-border);background:var(--bui-bg);color:var(--bui-muted);font-weight:600;font-size:.85rem;cursor:pointer}
+.pg-tab[aria-selected="true"],.pg-tab.is-active{background:var(--bui-accent);color:var(--bui-accent-fg);border-color:var(--bui-accent)}
+.pg-kanban{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:.65rem}
+.pg-col{background:var(--bui-bg);border:1px solid var(--bui-border);border-radius:8px;padding:.6rem;min-height:130px}
+.pg-col-head{font-family:var(--bui-mono);font-size:.74rem;font-weight:700;text-transform:uppercase;color:var(--bui-muted);margin-bottom:.5rem;display:flex;justify-content:space-between}
+.pg-card{background:var(--bui-surface);border:1px solid var(--bui-border);border-radius:7px;padding:.55rem;margin-bottom:.5rem;font-size:.82rem}
+.pg-card-acts{display:flex;gap:.25rem;margin-top:.4rem}
+.pg-pill-list{display:flex;flex-wrap:wrap;gap:.45rem;margin:.6rem 0}
+.pg-check{display:inline-flex;align-items:center;gap:.35rem;padding:.32rem .6rem;border-radius:7px;border:1px solid var(--bui-border);background:var(--bui-bg);font-size:.83rem;font-family:var(--bui-mono);cursor:pointer;user-select:none}
+.pg-check input{accent-color:var(--bui-accent)}
+.pg-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:.5rem;max-height:240px;overflow-y:auto;padding:.25rem 0}
+.pg-list-item{padding:.55rem .7rem;border:1px solid var(--bui-border);border-radius:7px;background:var(--bui-bg);font-size:.83rem}
+.pg-timeline{display:flex;flex-direction:column;gap:.5rem;margin-top:.75rem}
+.pg-track{display:grid;grid-template-columns:84px 1fr;gap:.6rem;align-items:center}
+.pg-track-label{font-family:var(--bui-mono);font-size:.76rem;font-weight:700;color:var(--bui-muted)}
+.pg-track-bar{position:relative;height:28px;background:var(--bui-surface-2);border:1px solid var(--bui-border);border-radius:6px;overflow:hidden}
+.pg-clip{position:absolute;top:2px;bottom:2px;border-radius:4px;background:var(--bui-accent);color:var(--bui-accent-fg);font-family:var(--bui-mono);font-size:.7rem;font-weight:600;padding:0 .35rem;display:flex;align-items:center;overflow:hidden;white-space:nowrap}
+.pg-step-row{display:flex;gap:.45rem;flex-wrap:wrap;margin-bottom:.9rem}
+.pg-meter{height:12px;border-radius:999px;background:var(--bui-surface-2);border:1px solid var(--bui-border);overflow:hidden;margin:.45rem 0}
+.pg-meter-fill{height:100%;background:var(--bui-accent);transition:width .15s}
+
+/* Search Modal & Docs Inline Search */
+.bui-search-modal{position:fixed;inset:0;z-index:100;background:rgba(12,14,18,.62);display:none;align-items:flex-start;justify-content:center;padding:8vh 1rem 1rem}
+.bui-search-modal[data-open="true"]{display:flex}
+.bui-search-dialog{width:100%;max-width:640px;background:var(--bui-surface);border:1px solid var(--bui-border);border-radius:12px;box-shadow:0 24px 60px rgba(0,0,0,.35);overflow:hidden}
+.bui-search-head{display:flex;align-items:center;gap:.5rem;padding:.75rem .9rem;border-bottom:1px solid var(--bui-border)}
+.bui-search-head input{flex:1;border:none;background:transparent;color:var(--bui-fg);font-size:1rem;outline:none;font-family:inherit}
+.bui-search-results{max-height:56vh;overflow-y:auto;padding:.5rem}
+.bui-search-item{display:block;padding:.65rem .75rem;border-radius:8px;text-decoration:none;color:var(--bui-fg)}
+.bui-search-item:hover,.bui-search-item[aria-selected="true"]{background:var(--bui-surface-2)}
+.bui-search-item-title{font-weight:650;font-size:.93rem;display:flex;align-items:center;gap:.45rem;justify-content:space-between}
+.bui-search-item-snip{font-size:.83rem;color:var(--bui-muted);margin-top:.2rem}
+.bui-search-empty{padding:1.25rem;text-align:center;color:var(--bui-muted);font-size:.9rem}
+
+/* Footer */
+.bui-footer{border-top:1px solid var(--bui-border);padding:1.75rem 1.25rem;color:var(--bui-muted);font-size:.86rem;background:var(--bui-surface)}
+.bui-footer-inner{max-width:1160px;margin:0 auto;display:flex;justify-content:space-between;flex-wrap:wrap;gap:1rem;align-items:center}
+.bui-footer-links{display:flex;gap:.9rem;flex-wrap:wrap}
+.bui-footer-links a{color:var(--bui-muted);text-decoration:none}
+.bui-footer-links a:hover{color:var(--bui-fg);text-decoration:underline}
+
+/* Responsive 390px mobile hardening */
+@media (max-width:640px){
+  .bui-navbar-inner{padding:.65rem .85rem}
+  .bui-main{padding:1.35rem .85rem 3rem}
+  .bui-nav{gap:.15rem}
+  .bui-nav-link{font-size:.82rem;padding:.3rem .42rem}
+  .pg-split{grid-template-columns:1fr}
+  .pg-track{grid-template-columns:68px 1fr}
+  .bui-code{font-size:.79rem;padding:.85rem;padding-right:4.3rem}
+}</style>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"spine","applicationCategory":"DeveloperApplication","operatingSystem":"Linux, macOS","isAccessibleForFree":true,"license":"https://www.apache.org/licenses/LICENSE-2.0","url":"https://henriquemeireles7.github.io/spine/use-cases/","codeRepository":"https://github.com/henriquemeireles7/spine","description":"Opinionated, single-binary full-stack Blood framework composing web, SQLite WAL, auth, jobs, payments, UI, and workflows."}</script>
+</head>
+<body>
+<a class="bui-skip" href="#main-content">Skip to content</a>
+<header class="bui-navbar">
+  <div class="bui-navbar-inner">
+    <a class="bui-brand" href="/spine/"><span class="bui-brand-dot" aria-hidden="true"></span>spine</a>
+    <nav id="site-nav-menu" class="bui-nav" aria-label="Primary"><a class="bui-nav-link" href="/spine/features/">Features</a><a class="bui-nav-link" href="/spine/playground/">Playground</a><a class="bui-nav-link" href="/spine/compare/">Compare</a><a class="bui-nav-link" href="/spine/use-cases/" aria-current="page">Use Cases</a><a class="bui-nav-link" href="/spine/materials/">Materials</a><a class="bui-nav-link" href="/spine/docs/">Docs</a><a class="bui-nav-link" href="https://github.com/henriquemeireles7/spine" rel="noopener noreferrer">Self-Host / GitHub</a><a class="bui-nav-link" href="/spine/#cloud">Cloud</a></nav>
+    <div class="bui-nav-actions">
+      <button type="button" class="bui-btn bui-btn--sm" data-search-open aria-label="Search docs">Search <span class="bui-kbd">/</span></button>
+      <button type="button" class="bui-btn bui-btn--ghost bui-btn--sm" data-bui-theme-toggle aria-pressed="false">Dark</button>
+    </div>
+  </div>
+</header>
+<main id="main-content" class="bui-main">
+<section class="bui-hero"><span class="bui-kicker">Use Cases</span><h1>Where spine Fits</h1><p class="bui-lead">Built for fast, deterministic execution across personal machines, self-hosted servers, and autonomous fleets.</p></section>
+<div class="bui-grid"><article class="bui-card"><h3>Blood &amp; Spine Builders</h3><p>Import spine into any Spine or standalone Blood project instead of rebuilding Layer 3 plumbing.</p></article>
+<article class="bui-card"><h3>Open-Source Maintainers</h3><p>Audit, fork, and ship under permissive Apache-2.0 licensing with automated clot checks and zero telemetry.</p></article>
+<article class="bui-card"><h3>Self-Hosted Engineering Fleets</h3><p>Run predictable native binaries with bounded RAM, explicit capabilities, and zero SaaS lock-in.</p></article></div>
+</main>
+<footer class="bui-footer">
+  <div class="bui-footer-inner">
+    <span><strong>spine</strong> · getzenyOS Layer 3 · Apache-2.0 · Zero telemetry</span>
+    <div class="bui-footer-links">
+      <a href="/spine/playground/">Playground</a>
+      <a href="/spine/compare/">Compare</a>
+      <a href="/spine/docs/">Docs</a>
+      <a href="/spine/llms.txt">llms.txt</a>
+      <a href="/spine/llms-full.txt">llms-full.txt</a>
+      <a href="https://github.com/henriquemeireles7/spine" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>
+<div id="bui-search-modal" class="bui-search-modal" data-open="false" role="dialog" aria-modal="true" aria-label="Search documentation">
+  <div class="bui-search-dialog">
+    <div class="bui-search-head">
+      <input id="bui-search-input" type="search" placeholder="Search spine docs, commands, examples, FAQs..." aria-label="Search docs">
+      <button type="button" class="bui-btn bui-btn--sm bui-btn--ghost" data-search-close>Esc</button>
+    </div>
+    <div id="bui-search-results" class="bui-search-results" aria-live="polite"></div>
+  </div>
+</div>
+<script>(function(){
+  var root = document.documentElement;
+  var themeKey = "bui-theme";
+  var saved = null;
+  try { saved = localStorage.getItem(themeKey); } catch(err) { root.dataset.themeStorage = err ? "disabled" : "ok"; }
+  if (saved === "dark" || saved === "light") {
+    root.setAttribute("data-theme", saved);
+  }
+  function syncThemeButtons() {
+    var dark = root.getAttribute("data-theme") === "dark";
+    document.querySelectorAll("[data-bui-theme-toggle]").forEach(function(btn){
+      btn.setAttribute("aria-pressed", dark ? "true" : "false");
+      btn.textContent = dark ? "Light" : "Dark";
+    });
+  }
+  syncThemeButtons();
+
+  // Copy-to-clipboard for code blocks and custom copy targets
+  function copyText(text, btn) {
+    var done = function(){
+      var prev = btn.getAttribute("data-orig") || btn.textContent;
+      btn.setAttribute("data-orig", prev);
+      btn.textContent = "Copied";
+      setTimeout(function(){ btn.textContent = prev; }, 1400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function(){ fallbackCopy(text); done(); });
+    } else {
+      fallbackCopy(text);
+      done();
+    }
+  }
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch(err) { root.dataset.copyFallback = err ? "unavailable" : "ok"; }
+    document.body.removeChild(ta);
+  }
+
+  document.addEventListener("click", function(e){
+    var target = e.target;
+    if (!target || !target.closest) return;
+
+    var themeBtn = target.closest("[data-bui-theme-toggle]");
+    if (themeBtn) {
+      var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try { localStorage.setItem(themeKey, next); } catch(err) { root.dataset.themeStorage = err ? "disabled" : "ok"; }
+      syncThemeButtons();
+      return;
+    }
+
+    var copyBtn = target.closest("[data-bui-copy]");
+    if (copyBtn) {
+      var sel = copyBtn.getAttribute("data-bui-copy");
+      var text = "";
+      if (sel === "prev-code") {
+        var wrap = copyBtn.closest(".bui-code-wrap");
+        var pre = wrap && wrap.querySelector("pre");
+        text = pre ? pre.textContent || "" : "";
+      } else if (sel && sel.charAt(0) === "#") {
+        var el = document.querySelector(sel);
+        text = el ? (el.value !== undefined ? el.value : el.textContent || "") : "";
+      } else {
+        text = copyBtn.getAttribute("data-copy-text") || "";
+      }
+      copyText(text.trim(), copyBtn);
+      return;
+    }
+
+    if (target.closest("[data-search-open]")) {
+      openSearch();
+      return;
+    }
+    if (target.closest("[data-search-close]") || target.id === "bui-search-modal") {
+      closeSearch();
+    }
+  });
+
+  // Client-side instant search (/search.json via data-root relative prefix)
+  var searchCache = null;
+  var basePrefix = root.getAttribute("data-root") || "./";
+  function resolveHref(relHref) {
+    if (/^https?:\/\//.test(relHref)) return relHref;
+    var clean = relHref.replace(/^\.?\//, "");
+    return basePrefix + clean;
+  }
+  function loadIndex(cb) {
+    if (searchCache) return cb(searchCache);
+    fetch(basePrefix + "search.json")
+      .then(function(r){ return r.ok ? r.json() : []; })
+      .then(function(data){ searchCache = Array.isArray(data) ? data : []; cb(searchCache); })
+      .catch(function(){ searchCache = []; cb(searchCache); });
+  }
+  function scoreItems(items, query) {
+    var q = (query || "").trim().toLowerCase();
+    if (!q) return items.slice(0, 10);
+    var terms = q.split(/\s+/).filter(Boolean);
+    var scored = [];
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      var hay = (it.title + " " + it.kind + " " + it.snippet + " " + (it.keywords || "")).toLowerCase();
+      var s = 0;
+      for (var t = 0; t < terms.length; t++) {
+        if (hay.indexOf(terms[t]) === -1) { s = -1; break; }
+        if (it.title.toLowerCase().indexOf(terms[t]) !== -1) s += 5;
+        else s += 2;
+      }
+      if (s > 0) scored.push({ item: it, score: s });
+    }
+    scored.sort(function(a,b){ return b.score - a.score; });
+    return scored.slice(0, 12).map(function(x){ return x.item; });
+  }
+  function renderSearchList(container, items, query) {
+    var hits = scoreItems(items, query);
+    if (!hits.length) {
+      container.innerHTML = '<div class="bui-search-empty">No matching docs, commands, or FAQs found.</div>';
+      return;
+    }
+    container.innerHTML = hits.map(function(it){
+      return '<a class="bui-search-item" href="' + resolveHref(it.href) + '">' +
+        '<div class="bui-search-item-title"><span>' + esc(it.title) + '</span><span class="bui-badge">' + esc(it.kind) + '</span></div>' +
+        '<div class="bui-search-item-snip">' + esc(it.snippet) + '</div></a>';
+    }).join("");
+  }
+  function esc(s) {
+    return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  }
+
+  var modal = document.getElementById("bui-search-modal");
+  var modalInput = document.getElementById("bui-search-input");
+  var modalResults = document.getElementById("bui-search-results");
+  function openSearch() {
+    if (!modal || !modalInput || !modalResults) return;
+    modal.setAttribute("data-open", "true");
+    modalInput.value = "";
+    modalInput.focus();
+    loadIndex(function(items){ renderSearchList(modalResults, items, ""); });
+  }
+  function closeSearch() {
+    if (!modal) return;
+    modal.setAttribute("data-open", "false");
+  }
+  if (modalInput && modalResults) {
+    modalInput.addEventListener("input", function(){
+      loadIndex(function(items){ renderSearchList(modalResults, items, modalInput.value); });
+    });
+  }
+
+  // Inline /docs/ search box
+  var docsInput = document.getElementById("docs-inline-search");
+  var docsResults = document.getElementById("docs-inline-results");
+  if (docsInput && docsResults) {
+    loadIndex(function(items){ renderSearchList(docsResults, items, ""); });
+    docsInput.addEventListener("input", function(){
+      loadIndex(function(items){ renderSearchList(docsResults, items, docsInput.value); });
+    });
+  }
+
+  document.addEventListener("keydown", function(e){
+    var tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : "";
+    var typing = tag === "input" || tag === "textarea" || tag === "select" || (e.target && e.target.isContentEditable);
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openSearch();
+    } else if (e.key === "/" && !typing) {
+      e.preventDefault();
+      if (docsInput) docsInput.focus();
+      else openSearch();
+    } else if (e.key === "Escape") {
+      closeSearch();
+    }
+  });
+})();</script>
+</body>
+</html>

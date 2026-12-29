@@ -1,0 +1,138 @@
+[
+  {
+    "id": "page-home",
+    "title": "spine Overview",
+    "kind": "Page",
+    "href": "./",
+    "snippet": "Opinionated, single-binary full-stack Blood framework composing web, SQLite WAL, auth, jobs, payments, UI, and workflows.",
+    "keywords": "spine infra Apache-2.0 home overview"
+  },
+  {
+    "id": "page-playground",
+    "title": "spine Interactive Playground",
+    "kind": "Playground",
+    "href": "playground/",
+    "snippet": "Zero-install browser playground to test spine workflows live with zero network calls.",
+    "keywords": "playground interactive demo try browser live"
+  },
+  {
+    "id": "page-compare",
+    "title": "spine vs Rails & Next.js",
+    "kind": "Page",
+    "href": "compare/",
+    "snippet": "Contract-first, single-binary full-stack Blood framework (6 opt-in profiles) vs Ruby monoliths and Node/React meta-frameworks.",
+    "keywords": "compare vs alternatives tradeoffs Ruby on Rails Next.js"
+  },
+  {
+    "id": "page-features",
+    "title": "spine Features",
+    "kind": "Page",
+    "href": "features/",
+    "snippet": "6 Opt-In Profiles, Zero Unused Bloat · Deterministic 8-Target Contract Codegen · Rails-Grade Batteries in One Binary · Fail-Closed Money & Native macOS Shell",
+    "keywords": "features capabilities layer"
+  },
+  {
+    "id": "page-use-cases",
+    "title": "spine Use Cases",
+    "kind": "Page",
+    "href": "use-cases/",
+    "snippet": "Blood & Spine Builders · Open-Source Maintainers · Self-Hosted Engineering Fleets",
+    "keywords": "use cases audience workflows"
+  },
+  {
+    "id": "page-materials",
+    "title": "spine Materials & Specs",
+    "kind": "Page",
+    "href": "materials/",
+    "snippet": "spine Quickstart & Source README · Agent Context (/llms.txt & /llms-full.txt) · Honest Comparison & Trade-Offs",
+    "keywords": "materials specs llms architecture"
+  },
+  {
+    "id": "page-docs",
+    "title": "spine Documentation & Quickstart",
+    "kind": "Page",
+    "href": "docs/",
+    "snippet": "Install, build, verify, and run spine locally.",
+    "keywords": "docs quickstart install readme cli"
+  },
+  {
+    "id": "page-llms",
+    "title": "Agent Context (/llms.txt)",
+    "kind": "Page",
+    "href": "llms.txt",
+    "snippet": "Concise machine-readable index for AI coding agents consuming spine.",
+    "keywords": "llms.txt ai agent skill context mcp"
+  },
+  {
+    "id": "cmd-0",
+    "title": "Quickstart Command",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "# Option A: Run the included starter-app in <30 seconds | mkdir -p build && blood build starter_app.main -o build/starter-app",
+    "keywords": "# Option A: Run the included starter-app in <30 seconds\nmkdir -p build && blood build starter_app.main -o build/starter-app\n./build/starter-app doctor\n./build/starter-app serve --host 127.0.0.1 --port 8080 --db \"$(mktemp -d)/starter.db\"\n\n# Option B: Build the `spine` CLI and scaffold + verify a new 5-tier DAG app\nmkdir -p build && blood build spine.cli.main -o build/spine\n./build/spine new acme-app --name \"Acme App\" --profile saas --out /tmp/acme-app\n./build/spine gen /tmp/acme-app --dry-run --json\n./build/spine doctor /tmp/acme-app --json\n./build/spine verify /tmp/acme-app --json cli shell command"
+  },
+  {
+    "id": "ex-0",
+    "title": "6 Opt-In Profiles, Zero Unused Bloat",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Scaffold site, tool, desktop, saas, ai, or media apps in seconds and pull only the modules you need.",
+    "keywords": "6 Opt-In Profiles, Zero Unused Bloat Scaffold site, tool, desktop, saas, ai, or media apps in seconds and pull only the modules you need."
+  },
+  {
+    "id": "ex-1",
+    "title": "Deterministic 8-Target Contract Codegen",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Define your app once in app.contract.json and generate routes, schemas, MCP tools, tests, and AGENT-MAP.json with drift checks.",
+    "keywords": "Deterministic 8-Target Contract Codegen Define your app once in app.contract.json and generate routes, schemas, MCP tools, tests, and AGENT-MAP.json with drift checks."
+  },
+  {
+    "id": "ex-2",
+    "title": "Rails-Grade Batteries in One Binary",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Composes bloodkit, bloodui, bloodflows, openvein, hollyblood, and bloodserver over embedded SQLite WAL.",
+    "keywords": "Rails-Grade Batteries in One Binary Composes bloodkit, bloodui, bloodflows, openvein, hollyblood, and bloodserver over embedded SQLite WAL."
+  },
+  {
+    "id": "ex-3",
+    "title": "Fail-Closed Money & Native macOS Shell",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Constant-time founder approval tokens, safe test-mode payments, wide-event OTel, and zero-Electron macOS .app bundling.",
+    "keywords": "Fail-Closed Money & Native macOS Shell Constant-time founder approval tokens, safe test-mode payments, wide-event OTel, and zero-Electron macOS .app bundling."
+  },
+  {
+    "id": "faq-0",
+    "title": "Is spine free and open-source?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Yes. spine is released under Apache-2.0 at github.com/henriquemeireles7/spine with 100% of core functionality available for local and self-hosted use.",
+    "keywords": "Is spine free and open-source? Yes. spine is released under Apache-2.0 at github.com/henriquemeireles7/spine with 100% of core functionality available for local and self-hosted use. faq help"
+  },
+  {
+    "id": "faq-1",
+    "title": "Does spine collect telemetry or require an account?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "No. spine ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in.",
+    "keywords": "Does spine collect telemetry or require an account? No. spine ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in. faq help"
+  },
+  {
+    "id": "faq-2",
+    "title": "What is the status of optional managed Cloud (spine.getzeny.app)?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Self-hosting from GitHub is the primary supported path today. Optional managed hosting on spine.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core.",
+    "keywords": "What is the status of optional managed Cloud (spine.getzeny.app)? Self-hosting from GitHub is the primary supported path today. Optional managed hosting on spine.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core. faq help"
+  },
+  {
+    "id": "faq-3",
+    "title": "How do AI coding agents learn spine?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/spine/SKILL.md in the repository.",
+    "keywords": "How do AI coding agents learn spine? Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/spine/SKILL.md in the repository. faq help"
+  }
+]

@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://henriquemeireles7.github.io/spine/sitemap.xml

@@ -1,0 +1,35 @@
+# spine
+
+> Opinionated, single-binary full-stack Blood framework composing web, SQLite WAL, auth, jobs, payments, UI, and workflows.
+
+- Kind: infra (Layer 3)
+- License: Apache-2.0
+- Stage: core
+- Repository: https://github.com/henriquemeireles7/spine
+- Website: https://henriquemeireles7.github.io/spine/
+- Telemetry: none (local-first, fail-closed defaults)
+
+## Documentation & Machine-Readable Endpoints
+
+- [Full Agent Context (README + SKILL)](https://henriquemeireles7.github.io/spine/llms-full.txt): Complete single-file context for coding agents.
+- [Docs & Quickstart](https://henriquemeireles7.github.io/spine/docs/): Build commands, local verification, and FAQs.
+- [Interactive Playground](https://henriquemeireles7.github.io/spine/playground/): Zero-install browser simulator.
+- [Honest Comparison](https://henriquemeireles7.github.io/spine/compare/): Side-by-side matrix and explicit trade-offs.
+- [Search Index JSON](https://henriquemeireles7.github.io/spine/search.json): Structured page, command, and FAQ index.
+- [Repository Agent Skill](https://github.com/henriquemeireles7/spine/blob/main/skills/spine/SKILL.md): Canonical read-only-first workflow.
+
+## Quickstart
+
+```sh
+# Option A: Run the included starter-app in <30 seconds
+mkdir -p build && blood build starter_app.main -o build/starter-app
+./build/starter-app doctor
+./build/starter-app serve --host 127.0.0.1 --port 8080 --db "$(mktemp -d)/starter.db"
+
+# Option B: Build the `spine` CLI and scaffold + verify a new 5-tier DAG app
+mkdir -p build && blood build spine.cli.main -o build/spine
+./build/spine new acme-app --name "Acme App" --profile saas --out /tmp/acme-app
+./build/spine gen /tmp/acme-app --dry-run --json
+./build/spine doctor /tmp/acme-app --json
+./build/spine verify /tmp/acme-app --json
+```
