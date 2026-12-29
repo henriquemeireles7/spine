@@ -1,0 +1,285 @@
+namespace getzeny.web_core
+
+// ---------------------------------------------------------------------------
+// Phase 1 (Hono): Strict IPv4 Bind, RFC 9110 Conditional GET, Body Fields,
+// status_reason, readyz_deps_response, and Framing Re-exports Tests
+// ---------------------------------------------------------------------------
+
+test "cl-4ddf: redirect and client errors keep their reason phrase on the wire" {
+    assert encode_http_response(json_response(303u16, "{}")).starts_with("HTTP/1.1 303 See Other\r\n")
+    assert encode_http_response(json_response(402u16, "{}")).starts_with("HTTP/1.1 402 Payment Required\r\n")
+    assert encode_http_response(json_response(410u16, "{}")).starts_with("HTTP/1.1 410 Gone\r\n")
+    assert encode_http_response(json_response(415u16, "{}")).starts_with("HTTP/1.1 415 Unsupported Media Type\r\n")
+}
+
+test "cl-ffb0 bug-back: parse_ipv4 fails closed on trailing newline and parse_ipv4_strict rejects malformed inputs" {
+    let loopback = 0x7f00_0001u32
+
+    // Bug-back: "0.0.0.0\n" MUST NOT trim and bind all interfaces (0.0.0.0)
+    assert parse_ipv4("0.0.0.0\n").addr == loopback
+    assert parse_ipv4("0.0.0.0\r\n").addr == loopback
+    assert parse_ipv4(" 0.0.0.0").addr == loopback
+    assert parse_ipv4("0.0.0.0 ").addr == loopback
+    assert parse_ipv4("0.0.0.0\0").addr == loopback
+
+    // Exact canonical hosts still bind as expected
+    assert parse_ipv4("0.0.0.0").addr == 0u32
+    assert parse_ipv4("127.0.0.1").addr == loopback
+    assert parse_ipv4("localhost").addr == loopback
+    assert parse_ipv4("").addr == loopback
+    assert parse_ipv4("10.0.0.5").addr == 0x0a00_0005u32
+
+    // Strict Option parser checks
+    assert parse_ipv4_strict("0.0.0.0") == .Some(std.sys.Ipv4Addr { addr: 0u32 })
+    assert parse_ipv4_strict("127.0.0.1") == .Some(std.sys.Ipv4Addr { addr: loopback })
+    assert parse_ipv4_strict("255.255.255.255") == .Some(std.sys.Ipv4Addr { addr: 0xffff_ffffu32 })
+    assert parse_ipv4_strict("10.0.0.5") == .Some(std.sys.Ipv4Addr { addr: 0x0a00_0005u32 })
+
+    assert parse_ipv4_strict("").is_none()
+    assert parse_ipv4_strict("0.0.0.0\n").is_none()
+    assert parse_ipv4_strict("0.0.0.0\r").is_none()
+    assert parse_ipv4_strict("0.0.0.0\0").is_none()
+    assert parse_ipv4_strict(" 127.0.0.1").is_none()
+    assert parse_ipv4_strict("127.0.0.1 ").is_none()
+    assert parse_ipv4_strict("1. 2.3.4").is_none()
+    assert parse_ipv4_strict("010.0.0.1").is_none()
+    assert parse_ipv4_strict("10.00.0.1").is_none()
+    assert parse_ipv4_strict("256.0.0.1").is_none()
+    assert parse_ipv4_strict("1.2.3").is_none()
+    assert parse_ipv4_strict("1.2.3.4.5").is_none()
+    assert parse_ipv4_strict("localhost").is_none()
+}
+
+test "cl-ffb0 bug-back: bind_tcp_listener fails closed to loopback on 0.0.0.0 with trailing newline" {
+    provide { std.sys.Host } {
+        let (fd, port) = bind_tcp_listener("0.0.0.0\n", 0u16)?
+        defer std.sys.Net.close_quiet(move fd)
+        assert port > 0u16
+        let client = std.sys.Net.connect(
+            std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port },
+            .None,
+        )?
+        std.sys.Net.close_quiet(move client)
+    }
+}
+
+test "cl-6ddf and cl-c5fd: weak_etag strong_etag if_none_match_matches and 304 responses" {
+    let payload = std.bytes.of_str("hello bloodspine conditional get")
+    let digest_hex = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+    let prefix16 = digest_hex[0u64..16u64]
+
+    let wetag = weak_etag(payload.view_of())
+    let setag = strong_etag(payload.view_of())
+    assert wetag == "W/\"${payload.len()}-${prefix16}\""
+    assert setag == "\"${payload.len()}-${prefix16}\""
+
+    // RFC 9110 §13.1.2 weak comparison
+    assert if_none_match_matches(wetag, wetag)
+    assert if_none_match_matches(setag, setag)
+    assert if_none_match_matches(wetag, setag)
+    assert if_none_match_matches(setag, wetag)
+    assert if_none_match_matches("*", wetag)
+    assert if_none_match_matches(" * ", setag)
+    assert if_none_match_matches("\"other\", W/\"nope\", ${wetag}", setag)
+    assert if_none_match_matches("\"a,b\", \"c\"", "\"a,b\"")
+    assert !if_none_match_matches("\"a,b\"", "\"b\"")
+    assert !if_none_match_matches("\"*\"", setag)
+    assert if_none_match_matches("\"*\"", "\"*\"")
+    assert !if_none_match_matches("*invalid", setag)
+    assert !if_none_match_matches("w/\"${payload.len()}-${prefix16}\"", setag)
+    assert !if_none_match_matches("", setag)
+    assert !if_none_match_matches("*", "")
+    assert !if_none_match_matches("${setag}\r\nX-Injected: 1", setag)
+    assert !if_none_match_matches("\"unclosed", "\"unclosed\"")
+    assert !if_none_match_matches("${setag} trailing", setag)
+    assert if_none_match_matches("\"bad\" trailing, ${setag}", wetag)
+
+    // if_none_match on HttpRequest (case-insensitive header name)
+    let req_hit = HttpRequest {
+        method: "GET",
+        path: "/assets/app.js",
+        query: "",
+        headers: [HttpHeader { name: "If-None-Match", value: "\"old\", ${wetag}" }],
+    }
+    let req_miss = HttpRequest {
+        method: "GET",
+        path: "/assets/app.js",
+        query: "",
+        headers: [HttpHeader { name: "if-none-match", value: "\"different\"" }],
+    }
+    assert if_none_match(req_hit, setag)
+    assert !if_none_match(req_miss, setag)
+
+    // not_modified_response + CR/LF safety
+    let r304 = not_modified_response(wetag, "public, max-age=3600")
+    assert r304.status == 304u16
+    assert r304.status_text == "Not Modified"
+    assert r304.body.is_empty()
+    assert r304.body_bytes.is_empty()
+    let w304 = encode_http_response(r304)
+    assert w304.starts_with("HTTP/1.1 304 Not Modified\r\n")
+    assert w304.contains("ETag: ${wetag}\r\n")
+    assert w304.contains("Cache-Control: public, max-age=3600\r\n")
+    assert !w304.contains("Content-Length:")
+    assert !w304.contains("Content-Type:")
+
+    let r304_evil = not_modified_response("\"ok\"\r\nX-Injected: 1", "public\r\nX-Bad: 2")
+    let w304_evil = encode_http_response(r304_evil)
+    assert !w304_evil.contains("X-Injected")
+    assert !w304_evil.contains("X-Bad")
+    assert !w304_evil.contains("ETag:")
+
+    // range_bytes_response_with_etag: 304 hit, 200 miss, 206 range, 416 bad range
+    let hit_res = range_bytes_response_with_etag(req_hit, payload.view_of(), "text/plain", setag, "public, max-age=60")
+    assert hit_res.status == 304u16
+    assert hit_res.body.is_empty()
+    assert hit_res.extra_headers.contains("ETag: ${setag}\r\n")
+
+    let miss_res = range_bytes_response_with_etag(req_miss, payload.view_of(), "text/plain", setag, "public, max-age=60")
+    assert miss_res.status == 200u16
+    assert miss_res.body == "hello bloodspine conditional get"
+    assert miss_res.extra_headers.contains("Accept-Ranges: bytes\r\n")
+    assert miss_res.extra_headers.contains("ETag: ${setag}\r\n")
+    assert miss_res.cache_control == "public, max-age=60"
+
+    let req_range = HttpRequest {
+        method: "GET",
+        path: "/media/demo.bin",
+        query: "",
+        headers: [HttpHeader { name: "Range", value: "bytes=0-4" }],
+    }
+    let part_res = range_bytes_response_with_etag(req_range, payload.view_of(), "application/octet-stream", wetag, "public, max-age=300")
+    assert part_res.status == 206u16
+    assert part_res.body == "hello"
+    assert part_res.extra_headers.contains("Content-Range: bytes 0-4/32\r\n")
+    assert part_res.extra_headers.contains("ETag: ${wetag}\r\n")
+    assert part_res.cache_control == "public, max-age=300"
+}
+
+test "cl-df5b: parse_body_fields supports flat JSON objects and form-urlencoded with typed fallbacks" {
+    // JSON object with string, number, bool, whitespace, null/nested skipped
+    let jf = parse_body_fields("  {\"name\":\"  Ada Lovelace \",\"count\":42,\"neg\":-7,\"active\":true,\"off\":false,\"nil\":null,\"nested\":{\"x\":1},\"arr\":[1,2]}  ")
+    assert field_str(jf, "name", "anon") == "Ada Lovelace"
+    assert field_i64(jf, "count", 0i64) == 42i64
+    assert field_i64(jf, "neg", 0i64) == -7i64
+    assert field_str(jf, "active", "false") == "true"
+    assert field_str(jf, "off", "true") == "false"
+    assert field_str(jf, "nil", "missing") == "missing"
+    assert field_str(jf, "nested", "missing") == "missing"
+    assert field_str(jf, "arr", "missing") == "missing"
+    assert field_str(jf, "unknown", "fallback") == "fallback"
+    assert field_i64(jf, "name", 99i64) == 99i64
+
+    // Malformed JSON, concatenated JSON, or trailing garbage fails closed to empty map
+    assert parse_body_fields("{\"a\":1} trailing").is_empty()
+    assert parse_body_fields("{\"a\":1}{\"b\":2}").is_empty()
+    assert parse_body_fields("{\"broken\":").is_empty()
+    assert parse_body_fields("   ").is_empty()
+
+    // Hostile >256-key JSON object fails closed (bounded DoS guard)
+    let big = std.bytes.Bytes.with_capacity(4096u64)
+    big.push_byte('{')
+    let ki: u64 = 0u64
+    while ki < 260u64 {
+        if ki > 0u64 { big.push_byte(',') }
+        big.push_str("\"k${ki}\":\"v\"")
+        ki += 1u64
+    }
+    big.push_byte('}')
+    let big_str = try { std.bytes.Bytes.into_str(move big)? } catch { _ => "" }
+    assert parse_body_fields(big_str).is_empty()
+
+    // Form-urlencoded body
+    let ff = parse_body_fields("email=ada%40example.com&plan=+pro+yearly+&seats=12&empty=&flag")
+    assert field_str(ff, "email", "") == "ada@example.com"
+    assert field_str(ff, "plan", "") == "pro yearly"
+    assert field_i64(ff, "seats", 1i64) == 12i64
+    assert field_str(ff, "empty", "default_val") == "default_val"
+    assert field_str(ff, "flag", "0") == "1"
+
+    // parse_u64_or
+    assert parse_u64_or(" 12345 ", 0u64) == 12345u64
+    assert parse_u64_or("0", 9u64) == 0u64
+    assert parse_u64_or("", 77u64) == 77u64
+    assert parse_u64_or("-5", 77u64) == 77u64
+    assert parse_u64_or("not_a_number", 77u64) == 77u64
+}
+
+test "cl-f1d5: status_reason covers 417 502 504 and existing standard codes" {
+    assert status_reason(206u16) == "Partial Content"
+    assert status_reason(304u16) == "Not Modified"
+    assert status_reason(416u16) == "Range Not Satisfiable"
+    assert status_reason(417u16) == "Expectation Failed"
+    assert status_reason(422u16) == "Unprocessable Entity"
+    assert status_reason(431u16) == "Request Header Fields Too Large"
+    assert status_reason(502u16) == "Bad Gateway"
+    assert status_reason(503u16) == "Service Unavailable"
+    assert status_reason(504u16) == "Gateway Timeout"
+}
+
+test "cl-7e4b: readyz_deps_response reports per-dependency status with JSON escaping" {
+    let ok_deps: Vec<(str, bool, str)> = [
+        ("freewill", true, "reachable 4ms"),
+        ("openvein", true, "healthy"),
+    ]
+    let ok_res = readyz_deps_response("decidy", ok_deps.view_of())
+    assert ok_res.status == 200u16
+    assert ok_res.cache_control == "no-store"
+    assert ok_res.body == "{\"ok\":true,\"status\":\"ready\",\"app\":\"decidy\",\"deps\":{\"freewill\":{\"ok\":true,\"detail\":\"reachable 4ms\"},\"openvein\":{\"ok\":true,\"detail\":\"healthy\"}}}"
+
+    let bad_deps: Vec<(str, bool, str)> = [
+        ("freewill", false, "err: \"timeout\"\nretry"),
+        ("cache", true, "ok"),
+    ]
+    let bad_res = readyz_deps_response("decidy", bad_deps.view_of())
+    assert bad_res.status == 503u16
+    assert bad_res.cache_control == "no-store"
+    assert bad_res.body.contains("\"ok\":false")
+    assert bad_res.body.contains("\"status\":\"not_ready\"")
+    assert bad_res.body.contains("\"deps\":{\"freewill\":{\"ok\":false,\"detail\":\"err: \\\"timeout\\\"\\nretry\"}")
+    // Verify valid JSON round-trip via Cursor
+    let cur = std.json.Cursor.new(bad_res.body)
+    assert cur.field("ok")?.as_bool()? == false
+    assert cur.field("deps")?.field("freewill")?.field("ok")?.as_bool()? == false
+    assert cur.field("deps")?.field("cache")?.field("ok")?.as_bool()? == true
+
+    // Empty deps list is ready (200)
+    let empty_deps: Vec<(str, bool, str)> = []
+    let empty_res = readyz_deps_response("static-site", empty_deps.view_of())
+    assert empty_res.status == 200u16
+    assert empty_res.body == "{\"ok\":true,\"status\":\"ready\",\"app\":\"static-site\",\"deps\":{}}"
+}
+
+test "cl-234f: framing re-exports find_header_end_from has_crlf_or_nul_span and decode_chunked_body" {
+    let raw = std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nbody")
+    assert find_header_end_from(raw.view_of(), 0u64) == .Some(31u64)
+    assert find_header_end_from(raw.view_of(), 20u64) == .Some(31u64)
+    assert find_header_end_from(raw.view_of(), 31u64) == .Some(31u64)
+    assert find_header_end_from(raw.view_of(), 32u64).is_none()
+
+    // Edge cases for skip-4 scan: partial \r\n sequences right before \r\n\r\n
+    let tricky = std.bytes.of_str("A\r\n\rB\r\n\nC\r\r\n\r\n")
+    assert find_header_end_from(tricky.view_of(), 0u64) == .Some(10u64)
+    let short_buf = std.bytes.of_str("\r\n\r")
+    assert find_header_end_from(short_buf.view_of(), 0u64).is_none()
+
+    // has_crlf_or_nul_span
+    let sample = "ok-head\r\nbad\0tail"
+    assert !has_crlf_or_nul_span(sample, 0u64, 7u64)
+    assert has_crlf_or_nul_span(sample, 0u64, 8u64)
+    assert has_crlf_or_nul_span(sample, 7u64, 9u64)
+    assert !has_crlf_or_nul_span(sample, 9u64, 12u64)
+    assert has_crlf_or_nul_span(sample, 12u64, 13u64)
+    assert !has_crlf_or_nul_span(sample, 13u64, 99u64)
+    assert !has_crlf_or_nul_span(sample, 5u64, 5u64)
+
+    // decode_chunked_body
+    let chunked = std.bytes.of_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    let decoded = decode_chunked_body(chunked.view_of(), 1024u64)
+    assert decoded.is_ok()
+    if decoded is .Ok(bs) {
+        assert std.text.from_utf8_lossy(bs.view_of()) == "hello world"
+    }
+    assert decode_chunked_body(chunked.view_of(), 4u64).is_err()
+    assert decode_chunked_body(std.bytes.of_str("ZZ\r\nbad\r\n0\r\n\r\n").view_of(), 1024u64).is_err()
+}

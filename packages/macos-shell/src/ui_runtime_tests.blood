@@ -1,0 +1,403 @@
+namespace getzeny.macos_shell
+
+test "frame_budget refresh rates and budget budgets for 60 120 144 Hz" {
+    assert refresh_hz(.Hz60) == 60u32
+    assert refresh_hz(.Hz120) == 120u32
+    assert refresh_hz(.Hz144) == 144u32
+    assert frame_budget_ns(.Hz60) == 16_666_667u64
+    assert frame_budget_ns(.Hz120) == 8_333_333u64
+    assert frame_budget_ns(.Hz144) == 6_944_444u64
+    assert parse_refresh_rate(60u32) == .Ok(.Hz60)
+    assert parse_refresh_rate(120u32) == .Ok(.Hz120)
+    assert parse_refresh_rate(144u32) == .Ok(.Hz144)
+    assert parse_refresh_rate(75u32).is_err()
+    assert parse_refresh_rate(0u32).is_err()
+}
+
+test "frame_budget ring bound, severity, streaks, and O(N log N) percentiles" {
+    let clamped_lo = new_frame_budget_monitor(.Hz60, 0u64)
+    assert clamped_lo.capacity == 1u64
+    let clamped_hi = new_frame_budget_monitor(.Hz144, 99_999u64)
+    assert clamped_hi.capacity == 4096u64
+    let def_mon = default_frame_budget_monitor(.Hz120)
+    assert def_mon.capacity == 240u64
+
+    let mon = new_frame_budget_monitor(.Hz120, 10u64)
+    // Budget at 120 Hz is 8_333_333 ns. Record 12 frames (ring wraps to last 10).
+    let s0 = record_frame(mut mon, 0u64, 2_000_000u64)
+    assert s0.severity == .OnBudget && s0.missed_vsyncs == 0u32
+    let s1 = record_frame(mut mon, 8_333_333u64, 7_500_000u64)
+    assert s1.severity == .Warning && s1.missed_vsyncs == 0u32
+    let s2 = record_frame(mut mon, 16_666_666u64, 10_000_000u64)
+    assert s2.severity == .Dropped && s2.missed_vsyncs == 1u32
+    let s3 = record_frame(mut mon, 33_333_332u64, 20_000_000u64)
+    assert s3.severity == .SevereJank && s3.missed_vsyncs == 2u32
+
+    let works: [u64] = [
+        4_000_000u64, 1_000_000u64, 6_000_000u64, 3_000_000u64,
+        5_000_000u64, 2_000_000u64, 8_000_000u64, 7_000_000u64,
+    ]
+    let t: u64 = 60_000_000u64
+    for w in works {
+        let _s = record_frame(mut mon, t, w)
+        t = t + 8_333_333u64
+    }
+    let rep = summarize_frame_budget(mon)
+    assert rep.refresh_hz == 120u32
+    assert rep.sample_count == 10u64
+    assert rep.total_frames == 12u64
+    assert rep.dropped_frames == 2u64
+    assert rep.severe_jank_frames == 1u64
+    assert rep.max_jank_streak == 2u64
+    assert rep.min_ns == 1_000_000u64
+    assert rep.max_ns == 20_000_000u64
+    assert rep.p50_ns == 5_000_000u64
+    assert rep.p95_ns == 10_000_000u64
+    assert rep.p99_ns == 10_000_000u64
+    assert !rep.within_budget
+
+    set_refresh_rate(mut mon, .Hz60)
+    reset_frame_monitor(mut mon)
+    let _g0 = record_frame(mut mon, 0u64, 4_000_000u64)
+    let _g1 = record_frame(mut mon, 16_666_667u64, 5_000_000u64)
+    let good = summarize_frame_budget(mon)
+    assert good.refresh_hz == 60u32 && good.effective_fps == 60u32 && good.within_budget
+}
+
+test "uniform_list O(1) virtualization over 1M items, alignment, and navigation" {
+    let state_res = new_list_state(1_000_000u64, 32.0, 320.0, 4u64)
+    assert state_res.is_ok()
+    let st = state_res.ok() ?? ListState {
+        item_count: 0u64, item_height_px: 1.0, viewport_height_px: 0.0,
+        scroll_offset_px: 0.0, overscan_items: 0u64, selected_index: .None, anchor_index: .None,
+    }
+    assert max_scroll_offset(st) == 31_999_680.0
+
+    // Scroll into the middle of 1,000,000 items.
+    assert scroll_to_item(mut st, 500_000u64, .Start)
+    assert st.scroll_offset_px == 16_000_000.0
+    let range = compute_visible_range(st)
+    assert range.first_visible == 500_000u64
+    assert range.last_visible == 500_009u64
+    assert range.start_index == 499_996u64
+    assert range.end_index == 500_014u64
+    assert range.rendered_count == 18u64
+    assert range.top_spacer_px + (range.rendered_count.to_f64() * 32.0) + range.bottom_spacer_px == range.total_height_px
+
+    assert select_index(mut st, 500_002u64)
+    let rows = materialize_uniform_list(st)
+    assert rows.len() == 18u64
+    assert rows[0u64].index == 499_996u64 && rows[0u64].is_overscan
+    assert rows[4u64].index == 500_000u64 && !rows[4u64].is_overscan
+    assert rows[6u64].index == 500_002u64 && rows[6u64].selected
+    assert rows[17u64].index == 500_013u64 && rows[17u64].is_overscan
+
+    // Center & End alignment.
+    assert scroll_to_item(mut st, 1000u64, .Center)
+    assert st.scroll_offset_px == (1000.0 * 32.0) - ((320.0 - 32.0) * 0.5)
+    assert scroll_to_item(mut st, 1000u64, .End)
+    assert st.scroll_offset_px == (1001.0 * 32.0) - 320.0
+
+    // Nearest keeps offset unchanged when item is already visible.
+    let before = st.scroll_offset_px
+    assert scroll_to_item(mut st, 1000u64, .Nearest)
+    assert st.scroll_offset_px == before
+
+    // Selection navigation & paging.
+    assert move_selection(mut st, 5i64) == .Some(500_007u64)
+    assert page_selection(mut st, true) == .Some(500_017u64)
+    assert page_selection(mut st, false) == .Some(500_007u64)
+    set_viewport_height(mut st, 640.0)
+    assert st.viewport_height_px == 640.0
+    set_item_count(mut st, 10u64)
+    assert st.selected_index.is_none()
+    assert st.scroll_offset_px == 0.0
+}
+
+test "focus_tree deterministic tab order and modal focus trap" {
+    let tree = new_focus_tree()
+    assert register_focus_node(mut tree, FocusNode { id: "zero_a", tab_index: 0i32, context: "main", focusable: true, trap_group: "" }).is_ok()
+    assert register_focus_node(mut tree, FocusNode { id: "pos_2", tab_index: 2i32, context: "main", focusable: true, trap_group: "" }).is_ok()
+    assert register_focus_node(mut tree, FocusNode { id: "neg_1", tab_index: -1i32, context: "main", focusable: true, trap_group: "" }).is_ok()
+    assert register_focus_node(mut tree, FocusNode { id: "pos_1a", tab_index: 1i32, context: "main", focusable: true, trap_group: "" }).is_ok()
+    assert register_focus_node(mut tree, FocusNode { id: "pos_1b", tab_index: 1i32, context: "main", focusable: true, trap_group: "" }).is_ok()
+    assert register_focus_node(mut tree, FocusNode { id: "zero_b", tab_index: 0i32, context: "main", focusable: true, trap_group: "" }).is_ok()
+    assert register_focus_node(mut tree, FocusNode { id: "dlg_ok", tab_index: 0i32, context: "dialog", focusable: true, trap_group: "confirm" }).is_ok()
+    assert register_focus_node(mut tree, FocusNode { id: "dlg_cancel", tab_index: 0i32, context: "dialog", focusable: true, trap_group: "confirm" }).is_ok()
+
+    // Positive tab_index asc (ties by registration), then 0 in registration order; negative skipped.
+    assert advance_focus(mut tree, .Next) == .Some("pos_1a")
+    assert advance_focus(mut tree, .Next) == .Some("pos_1b")
+    assert advance_focus(mut tree, .Next) == .Some("pos_2")
+    assert advance_focus(mut tree, .Next) == .Some("zero_a")
+    assert advance_focus(mut tree, .Next) == .Some("zero_b")
+    assert advance_focus(mut tree, .Next) == .Some("dlg_ok")
+    assert advance_focus(mut tree, .Prev) == .Some("zero_b")
+
+    // Negative tab_index is still focusable programmatically via set_focus.
+    assert set_focus(mut tree, "neg_1")
+    assert focused_id(tree) == .Some("neg_1")
+
+    // Activate modal focus trap -> moves focus inside trap and strictly wraps inside it.
+    activate_focus_trap(mut tree, "confirm")
+    assert focused_id(tree) == .Some("dlg_ok")
+    assert advance_focus(mut tree, .Next) == .Some("dlg_cancel")
+    assert advance_focus(mut tree, .Next) == .Some("dlg_ok")
+    assert advance_focus(mut tree, .Prev) == .Some("dlg_cancel")
+
+    let ctxs = active_contexts(tree)
+    assert ctxs.len() == 2u64 && ctxs[0u64] == "dialog" && ctxs[1u64] == "confirm"
+
+    release_focus_trap(mut tree)
+    clear_focus(mut tree)
+    assert focused_id(tree).is_none()
+}
+
+test "keymap stroke parsing, context precedence, priority, and 2-step chords" {
+    let k1 = parse_key_stroke("Cmd+K")
+    assert k1 == .Ok(KeyStroke { key: "k", mods: MOD_META })
+    let k2 = parse_key_stroke("ctrl+shift+P")
+    assert k2 == .Ok(KeyStroke { key: "p", mods: MOD_CTRL | MOD_SHIFT })
+    assert parse_key_stroke("esc") == .Ok(KeyStroke { key: "escape", mods: MOD_NONE })
+    assert parse_key_stroke("Tab") == .Ok(KeyStroke { key: "tab", mods: MOD_NONE })
+
+    let map = new_keymap()
+    assert bind_key(mut map, "cmd+k", "palette.global", "", 10i32).is_ok()
+    assert bind_key(mut map, "cmd+k", "palette.global.high", "", 20i32).is_ok()
+    assert bind_key(mut map, "cmd+k", "palette.editor", "editor", 1i32).is_ok()
+    assert bind_chord(mut map, "g", "i", "nav.inbox", "", 5i32).is_ok()
+    assert bind_chord(mut map, "g", "d", "nav.drafts", "mail", 5i32).is_ok()
+
+    let cmd_k = KeyStroke { key: "k", mods: MOD_META }
+    let g_key = KeyStroke { key: "g", mods: MOD_NONE }
+    let i_key = KeyStroke { key: "i", mods: MOD_NONE }
+    let x_key = KeyStroke { key: "x", mods: MOD_NONE }
+
+    // Wildcard higher priority wins when no exact context matches.
+    let empty_ctx: [str] = []
+    assert dispatch_key_event(mut map, cmd_k.clone(), empty_ctx) == .Matched("palette.global.high")
+    // Exact context beats higher-priority wildcard.
+    let ed_ctx: [str] = ["editor"]
+    assert dispatch_key_event(mut map, cmd_k.clone(), ed_ctx) == .Matched("palette.editor")
+
+    // 2-step chord match.
+    assert dispatch_key_event(mut map, g_key.clone(), empty_ctx) == .PendingChord("g")
+    assert dispatch_key_event(mut map, i_key.clone(), empty_ctx) == .Matched("nav.inbox")
+
+    // 2-step chord mismatch resets state cleanly so subsequent binding works.
+    assert dispatch_key_event(mut map, g_key.clone(), empty_ctx) == .PendingChord("g")
+    assert dispatch_key_event(mut map, x_key, empty_ctx) == .Unhandled
+    assert dispatch_key_event(mut map, cmd_k, empty_ctx) == .Matched("palette.global.high")
+}
+
+test "popover auto-flip and viewport clamping on all 4 edges" {
+    let vp = Viewport { width: 800.0, height: 600.0, scale_factor: 2.0 }
+    let spec_b = PopoverSpec { preferred: .BottomStart, offset_px: 8.0, margin_px: 12.0, allow_flip: true, allow_shift: true }
+    // Near bottom-right -> flips to TopStart and shifts left inside right margin.
+    let a_bot = Rect { x: 700.0, y: 540.0, width: 60.0, height: 30.0 }
+    let l_bot = compute_popover_layout(a_bot, 200.0, 120.0, vp, spec_b)
+    assert l_bot.is_ok()
+    let lb = l_bot.ok() ?? PopoverLayout { x: 0.0, y: 0.0, width: 0.0, height: 0.0, placement: .BottomStart, flipped: false, clamped: false, arrow_x: 0.0, arrow_y: 0.0 }
+    assert lb.flipped && lb.placement == .TopStart && lb.clamped
+    assert lb.x == 588.0 && lb.y == 412.0
+
+    // Near top -> flips TopCenter to BottomCenter.
+    let spec_t = PopoverSpec { preferred: .TopCenter, offset_px: 6.0, margin_px: 10.0, allow_flip: true, allow_shift: true }
+    let a_top = Rect { x: 380.0, y: 20.0, width: 40.0, height: 24.0 }
+    let lt = compute_popover_layout(a_top, 160.0, 100.0, vp, spec_t).ok() ?? lb
+    assert lt.flipped && lt.placement == .BottomCenter && lt.y == 50.0
+
+    // Near right -> flips RightCenter to LeftCenter.
+    let spec_r = PopoverSpec { preferred: .RightCenter, offset_px: 8.0, margin_px: 10.0, allow_flip: true, allow_shift: true }
+    let a_right = Rect { x: 740.0, y: 280.0, width: 40.0, height: 40.0 }
+    let lr = compute_popover_layout(a_right, 150.0, 80.0, vp, spec_r).ok() ?? lb
+    assert lr.flipped && lr.placement == .LeftCenter && lr.x == 582.0
+
+    // Near left -> flips LeftStart to RightStart.
+    let spec_l = PopoverSpec { preferred: .LeftStart, offset_px: 8.0, margin_px: 10.0, allow_flip: true, allow_shift: true }
+    let a_left = Rect { x: 20.0, y: 100.0, width: 40.0, height: 40.0 }
+    let ll = compute_popover_layout(a_left, 150.0, 80.0, vp, spec_l).ok() ?? lb
+    assert ll.flipped && ll.placement == .RightStart && ll.x == 68.0
+}
+
+priv fn run_deterministic_scenario() -> str {
+    let vp = Viewport { width: 1280.0, height: 720.0, scale_factor: 2.0 }
+    let ctx = new_test_app_context(vp, .Hz120)
+    set_item_count(mut ctx.list_state, 1000u64)
+    let _f1 = register_focus_node(mut ctx.focus_tree, FocusNode { id: "search", tab_index: 1i32, context: "search", focusable: true, trap_group: "" })
+    let _f2 = register_focus_node(mut ctx.focus_tree, FocusNode { id: "list", tab_index: 2i32, context: "list", focusable: true, trap_group: "" })
+    let _b1 = bind_key(mut ctx.keymap, "cmd+k", "open.palette", "", 10i32)
+    let _b2 = bind_key(mut ctx.keymap, "enter", "search.submit", "search", 10i32)
+
+    // Overlapping hit rects: higher z_index must win.
+    register_hit_rect(mut ctx, HitRect { id: "bg_panel", rect: Rect { x: 0.0, y: 0.0, width: 400.0, height: 100.0 }, z_index: 1i32, focus_id: "list", action: "panel.click" })
+    register_hit_rect(mut ctx, HitRect { id: "search_box", rect: Rect { x: 10.0, y: 10.0, width: 200.0, height: 40.0 }, z_index: 10i32, focus_id: "search", action: "search.focus" })
+
+    enqueue_event(mut ctx, .Click(50.0, 25.0))
+    enqueue_event(mut ctx, .Key(KeyStroke { key: "enter", mods: MOD_NONE }))
+    enqueue_event(mut ctx, .Key(KeyStroke { key: "tab", mods: MOD_NONE }))
+    enqueue_event(mut ctx, .Key(KeyStroke { key: "k", mods: MOD_META }))
+    enqueue_event(mut ctx, .Scroll(640.0))
+    enqueue_event(mut ctx, .Resize(1440.0, 900.0))
+    enqueue_event(mut ctx, .FrameWork(3_500_000u64))
+    enqueue_event(mut ctx, .AdvanceMs(5u64))
+    enqueue_event(mut ctx, .FrameWork(9_500_000u64))
+
+    let count = run_until_idle(mut ctx, 64u64)
+    assert count == 9u64
+    assert ctx.pending_events.len() == 0u64
+    assert ctx.actions_fired.len() == 3u64
+    assert ctx.actions_fired[0u64] == "search.focus"
+    assert ctx.actions_fired[1u64] == "search.submit"
+    assert ctx.actions_fired[2u64] == "open.palette"
+    assert focused_id(ctx.focus_tree) == .Some("list")
+    snapshot_summary(ctx)
+}
+
+test "test_app_context deterministic replay and snapshot equality" {
+    let snap_a = run_deterministic_scenario()
+    let snap_b = run_deterministic_scenario()
+    assert snap_a == snap_b
+
+    let vp = Viewport { width: 1280.0, height: 720.0, scale_factor: 2.0 }
+    let ctx = new_test_app_context(vp, .Hz60)
+    let _s = step_frame(mut ctx, 4_000_000u64)
+    let expected = snapshot_summary(ctx)
+    assert assert_deterministic_snapshot(ctx, expected).is_ok()
+    assert assert_deterministic_snapshot(ctx, "wrong").is_err()
+}
+
+test "attack: fail-closed NaN/Inf/negative dims, focus trap escape, key injection, oversized popover" {
+    // 1. UniformList NaN/Inf/negative/overscan attacks.
+    assert new_list_state(100u64, std.f64.NAN, 400.0, 4u64).is_err()
+    assert new_list_state(100u64, std.f64.INFINITY, 400.0, 4u64).is_err()
+    assert new_list_state(100u64, 0.0, 400.0, 4u64).is_err()
+    assert new_list_state(100u64, -10.0, 400.0, 4u64).is_err()
+    assert new_list_state(100u64, 24.0, -1.0, 4u64).is_err()
+    assert new_list_state(100u64, 24.0, 400.0, 1025u64).is_err()
+
+    let st = new_list_state(50u64, 20.0, 200.0, 2u64).ok() ?? ListState {
+        item_count: 0u64, item_height_px: 1.0, viewport_height_px: 0.0,
+        scroll_offset_px: 0.0, overscan_items: 0u64, selected_index: .None, anchor_index: .None,
+    }
+    set_scroll_offset(mut st, 1_000_000_000_000.0)
+    assert st.scroll_offset_px == 800.0
+    set_scroll_offset(mut st, std.f64.NAN)
+    assert st.scroll_offset_px == 800.0
+    scroll_by(mut st, std.f64.INFINITY)
+    assert st.scroll_offset_px == 800.0
+    set_scroll_offset(mut st, -500.0)
+    assert st.scroll_offset_px == 0.0
+
+    // 2. Focus trap escape attempt (both set_focus and Tab/Shift+Tab blocked).
+    let tree = new_focus_tree()
+    assert register_focus_node(mut tree, FocusNode { id: "outside", tab_index: 0i32, context: "app", focusable: true, trap_group: "" }).is_ok()
+    assert register_focus_node(mut tree, FocusNode { id: "modal_btn", tab_index: 0i32, context: "modal", focusable: true, trap_group: "modal" }).is_ok()
+    activate_focus_trap(mut tree, "modal")
+    assert !set_focus(mut tree, "outside")
+    assert focused_id(tree) == .Some("modal_btn")
+    assert advance_focus(mut tree, .Next) == .Some("modal_btn")
+    assert advance_focus(mut tree, .Prev) == .Some("modal_btn")
+
+    // 3. Key spec control-char / injection / invalid modifier attacks.
+    assert parse_key_stroke("").is_err()
+    assert parse_key_stroke("cmd+k\nrm -rf /").is_err()
+    assert parse_key_stroke("ctrl+\0a").is_err()
+    assert parse_key_stroke("evilmod+k").is_err()
+    assert parse_key_stroke("cmd+").is_err()
+    assert parse_key_stroke("cmd+a b").is_err()
+
+    // 4. Popover NaN/Inf/negative & larger-than-viewport safe clamping.
+    let vp = Viewport { width: 320.0, height: 240.0, scale_factor: 1.0 }
+    let good_a = Rect { x: 100.0, y: 100.0, width: 40.0, height: 20.0 }
+    let spec = PopoverSpec { preferred: .BottomStart, offset_px: 4.0, margin_px: 8.0, allow_flip: true, allow_shift: true }
+    assert compute_popover_layout(good_a, std.f64.NAN, 100.0, vp, spec).is_err()
+    assert compute_popover_layout(good_a, -5.0, 100.0, vp, spec).is_err()
+    assert compute_popover_layout(Rect { x: std.f64.INFINITY, y: 0.0, width: 10.0, height: 10.0 }, 50.0, 50.0, vp, spec).is_err()
+
+    let huge = compute_popover_layout(good_a, 600.0, 500.0, vp, spec)
+    assert huge.is_ok()
+    let hl = huge.ok() ?? PopoverLayout { x: -1.0, y: -1.0, width: 0.0, height: 0.0, placement: .BottomStart, flipped: false, clamped: false, arrow_x: 0.0, arrow_y: 0.0 }
+    assert hl.clamped && hl.x == 0.0 && hl.y == 0.0 && std.f64.is_finite(hl.arrow_x) && std.f64.is_finite(hl.arrow_y)
+}
+
+test "attack: saturating u64 prevents overflow panic on hostile telemetry and AdvanceMs" {
+    let huge: u64 = 18_446_744_073_709_551_615u64
+    let mon = new_frame_budget_monitor(.Hz144, 8u64)
+    let _s1 = record_frame(mut mon, 0u64, huge)
+    let _s2 = record_frame(mut mon, huge, huge)
+    let rep = summarize_frame_budget(mon)
+    assert rep.sample_count == 2u64
+    assert rep.max_ns == huge
+    assert !rep.within_budget
+
+    let ctx = new_test_app_context(Viewport { width: 1280.0, height: 800.0, scale_factor: 2.0 }, .Hz120)
+    enqueue_event(mut ctx, .AdvanceMs(huge))
+    enqueue_event(mut ctx, .FrameWork(huge))
+    assert run_until_idle(mut ctx, 10u64) == 2u64
+    assert ctx.now_ns == huge
+}
+
+test "attack: modal focus trap blocks background click actions outside trap group" {
+    let ctx = new_test_app_context(Viewport { width: 1280.0, height: 800.0, scale_factor: 2.0 }, .Hz60)
+    assert register_focus_node(mut ctx.focus_tree, FocusNode { id: "bg_btn", tab_index: 0i32, context: "main", focusable: true, trap_group: "" }).is_ok()
+    assert register_focus_node(mut ctx.focus_tree, FocusNode { id: "modal_ok", tab_index: 0i32, context: "modal", focusable: true, trap_group: "confirm_dialog" }).is_ok()
+    register_hit_rect(mut ctx, HitRect { id: "bg_hit", rect: Rect { x: 10.0, y: 10.0, width: 100.0, height: 40.0 }, z_index: 1i32, focus_id: "bg_btn", action: "danger.delete_all" })
+    register_hit_rect(mut ctx, HitRect { id: "modal_hit", rect: Rect { x: 200.0, y: 200.0, width: 100.0, height: 40.0 }, z_index: 10i32, focus_id: "modal_ok", action: "modal.confirm" })
+
+    activate_focus_trap(mut ctx.focus_tree, "confirm_dialog")
+    // Background click must be blocked and must NOT fire danger.delete_all
+    assert dispatch_click(mut ctx, 50.0, 25.0) == .None
+    assert ctx.actions_fired.is_empty()
+    // Modal button click inside trap succeeds
+    assert dispatch_click(mut ctx, 240.0, 220.0) == .Some("modal_hit")
+    assert ctx.actions_fired.len() == 1u64 && ctx.actions_fired[0u64] == "modal.confirm"
+}
+
+test "attack: uniform_list rejects non-finite total height overflow" {
+    let huge_items: u64 = 1_000_000_000_000_000_000u64
+    assert new_list_state(huge_items, 1.0e300, 800.0, 4u64).is_err()
+
+    let poisoned = ListState {
+        item_count: huge_items,
+        item_height_px: 1.0e300,
+        viewport_height_px: 800.0,
+        scroll_offset_px: 0.0,
+        overscan_items: 4u64,
+        selected_index: .None,
+        anchor_index: .None,
+    }
+    let vr = compute_visible_range(poisoned)
+    assert vr.rendered_count == 0u64
+    assert std.f64.is_finite(vr.total_height_px)
+    assert std.f64.is_finite(vr.bottom_spacer_px)
+}
+
+test "ui_runtime perf benchmark 10k frames and 10k 1M-row range queries" {
+    provide { std.sys.Host } {
+        let mon = default_frame_budget_monitor(.Hz120)
+        let st = new_list_state(1_000_000u64, 32.0, 720.0, 4u64).ok() ?? ListState {
+            item_count: 1_000_000u64, item_height_px: 32.0, viewport_height_px: 720.0,
+            scroll_offset_px: 0.0, overscan_items: 4u64, selected_index: .None, anchor_index: .None,
+        }
+        let t0 = std.sys.Clock.now()
+        let rendered_sum: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 10_000u64 {
+            let work = 3_000_000u64 + ((i % 97u64) * 50_000u64)
+            let _s = record_frame(mut mon, i * 8_333_333u64, work)
+            set_scroll_offset(mut st, (i * 2999u64).to_f64())
+            let r = compute_visible_range(st)
+            rendered_sum = rendered_sum + r.rendered_count
+            i = i + 1u64
+        }
+        let rep = summarize_frame_budget(mon)
+        let t1 = std.sys.Clock.now()
+        let us = (t1 - t0) / 1000u64
+        std.sys.Stdio.eprintln("BENCH_UI_RUNTIME frames_10k_ranges_10k_us=${us} p95_ns=${rep.p95_ns} rendered_sum=${rendered_sum}")
+        assert rep.total_frames == 10_000u64
+        assert rep.sample_count == 240u64
+        assert rep.within_budget
+        assert rendered_sum > 200_000u64
+    }
+}

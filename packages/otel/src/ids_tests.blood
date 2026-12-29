@@ -1,0 +1,83 @@
+namespace getzeny.otel
+
+priv fn is_lower_hex(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn is_hex_letter_af(b: u8) -> bool {
+    b >= 97u8 && b <= 102u8
+}
+
+test "new_trace_id and new_span_id produce card-safe W3C lowercase hex IDs" {
+    provide { std.sys.Host } {
+        let seen_traces: Vec<str> = []
+        let seen_spans: Vec<str> = []
+        for _i in 0u64..200u64 {
+            let t = new_trace_id()
+            let s = new_span_id()
+            assert t.len() == 32u64
+            assert s.len() == 16u64
+            assert is_lower_hex(t)
+            assert is_lower_hex(s)
+            assert is_hex_letter_af(t.byte(0u64))
+            assert is_hex_letter_af(s.byte(0u64))
+            assert redact_sensitive(t) == t
+            assert redact_sensitive(s) == s
+            if seen_traces.len() < 16u64 {
+                for prev in seen_traces { assert prev != t }
+                seen_traces.push(t)
+            }
+            if seen_spans.len() < 16u64 {
+                for prev in seen_spans { assert prev != s }
+                seen_spans.push(s)
+            }
+        }
+        assert new_trace_id() != new_trace_id()
+        assert new_span_id() != new_span_id()
+    }
+}
+
+test "encode_card_safe_hex maps every high nibble into a..f and preserves all remaining nibbles" {
+    // All-zero input would otherwise produce 32 decimal zeros ("0000..."),
+    // and all-4s ("4444...") would trigger card redaction if first nibble were not forced to a..f.
+    let zeros: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let z_id = encode_card_safe_hex(mut zeros)
+    assert z_id == "a000000000000000"
+    assert redact_sensitive(z_id) == z_id
+
+    let fours: Vec<u8> = [0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8]
+    let f_id = encode_card_safe_hex(mut fours)
+    assert f_id.len() == 16u64
+    assert is_hex_letter_af(f_id.byte(0u64))
+    assert f_id[1u64..16u64] == "444444444444444"
+    assert redact_sensitive(f_id) == f_id
+
+    // Empty input returns empty string.
+    let empty: Vec<u8> = []
+    assert encode_card_safe_hex(mut empty) == ""
+}
+
+test "emit_jsonl_best_effort writes batch to temp file and returns 0 on invalid paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("otel-ids")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(root, "otel.jsonl")
+        let n = emit_jsonl_best_effort(path, ["{\"a\":1}", "{\"b\":2,\"k\":\"sk_live_secret123456\"}"])
+        assert n == 2u64
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("{\"a\":1}\n")
+        assert text.contains("[REDACTED]")
+        assert !text.contains("sk_live_secret123456")
+
+        // Empty lines and empty path both return 0 cleanly.
+        let empty_lines: Vec<str> = []
+        assert emit_jsonl_best_effort(path, empty_lines) == 0u64
+        assert emit_jsonl_best_effort("", ["{\"a\":1}"]) == 0u64
+        // File used as parent directory: cannot open sink, returns 0 without failing.
+        assert emit_jsonl_best_effort(std.path.join(path, "nested.jsonl"), ["{\"a\":1}"]) == 0u64
+    }
+}

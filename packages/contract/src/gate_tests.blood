@@ -1,0 +1,88 @@
+/// Bug-back proofs for the contract route gate and fail-closed role names.
+namespace getzeny.contract
+
+priv fn gate_fixture() -> ContractSpec {
+    ContractSpec {
+        app_name: "gatedemo",
+        r#namespace: "gatedemo.app",
+        actions: [
+            ActionSpec { name: "health", method: "GET", path: "/api/health", auth_role: "public" },
+            ActionSpec { name: "put_file", kind: .Command, method: "post", path: "/api/files", auth_role: "member" },
+            ActionSpec { name: "purge", kind: .Command, method: "POST", path: "/api/purge", auth_role: "admin" },
+        ],
+        custom_routes: ["GET /", "GET /api/openapi.json"],
+    }
+}
+
+test "route gate allows public, demands sign-in for member, and forbids low roles" {
+    let gates = compile_route_gates(gate_fixture())
+    assert gates.len() == 5u64
+    assert decide_route(gates, "GET", "/api/health", "public") == GateDecision.Allow
+    assert decide_route(gates, "HEAD", "/api/health", "public") == GateDecision.Allow
+    assert decide_route(gates, "POST", "/api/files", "public") == GateDecision.Unauthenticated
+    assert decide_route(gates, "POST", "/api/files", "member") == GateDecision.Allow
+    assert decide_route(gates, "POST", "/api/purge", "member") == GateDecision.Forbidden
+    assert decide_route(gates, "POST", "/api/purge", "owner") == GateDecision.Allow
+    assert decide_route(gates, "GET", "/api/openapi.json", "public") == GateDecision.Allow
+    assert decide_route(gates, "GET", "/api/files", "owner") == GateDecision.Undeclared
+    assert decide_route(gates, "DELETE", "/api/health", "owner") == GateDecision.Undeclared
+}
+
+test "unknown role names fail closed in gate, validator and generated routes" {
+    assert !contract_role_allows("membr", "owner")
+    assert !contract_role_allows("member", "superuser")
+    assert contract_role_allows("public", "superuser")
+    let typo = ContractSpec {
+        app_name: "gatedemo",
+        r#namespace: "gatedemo.app",
+        actions: [ActionSpec { name: "put_file", kind: .Command, method: "POST", path: "/api/files", auth_role: "membr" }],
+    }
+    match validate_contract(typo) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs[0u64].contains("invalid auth_role 'membr'")
+    }
+    let code = gen_http_routes(gate_fixture())
+    assert code.contains("need != 99u64 && have != 99u64 && have >= need")
+    assert !code.contains("generated_role_rank(actual) >= generated_role_rank(required)")
+}
+
+test "attack: generated mcp_tools enforces fail-closed role hierarchy and forbids member calling admin tool" {
+    let mcp = gen_mcp_tools(gate_fixture())
+    assert mcp.contains("priv fn mcp_role_allows(required: str, actual: str) -> bool")
+    assert mcp.contains("if !mcp_role_allows(\"admin\", auth_role)")
+    assert mcp.contains("-32003")
+    assert mcp.contains("forbidden")
+}
+
+test "attack: contract codegen neutralizes Blood string and TypeScript JSDoc injection payloads" {
+    let evil = ContractSpec {
+        app_name: "secapp",
+        r#namespace: "secapp.generated",
+        actions: [
+            ActionSpec {
+                name: "audit_item",
+                summary: "Run \"quote\" $${secret} \\n breakout",
+                kind: .Query,
+                method: "GET",
+                path: "/api/audit",
+                auth_role: "public",
+                inputs: [
+                    FieldSpec {
+                        name: "note",
+                        ty: .Str,
+                        required: true,
+                        description: "User note */ export const PWN = 1; /*",
+                    },
+                ],
+            },
+        ],
+    }
+    let cli_code = gen_cli_dispatch(evil)
+    assert cli_code.contains("\\\"quote\\\"")
+    assert cli_code.contains("$$$${secret}")
+    assert !cli_code.contains("Run \"quote\"")
+
+    let ts_code = gen_sdk_ts(evil)
+    assert !ts_code.contains("*/ export const PWN")
+    assert ts_code.contains("* / export const PWN")
+}

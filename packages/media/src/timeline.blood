@@ -1,0 +1,173 @@
+namespace getzeny.media
+
+@derive(std.Json, Eq, Show)
+pub struct WordToken {
+    pub text: str
+    pub start_ms: u64
+    pub end_ms: u64
+    pub confidence: f64
+    pub is_filler: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeepRange {
+    pub start_ms: u64
+    pub end_ms: u64
+}
+
+priv const MAX_TIMELINE_MS: u64 = 864_000_000u64
+priv const MAX_TRANSCRIPT_BYTES: u64 = 8_388_608u64
+
+@inline(always)
+priv fn clamp_timeline_ms(ms: u64) -> u64 {
+    if ms > MAX_TIMELINE_MS { MAX_TIMELINE_MS } else { ms }
+}
+
+priv fn to_edit_words(words: [WordToken], cap: u64) -> Vec<hollyblood.edit.WordToken> {
+    let slice = if cap > 0u64 && words.len > cap { words[0u64..cap] } else { words }
+    let out: Vec<hollyblood.edit.WordToken> = Vec.with_capacity(slice.len)
+    for w in slice {
+        out.push(hollyblood.edit.WordToken {
+            text: w.text,
+            start_ms: clamp_timeline_ms(w.start_ms),
+            end_ms: clamp_timeline_ms(w.end_ms),
+            confidence: w.confidence,
+            is_filler: w.is_filler,
+        })
+    }
+    out
+}
+
+priv fn from_edit_words(words: [hollyblood.edit.WordToken]) -> Vec<WordToken> {
+    let out: Vec<WordToken> = Vec.with_capacity(words.len)
+    for w in words {
+        out.push(WordToken {
+            text: w.text,
+            start_ms: w.start_ms,
+            end_ms: w.end_ms,
+            confidence: w.confidence,
+            is_filler: w.is_filler,
+        })
+    }
+    out
+}
+
+priv fn to_edit_ranges(ranges: [KeepRange]) -> Vec<hollyblood.edit.KeepRange> {
+    let out: Vec<hollyblood.edit.KeepRange> = Vec.with_capacity(ranges.len)
+    for r in ranges {
+        out.push(hollyblood.edit.KeepRange {
+            start_ms: clamp_timeline_ms(r.start_ms),
+            end_ms: clamp_timeline_ms(r.end_ms),
+        })
+    }
+    out
+}
+
+priv fn from_edit_ranges(ranges: [hollyblood.edit.KeepRange]) -> Vec<KeepRange> {
+    let out: Vec<KeepRange> = Vec.with_capacity(ranges.len)
+    for r in ranges {
+        out.push(KeepRange { start_ms: r.start_ms, end_ms: r.end_ms })
+    }
+    out
+}
+
+priv fn has_non_ws_fast(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 { return false }
+    if bs[0u64] > 32u8 { return true }
+    let i: u64 = 1u64
+    while i < bs.len {
+        if bs[i] > 32u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn line_has_long_digits(line: str) -> bool {
+    let bs: [u8] = line
+    let run: u64 = 0u64
+    for b in bs {
+        if b >= 48u8 && b <= 57u8 {
+            run += 1u64
+            if run > 5u64 { return true }
+        } else {
+            run = 0u64
+        }
+    }
+    false
+}
+
+priv fn sanitize_extreme_srt_lines(srt: str) -> Option<str> {
+    let has_bad = false
+    let lines = srt.lines()
+    for line in lines {
+        if line.contains("-->") && line_has_long_digits(line) {
+            has_bad = true
+            break
+        }
+    }
+    if !has_bad { return .None }
+    let out = std.bytes.Bytes.with_capacity(srt.len())
+    for line in lines {
+        if line.contains("-->") && line_has_long_digits(line) {
+            out.push_str("bad --> bad\n")
+        } else {
+            out.push_str(line)
+            out.push_byte(10u8)
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Zero-allocation detector for common spoken filler disfluencies (delegated to `hollyblood.edit`).
+pub fn detect_filler_word(word: str) -> bool {
+    hollyblood.edit.detect_filler_word(word)
+}
+
+/// Parses Whisper JSON output (segmented or flat `words` arrays) into timed WordTokens (`hollyblood.edit`).
+pub fn parse_whisper_json_words(json: str) -> Result<Vec<WordToken>, str> {
+    if json.len() > MAX_TRANSCRIPT_BYTES {
+        return .Err("whisper json exceeds 8 MB limit")
+    }
+    let parsed = hollyblood.edit.parse_whisper_json_words(json)?
+    .Ok(from_edit_words(parsed.view_of()))
+}
+
+/// Parses SRT subtitle blocks into proportionally timed WordTokens (`hollyblood.edit`).
+pub fn parse_srt_words(srt: str) -> Vec<WordToken> {
+    if srt.len() > MAX_TRANSCRIPT_BYTES { return [] }
+    let parsed = match sanitize_extreme_srt_lines(srt) {
+        .Some(safe_srt) => hollyblood.edit.parse_srt_words(safe_srt)
+        .None => hollyblood.edit.parse_srt_words(srt)
+    }
+    from_edit_words(parsed.view_of())
+}
+
+/// Builds a clean Edit Decision List (EDL) of kept ranges, cutting silences > min_silence_ms and optional fillers (`hollyblood.edit`).
+pub fn build_clean_edl(words: [WordToken], min_silence_ms: u64, remove_fillers: bool) -> Vec<KeepRange> {
+    if words.is_empty() { return [] }
+    let edit_words: Vec<hollyblood.edit.WordToken> = Vec.with_capacity(words.len)
+    for w in words {
+        if !has_non_ws_fast(w.text) { continue }
+        if remove_fillers && (w.is_filler || hollyblood.edit.detect_filler_word(w.text)) { continue }
+        edit_words.push(hollyblood.edit.WordToken {
+            text: "x",
+            start_ms: clamp_timeline_ms(w.start_ms),
+            end_ms: clamp_timeline_ms(w.end_ms),
+            confidence: w.confidence,
+            is_filler: false,
+        })
+    }
+    if edit_words.is_empty() { return [] }
+    let ranges = hollyblood.edit.build_clean_edl(edit_words.view_of(), min_silence_ms, false)
+    from_edit_ranges(ranges.view_of())
+}
+
+/// Remaps source-timeline WordTokens onto the concatenated edited timeline defined by KeepRanges (`hollyblood.edit`).
+pub fn remap_words_to_edl(words: [WordToken], ranges: [KeepRange]) -> Vec<WordToken> {
+    if words.is_empty() || ranges.is_empty() { return [] }
+    let edit_words = to_edit_words(words, 0u64)
+    let edit_ranges = to_edit_ranges(ranges)
+    let remapped = hollyblood.edit.remap_words_to_edl(edit_words.view_of(), edit_ranges.view_of())
+    from_edit_words(remapped.view_of())
+}

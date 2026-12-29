@@ -1,0 +1,238 @@
+namespace getzeny.auth
+
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceSummary {
+    pub project_id: str
+    pub workspace_id: str
+    pub slug: str
+    pub name: str
+    pub kind: str
+    pub role: str
+    pub created_at: i64
+}
+
+pub fn is_valid_role(role: str) -> bool {
+    role == "owner" || role == "admin" || role == "member" || role == "viewer"
+}
+
+pub fn role_rank(role: str) -> i64 {
+    if role == "owner" { return 4i64 }
+    if role == "admin" { return 3i64 }
+    if role == "member" { return 2i64 }
+    if role == "viewer" { return 1i64 }
+    0i64
+}
+
+pub fn has_role_at_least(role: str, required: str) -> bool {
+    let r = role_rank(role)
+    let req = role_rank(required)
+    r > 0i64 && req > 0i64 && r >= req
+}
+
+priv fn validate_workspace_kind(kind: str) -> Result<str, str> {
+    let clean = getzeny.web_core.ascii_lower_str(kind.trim())
+    if clean.is_empty() || clean.len() > 32u64 {
+        return .Err("Workspace kind must be 1..32 characters")
+    }
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        if !is_lower_alnum(b) && b != '-' && b != '_' {
+            return .Err("Workspace kind contains illegal character")
+        }
+    }
+    .Ok(clean)
+}
+
+priv fn workspace_exists(
+    mut db: bsqlite.Database,
+    project_id: str,
+    workspace_id: str,
+) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(project_id),
+        getzeny.web_core.sql_text(workspace_id),
+    ]
+    let qres = try db.query_params("SELECT 1 FROM auth_workspaces WHERE project_id = ? AND workspace_id = ?", params)
+    if qres is .Ok(rs) {
+        return !rs.rows.is_empty()
+    }
+    false
+}
+
+pub fn create_workspace(
+    mut db: bsqlite.Database,
+    project_id: str,
+    owner_user_id: str,
+    slug: str,
+    name: str,
+    kind: str,
+    now_s: i64,
+) -> Result<WorkspaceSummary, str> needs { std.sys.Fs, std.sys.Random } {
+    let tenant = match require_auth_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let owner = owner_user_id.trim()
+    if !is_safe_id(owner) {
+        return .Err("Invalid owner_user_id")
+    }
+    let clean_slug = match validate_workspace_slug(slug) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let clean_name = name.trim()
+    if clean_name.is_empty() || clean_name.len() > 128u64 {
+        return .Err("Workspace name must be 1..128 characters")
+    }
+    let clean_kind = match validate_workspace_kind(kind) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let rand_id = match random_hex(12u64) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let workspace_id = "ws_${rand_id}"
+    let began = auth_tx_open(mut db)
+    let ws_params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(workspace_id),
+        getzeny.web_core.sql_text(clean_slug),
+        getzeny.web_core.sql_text(clean_name),
+        getzeny.web_core.sql_text(clean_kind),
+        getzeny.web_core.sql_int(now_s),
+    ]
+    let ws_ins: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params("INSERT INTO auth_workspaces (project_id, workspace_id, slug, name, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)", ws_params)?)
+    } catch {
+        e => .Err(e)
+    }
+    if ws_ins is .Err(_) {
+        auth_tx_close(mut db, began, false)
+        return .Err("Workspace slug already exists or insert failed")
+    }
+    let mem_params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(workspace_id),
+        getzeny.web_core.sql_text(owner),
+        getzeny.web_core.sql_int(now_s),
+    ]
+    let mem_ins: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params("INSERT INTO auth_memberships (project_id, workspace_id, user_id, role, created_at) VALUES (?, ?, ?, 'owner', ?)", mem_params)?)
+    } catch {
+        e => .Err(e)
+    }
+    if mem_ins is .Err(_) {
+        auth_tx_close(mut db, began, false)
+        return .Err("Failed to create owner membership")
+    }
+    auth_tx_close(mut db, began, true)
+    .Ok(WorkspaceSummary {
+        project_id: tenant,
+        workspace_id: workspace_id,
+        slug: clean_slug,
+        name: clean_name,
+        kind: clean_kind,
+        role: "owner",
+        created_at: now_s,
+    })
+}
+
+pub fn add_member(
+    mut db: bsqlite.Database,
+    project_id: str,
+    workspace_id: str,
+    user_id: str,
+    role: str,
+    now_s: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let tenant = match require_auth_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let ws = workspace_id.trim()
+    let uid = user_id.trim()
+    if !is_safe_id(ws) || !is_safe_id(uid) {
+        return .Err("Invalid workspace_id or user_id")
+    }
+    let clean_role = getzeny.web_core.ascii_lower_str(role.trim())
+    if !is_valid_role(clean_role) {
+        return .Err("Invalid workspace role")
+    }
+    if !workspace_exists(mut db, tenant, ws) {
+        return .Err("Workspace not found in tenant")
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(ws),
+        getzeny.web_core.sql_text(uid),
+        getzeny.web_core.sql_text(clean_role),
+        getzeny.web_core.sql_int(now_s),
+    ]
+    let sql = "INSERT INTO auth_memberships (project_id, workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_id, workspace_id, user_id) DO UPDATE SET role = excluded.role"
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(_) => .Ok(true)
+        .Err(_) => .Err("Failed to upsert workspace membership")
+    }
+}
+
+pub fn get_member_role(
+    mut db: bsqlite.Database,
+    project_id: str,
+    workspace_id: str,
+    user_id: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let tenant = match require_auth_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(workspace_id.trim()),
+        getzeny.web_core.sql_text(user_id.trim()),
+    ]
+    let sql = "SELECT role FROM auth_memberships WHERE project_id = ? AND workspace_id = ? AND user_id = ?"
+    match try db.query_params(sql, params) {
+        .Ok(rs) => {
+            if rs.rows.is_empty() { .None } else { .Some(getzeny.web_core.row_str(rs.rows[0u64], 0u64)) }
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn list_user_workspaces(
+    mut db: bsqlite.Database,
+    project_id: str,
+    user_id: str,
+) -> Vec<WorkspaceSummary> needs { std.sys.Fs } {
+    let out: Vec<WorkspaceSummary> = []
+    let tenant = match require_auth_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return out
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(user_id.trim()),
+    ]
+    let sql = "SELECT w.project_id, w.workspace_id, w.slug, w.name, w.kind, m.role, w.created_at FROM auth_memberships m JOIN auth_workspaces w ON w.project_id = m.project_id AND w.workspace_id = m.workspace_id WHERE m.project_id = ? AND m.user_id = ? ORDER BY w.created_at ASC, w.workspace_id ASC"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        for row in rs.rows {
+            out.push(WorkspaceSummary {
+                project_id: getzeny.web_core.row_str(row, 0u64),
+                workspace_id: getzeny.web_core.row_str(row, 1u64),
+                slug: getzeny.web_core.row_str(row, 2u64),
+                name: getzeny.web_core.row_str(row, 3u64),
+                kind: getzeny.web_core.row_str(row, 4u64),
+                role: getzeny.web_core.row_str(row, 5u64),
+                created_at: getzeny.web_core.row_i64(row, 6u64),
+            })
+        }
+    }
+    out
+}

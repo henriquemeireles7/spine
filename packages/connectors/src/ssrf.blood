@@ -1,0 +1,277 @@
+namespace getzeny.connectors
+
+// ---------------------------------------------------------------------------
+// Fail-Closed Outbound URL & SSRF Guard (stacked on clot.lib.netguard + bloodkit.http)
+// ---------------------------------------------------------------------------
+
+priv const MAX_URL_BYTES: u64 = 4096u64
+
+@derive(std.Json, Eq, Show)
+pub struct ParsedUrl {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub path: str
+    pub raw: str
+}
+
+priv fn has_illegal_url_bytes(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 || b == 92u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 96u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_extra_forbidden_domain(host: str) -> bool {
+    let bs: [u8] = host
+    if bs.len == 0u64 { return false }
+    let last = bs[bs.len - 1u64]
+    if last == 108u8 {
+        return host == "local" || host == "internal"
+    }
+    if last == 97u8 {
+        return host == "home.arpa" || host.ends_with(".home.arpa") || host == "instance-data"
+    }
+    if last == 110u8 {
+        return host == "localhost.localdomain" || host.ends_with(".localhost.localdomain")
+    }
+    if last == 103u8 { return host == "metadata.goog" }
+    if last == 116u8 { return host == "ip6-localhost" }
+    if last == 107u8 { return host == "ip6-loopback" }
+    false
+}
+
+priv fn is_ascii_digits_range(bs: [u8], s: u64, e: u64) -> bool {
+    if s >= e { return false }
+    let i = s
+    while i < e {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_hex_int_range(bs: [u8], s: u64, e: u64) -> bool {
+    if e - s < 3u64 || bs[s] != 48u8 { return false }
+    let b1 = bs[s + 1u64]
+    if b1 != 120u8 && b1 != 88u8 { return false }
+    let i = s + 2u64
+    while i < e {
+        if std.enc.hex_nibble(bs[i]).is_none() { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Single-pass fail-closed guard for non-canonical IPv4 literals (octal/leading-zero, hex,
+/// single-int, short-form, or empty labels) and bare single-label hostnames after
+/// `bloodkit.http.parse_ipv4_strict` returns `.None`.
+priv fn has_obfuscated_ipv4_or_bare_host(bs: [u8]) -> Result<(), str> {
+    let n = bs.len
+    if n == 0u64 { return .Err("SSRF target blocked: reserved or obfuscated IPv4 literal") }
+    let pos: u64 = 0u64
+    let last_s: u64 = 0u64
+    let has_dot = false
+    while pos <= n {
+        let dot = std.bytes.find_byte(bs, pos, n, 46u8)
+        if dot == pos {
+            return .Err("SSRF target blocked: reserved or obfuscated IPv4 literal")
+        }
+        if dot - pos > 1u64 && bs[pos] == 48u8 && is_ascii_digits_range(bs, pos, dot) {
+            return .Err("SSRF target blocked: reserved or obfuscated IPv4 literal")
+        }
+        last_s = pos
+        if dot == n { break }
+        has_dot = true
+        pos = dot + 1u64
+    }
+    if is_ascii_digits_range(bs, last_s, n) || is_hex_int_range(bs, last_s, n) {
+        return .Err("SSRF target blocked: reserved or obfuscated IPv4 literal")
+    }
+    if !has_dot {
+        return .Err("SSRF target blocked: bare single-label hostname")
+    }
+    .Ok(())
+}
+
+priv fn is_ipv6_zero_prefix(g: [u16; 8], count: u64) -> bool {
+    let i: u64 = 0u64
+    while i < count {
+        if g[i] != 0u16 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_ipv6_v4_or_nat64(g: [u16; 8]) -> bool {
+    if is_ipv6_zero_prefix(g, 6u64) { return true }
+    if is_ipv6_zero_prefix(g, 5u64) && g[5u64] == 0xffffu16 {
+        let addr = (g[6u64].to_u32() << 16u32) | g[7u64].to_u32()
+        return bloodkit.http.is_ipv4_private_or_reserved(std.sys.Ipv4Addr { addr: addr })
+    }
+    if is_ipv6_zero_prefix(g, 4u64) && g[4u64] == 0xffffu16 && g[5u64] == 0u16 { return true }
+    if g[0u64] == 0x0064u16 && g[1u64] == 0xff9bu16 {
+        if g[2u64] == 0u16 && g[3u64] == 0u16 && g[4u64] == 0u16 && g[5u64] == 0u16 { return true }
+        if g[2u64] == 0x0001u16 { return true }
+    }
+    false
+}
+
+priv fn is_ipv6_special_prefix(g: [u16; 8]) -> bool {
+    if g[0u64] == 0x0100u16 && g[1u64] == 0u16 && g[2u64] == 0u16 && g[3u64] == 0u16 { return true }
+    if g[0u64] == 0x2001u16 {
+        if g[1u64] == 0u16 || g[1u64] == 0x0db8u16 { return true }
+        if g[1u64] == 0x0002u16 && g[2u64] == 0u16 { return true }
+    }
+    if g[0u64] == 0x2002u16 { return true }
+    if (g[0u64] & 0xfe00u16) == 0xfc00u16 { return true }
+    if (g[0u64] & 0xffc0u16) == 0xfe80u16 || (g[0u64] & 0xffc0u16) == 0xfec0u16 { return true }
+    (g[0u64] & 0xff00u16) == 0xff00u16
+}
+
+priv fn has_safe_ipv6_v4_tail(bs: [u8]) -> bool {
+    let n = bs.len
+    let dot = std.bytes.find_byte(bs, 0u64, n, 46u8)
+    if dot >= n { return true }
+    let last_colon: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == 58u8 { last_colon = i }
+        i += 1u64
+    }
+    if last_colon + 1u64 >= n { return false }
+    has_canonical_ipv4_shape(bs[(last_colon + 1u64)..n])
+}
+
+priv fn is_extra_reserved_ipv6(host: str) -> bool {
+    let bs: [u8] = host
+    if !has_safe_ipv6_v4_tail(bs) { return true }
+    match bloodkit.http.parse_ipv6_strict(host) {
+        .Some(groups) => is_ipv6_v4_or_nat64(groups) || is_ipv6_special_prefix(groups)
+        .None => true
+    }
+}
+
+priv fn is_exact_loopback_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+/// Guards against upstream `bloodkit.http.parse_strict_ipv4_bytes` u32 overflow on
+/// 10..=15-digit dotless or >3-digit labels (e.g. `"017700000001"`, `"9999999999"`) and
+/// leading-zero octets before delegating canonical IPv4 parsing and range checks to `bloodkit.http`.
+priv fn has_canonical_ipv4_shape(bs: [u8]) -> bool {
+    let n = bs.len
+    if n < 7u64 || n > 15u64 { return false }
+    let dots: u32 = 0u32
+    let run: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b == 46u8 {
+            if run == 0u32 { return false }
+            dots += 1u32
+            run = 0u32
+        } else if b >= 48u8 && b <= 57u8 {
+            if run == 0u32 && b == 48u8 && i + 1u64 < n && bs[i + 1u64] != 46u8 { return false }
+            run += 1u32
+            if run > 3u32 { return false }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    dots == 3u32 && run >= 1u32
+}
+
+priv fn validate_public_host(host: str) -> Result<(), str> {
+    let bs: [u8] = host
+    let n = bs.len
+    if n == 0u64 {
+        return .Err("SSRF target blocked: private, loopback, or reserved host")
+    }
+    // Canonical IPv4 fast path: delegate parsing + reserved-range check directly to bloodkit.http.
+    if has_canonical_ipv4_shape(bs) {
+        if bloodkit.http.parse_ipv4_strict(host) is .Some(v4) {
+            if bloodkit.http.is_ipv4_private_or_reserved(v4) {
+                return .Err("SSRF target blocked: reserved or obfuscated IPv4 literal")
+            }
+            return .Ok(())
+        }
+    }
+    // IPv6 literal fast path: parse once via bloodkit.http.parse_ipv6_strict.
+    if std.bytes.find_byte(bs, 0u64, n, 58u8) < n {
+        if is_extra_reserved_ipv6(host) {
+            return .Err("SSRF target blocked: reserved IPv6 address")
+        }
+        return .Ok(())
+    }
+    if clot.lib.netguard.is_blocked_host(host) || is_extra_forbidden_domain(host) {
+        return .Err("SSRF target blocked: private, loopback, or reserved host")
+    }
+    has_obfuscated_ipv4_or_bare_host(bs)
+}
+
+priv fn rebuild_path_tail(u: clot.lib.netguard.ParsedUrl) -> str {
+    if u.query.is_empty() && u.fragment.is_empty() {
+        return if u.path.is_empty() { "/" } else { u.path.clone() }
+    }
+    let out = std.bytes.Bytes.with_capacity(u.path.len() + u.query.len() + u.fragment.len() + 4u64)
+    out.push_str(u.path)
+    if !u.query.is_empty() {
+        out.push_byte(63u8)
+        out.push_str(u.query)
+    }
+    if !u.fragment.is_empty() {
+        out.push_byte(35u8)
+        out.push_str(u.fragment)
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "/" }
+}
+
+priv fn parse_validated_outbound_raw(url: str, allow_http_local: bool) -> Result<clot.lib.netguard.ParsedUrl, str> {
+    if url.is_empty() || url.len() > MAX_URL_BYTES || has_illegal_url_bytes(url) {
+        return .Err("URL is empty, too long, or contains illegal characters")
+    }
+    let u = match clot.lib.netguard.parse_url(url) {
+        .Some(parsed) => parsed
+        .None => return .Err("malformed outbound URL")
+    }
+    if u.has_userinfo {
+        return .Err("credentials in URL authority are forbidden")
+    }
+    if u.scheme != "https" && !(allow_http_local && u.scheme == "http") {
+        return .Err("forbidden URL scheme: only https:// is allowed")
+    }
+    if u.host.is_empty() || u.host.ends_with(".") {
+        return .Err("invalid hostname syntax in URL")
+    }
+    let exact_local = allow_http_local && is_exact_loopback_host(u.host)
+    if u.scheme == "http" && !exact_local {
+        return .Err("http:// is only permitted for loopback when allow_http_local is true")
+    }
+    if !exact_local {
+        validate_public_host(u.host)?
+    }
+    .Ok(u)
+}
+
+/// Strictly validates an outbound URL against SSRF, scheme smuggling, credential injection,
+/// and obfuscated/private IP literals. Enforces `https://` unless `allow_http_local` is true
+/// and the target is exact loopback (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn validate_outbound_url(url: str, allow_http_local: bool) -> Result<ParsedUrl, str> {
+    let u = parse_validated_outbound_raw(url, allow_http_local)?
+    .Ok(ParsedUrl {
+        scheme: u.scheme.clone(),
+        host: u.host.clone(),
+        port: u.port,
+        path: rebuild_path_tail(u),
+        raw: url.clone(),
+    })
+}

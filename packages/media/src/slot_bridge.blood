@@ -1,0 +1,33 @@
+/// Alignment helpers connecting `getzeny.media` (`hollyblood_bridge`) to the Spine opt-in `MediaPluginSlot`.
+namespace getzeny.media
+
+/// Normalized slot descriptor matching Spine's `media.hollyblood` plugin slot contract.
+@derive(std.Json, Eq, Show)
+pub struct HollybloodSlotDescriptor {
+    pub slot_id: str = "media.hollyblood"
+    pub preset: str
+    pub width: u32
+    pub height: u32
+    pub fps: u32
+    pub duration_ms: u64
+    pub dry_run: bool = true
+    pub toolchain_mode: str = "dry_run_only"
+}
+
+/// Validates a `BloodshotFilmRequest` and produces a Spine-aligned `HollybloodSlotDescriptor`.
+pub fn describe_hollyblood_slot(
+    req: BloodshotFilmRequest,
+) -> Result<HollybloodSlotDescriptor, str> needs { std.sys.Fs, std.sys.Env } {
+    let _ = validate_bloodshot_request(req)?
+    let tc = hollyblood_doctor()
+    .Ok(HollybloodSlotDescriptor {
+        slot_id: "media.hollyblood",
+        preset: cinema_template_slug(req.template),
+        width: req.width,
+        height: req.height,
+        fps: req.fps,
+        duration_ms: req.duration_ms,
+        dry_run: req.dry_run,
+        toolchain_mode: tc.mode,
+    })
+}

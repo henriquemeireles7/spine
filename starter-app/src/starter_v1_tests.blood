@@ -1,0 +1,316 @@
+namespace starter_app
+
+test "v1 metrics endpoint renders Prometheus text and JSON with live request counters" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-metrics")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "metrics.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        let obs = new_starter_observability()
+
+        let _ = handle_request_observed(mut db, mut obs, cfg, make_req("GET", "/healthz", "", ""))
+        let _ = handle_request_observed(mut db, mut obs, cfg, make_req("GET", "/readyz", "", ""))
+
+        let (prom, _l1) = handle_request_observed(mut db, mut obs, cfg, make_req("GET", "/metrics", "", ""))
+        assert prom.status == 200u16
+        assert prom.content_type.contains("text/plain")
+        assert prom.body.contains("spine_requests_total 2")
+        assert prom.body.contains("spine_request_duration_ms{quantile=\"0.95\"}")
+        assert prom.body.contains("spine_route_requests_total{surface=\"http\",route=\"GET /healthz\"} 1")
+
+        let (jm, _l2) = handle_request_observed(mut db, mut obs, cfg, make_req("GET", "/metrics", "format=json", ""))
+        assert jm.status == 200u16
+        assert jm.content_type.contains("application/json")
+        assert jm.body.contains("\"requests_total\":3")
+        assert jm.body.contains("\"latency_ms\":")
+        assert jm.body.contains("\"routes\":[")
+    }
+}
+
+test "v1 errors endpoint persists and fingerprints server faults, not client mistakes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-errs")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "errors.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        let obs = new_starter_observability()
+
+        // Client mistakes (unknown route, missing auth) are logged and counted, never stored.
+        let (r1, l1) = handle_request_observed(mut db, mut obs, cfg, make_req("GET", "/api/does-not-exist", "", ""))
+        let (r2, _l2) = handle_request_observed(mut db, mut obs, cfg, make_req("GET", "/api/errors", "", ""))
+        assert r1.status == 404u16 && r2.status == 401u16
+        assert l1.contains("\"error_code\":\"HTTP_404\"")
+        assert obs.metrics.status_4xx == 2u64
+        let (none, _) = handle_request_observed(mut db, mut obs, cfg, make_member_req(cfg, "GET", "/api/errors", "limit=10", ""))
+        assert none.status == 200u16 && none.body.contains("\"open_unique\":0")
+
+        // Two identical server faults -> one fingerprint with count 2.
+        let req = make_req("GET", "/api/jobs/stats", "", "")
+        for i in 0u64..2u64 {
+            let trace = resolve_trace_context(req, 90u64 + i, 1000i64)
+            let fault = getzeny.web_core.error_response(500u16, "boom")
+            let (r5, _) = finalize_observed_request(mut db, mut obs, cfg, req, move fault, "GET /api/jobs/stats", trace, 1000i64)
+            assert r5.status == 500u16
+        }
+        let (errs, _l3) = handle_request_observed(mut db, mut obs, cfg, make_member_req(cfg, "GET", "/api/errors", "limit=10", ""))
+        assert errs.status == 200u16
+        assert errs.body.contains("\"open_unique\":1")
+        assert errs.body.contains("\"open_occurrences\":2")
+        assert errs.body.contains("\"code\":\"HTTP_500\"")
+        assert errs.body.contains("\"fingerprint\":\"err_")
+    }
+}
+
+test "v1 openapi and agent-map endpoints serve valid deterministic contract specs" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+
+        let oa = handle_request(mut db, cfg, make_req("GET", "/api/openapi.json", "", ""))
+        assert oa.status == 200u16
+        assert oa.body.contains("\"openapi\":\"3.1.0\"")
+        assert oa.body.contains("\"/api/checkout\"")
+        assert oa.body.contains("\"/api/flows/transition\"")
+        assert oa.body.contains("\"x-spine-money-gated\":true")
+
+        let am = handle_request(mut db, cfg, make_req("GET", "/api/agent-map.json", "", ""))
+        assert am.status == 200u16
+        assert am.body.contains("\"schema_version\":\"spine.agent_map.v1\"")
+        assert am.body.contains("\"starter-app.create_checkout\"")
+        assert am.body.contains("\"starter-app.flow_transition\"")
+        assert am.body == getzeny.contract.gen_agent_map(starter_contract_spec())
+    }
+}
+
+test "v1 flows transition endpoint executes bloodflows state machine and XSS-safe UI models" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-flows")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "flows-main.db")
+        let db = open_starter_db(db_path.clone())?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.db_path = db_path
+
+        let req = make_member_req(
+            cfg,
+            "POST",
+            "/api/flows/transition",
+            "",
+            "{\"instance_id\":\"onb-001\",\"note\":\"Approve <script>alert(1)</script>\",\"idempotency_key\":\"idem-1\"}",
+        )
+        let resp = handle_request(mut db, cfg, req)
+        assert resp.status == 200u16
+        assert resp.body.contains("\"ok\":true")
+        assert resp.body.contains("\"instance_id\":\"onb-001\"")
+        assert resp.body.contains("spine-flow-badge")
+        assert resp.body.contains("spine-flow-timeline")
+        assert !resp.body.contains("<script>")
+        assert resp.body.contains("&lt;script&gt;")
+    }
+}
+
+test "v1 wide-event logs propagate W3C traceparent and scrub Bearer and Stripe secrets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-redact")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "redact.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        let obs = new_starter_observability()
+
+        let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let fake_stripe = "${"sk_"}${"live_"}99998888777766665555"
+        let fake_bearer = "tok_ultra_secret_bearer_987654321"
+        let req = getzeny.web_core.HttpRequest {
+            method: "GET",
+            path: "/api/secret-probe",
+            query: "key=${fake_stripe}",
+            auth_header: "Bearer ${fake_bearer}",
+            headers: [getzeny.web_core.HttpHeader { name: "traceparent", value: incoming_tp }],
+        }
+        let (resp, log_line) = handle_request_observed(mut db, mut obs, cfg, req)
+        assert resp.status == 404u16
+        assert resp.extra_headers.contains("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-")
+        assert log_line.contains("\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"")
+        assert log_line.contains("[REDACTED]")
+        assert !log_line.contains(fake_stripe)
+        assert !log_line.contains(fake_bearer)
+
+        let errs = getzeny.observe.error_summary_json(mut db, cfg.project_id, 10i64)
+        assert !errs.contains(fake_stripe)
+        assert !errs.contains(fake_bearer)
+    }
+}
+
+test "v1 TenantScope denies cross-tenant workspace and flow access fail-closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-tenant")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "tenant.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+
+        // 1. Direct TenantScope proof: unverified session fails (401); cross-tenant row fails (403)
+        let unverified = try verify_workspace_tenant_scope("tenant_a", "usr_1", "member", false)
+        assert unverified is .Err(e) && e.http_status == 401u16
+
+        let scope = verify_workspace_tenant_scope("tenant_a", "usr_1", "member", true)?
+        let cross = try assert_workspace_tenant_access(scope, "tenant_b")
+        assert cross is .Err(e) && e.http_status == 403u16 && e.code == "CROSS_TENANT_ACCESS"
+
+        // 2. Live HTTP cross-tenant attempt on POST /api/workspaces returns 403
+        let tok = getzeny.web_core.sign_session_token(cfg.signing_secret, "usr_alice", cfg.project_id, now_epoch_s() + 3600i64)
+        assert tok is .Ok(_)
+        if tok is .Ok(session_tok) {
+            let evil_ws = getzeny.web_core.HttpRequest {
+                method: "POST",
+                path: "/api/workspaces",
+                query: "",
+                cookie_header: "gz_session=${session_tok}",
+                body: "{\"slug\":\"hijack\",\"name\":\"Hijack\",\"tenant_id\":\"other_tenant\"}",
+            }
+            let r = handle_request(mut db, cfg, evil_ws)
+            assert r.status == 403u16
+            assert r.body.contains("CROSS_TENANT_ACCESS")
+        }
+
+        // 3. Live HTTP cross-tenant attempt on POST /api/flows/transition returns 403
+        let evil_flow = make_member_req(cfg, "POST", "/api/flows/transition", "", "{\"instance_id\":\"x1\",\"tenant_id\":\"other_tenant\"}")
+        let rf = handle_request(mut db, cfg, evil_flow)
+        assert rf.status == 403u16
+        assert rf.body.contains("CROSS_TENANT_ACCESS")
+    }
+}
+
+test "v1 MoneyGate fails closed on live checkout and enforces approval scope and cap" {
+    // 1. Live mode without approval token fails closed (403 MONEY_APPROVAL_REQUIRED)
+    let no_tok = try evaluate_checkout_policy("live", 2500i64, .None)
+    assert no_tok is .Err(e) && e.http_status == 403u16 && e.code == "MONEY_APPROVAL_REQUIRED"
+
+    // 2. Negative cents fails closed (400 INVALID_CENTS)
+    let neg = try evaluate_checkout_policy("test", -100i64, .None)
+    assert neg is .Err(e) && e.http_status == 400u16 && e.code == "INVALID_CENTS"
+
+    // 3. Wrong scope token fails closed (403 MONEY_SCOPE_MISMATCH)
+    let bad_scope = getzeny.guard.FounderApprovalToken {
+        token_id: "fat_01",
+        scope: "ads.budget",
+        max_cents: 5000i64,
+        approved_by: "founder",
+    }
+    let scope_err = try evaluate_checkout_policy("live", 2500i64, .Some(bad_scope))
+    assert scope_err is .Err(e) && e.code == "MONEY_SCOPE_MISMATCH"
+
+    // 4. Amount above cap fails closed (403 MONEY_CAP_EXCEEDED)
+    let low_cap = getzeny.guard.FounderApprovalToken {
+        token_id: "fat_02",
+        scope: "checkout.live",
+        max_cents: 1000i64,
+        approved_by: "founder",
+    }
+    let cap_err = try evaluate_checkout_policy("live", 2500i64, .Some(low_cap))
+    assert cap_err is .Err(e) && e.code == "MONEY_CAP_EXCEEDED"
+
+    // 5. Valid scoped token within cap authorizes
+    let ok_tok = getzeny.guard.FounderApprovalToken {
+        token_id: "fat_03",
+        scope: "checkout.live",
+        max_cents: 5000i64,
+        approved_by: "founder",
+    }
+    let ok_dec = evaluate_checkout_policy("live", 2500i64, .Some(ok_tok))?
+    assert ok_dec.allowed && ok_dec.approval_token_id == "fat_03"
+}
+
+test "v1 contract generate_all passes check_drift and fails closed when artifact is mutated" {
+    let spec = starter_contract_spec()
+    let gen = getzeny.contract.generate_all(spec)
+    assert gen is .Ok(_)
+    if gen is .Ok(files) {
+        assert files.len() == 8u64
+        let clean = getzeny.contract.check_drift(spec, files.view_of())
+        assert clean.ok
+        assert clean.checked_count == 8u64
+        assert clean.drift_count == 0u64
+
+        // Mutate one generated artifact -> check_drift MUST fail with Stale/HandEdited diagnostic
+        let mutated = files.clone()
+        mutated[0u64].content = "// hand edited drift\n"
+        let drifted = getzeny.contract.check_drift(spec, mutated.view_of())
+        assert !drifted.ok
+        assert drifted.drift_count == 1u64
+        assert drifted.diagnostics[0u64].kind == .HandEdited
+    }
+}
+
+test "v1 guard check_dag passes starter 5-tier DAG and rejects upward or cross-surface violations" {
+    let ok_rep = verify_starter_dag()
+    assert ok_rep.ok
+    assert ok_rep.module_count == 8u64
+    assert ok_rep.violations.is_empty()
+
+    // Inject upward import (Domain -> Surfaces) + cross-surface import (web -> mcp) -> must fail
+    let mods = starter_architecture_modules()
+    let bad_edges = starter_architecture_edges()
+    bad_edges.push(getzeny.guard.ImportEdge { from_module: "starter_app.domain", to_module: "starter_app.surfaces_web" })
+    bad_edges.push(getzeny.guard.ImportEdge { from_module: "starter_app.surfaces_web", to_module: "starter_app.surfaces_mcp" })
+    let bad_rep = getzeny.guard.check_dag(mods.view_of(), bad_edges.view_of())
+    assert !bad_rep.ok
+    assert bad_rep.violations.len() >= 2u64
+}
+
+test "v1 flagship macOS chrome bundle installs Info.plist Launcher.swift and desktop-chrome.css" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-macos")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let cfg = default_starter_config()
+        let out_dir = std.path.join(root, "dist")
+
+        let (code, body) = run_bundle_command(cfg, .Some(out_dir.clone()), "/usr/local/bin/${APP_SLUG}")
+        assert code == 0u8
+        assert body.contains("Launcher.swift")
+        assert body.contains("desktop-chrome.css")
+
+        let res_dir = std.path.join(std.path.join(std.path.join(out_dir, "${APP_DISPLAY_NAME}.app"), "Contents"), "Resources")
+        let swift_src = std.sys.Fs.read_text(std.path.join(res_dir, "Launcher.swift"))?
+        assert swift_src.contains("NSVisualEffectView")
+        assert swift_src.contains("titlebarAppearsTransparent = true")
+        assert swift_src.contains("WKWebView")
+
+        let chrome_css = std.sys.Fs.read_text(std.path.join(res_dir, "desktop-chrome.css"))?
+        assert chrome_css.contains("--spine-titlebar-height")
+        assert chrome_css.contains("overscroll-behavior: none")
+    }
+}
+
+test "v1 dashboard bloodui SEO audit scores 100 with zero errors and WCAG AA preset parity" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+
+        let html = render_dashboard_html(mut db, cfg)
+        let seo_in = build_dashboard_seo_input(cfg, html)
+        let rep = getzeny.ui.audit_page_seo(seo_in)
+        assert rep.ok
+        assert rep.error_count == 0u64
+        assert rep.score == 100u64
+        assert getzeny.ui.verify_bloodui_preset_aa(getzeny.ui.bloodui_preset_for_app(cfg.ui_theme_id))?
+
+        let live = handle_request(mut db, cfg, make_req("GET", "/api/seo-audit", "", ""))
+        assert live.status == 200u16
+        assert live.body.contains("\"ok\":true")
+        assert live.body.contains("\"score\":100")
+        assert live.body.contains("\"findings\":[]")
+    }
+}

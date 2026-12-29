@@ -1,0 +1,334 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Missed-Payment Recovery Poller, Refund Guard & Visa VAMP Dispute Monitor
+// ---------------------------------------------------------------------------
+
+pub const DUNNING_DAY0_OFFSET_SECS: i64 = 0i64
+pub const DUNNING_DAY2_OFFSET_SECS: i64 = 172_800i64
+pub const DUNNING_DAY5_OFFSET_SECS: i64 = 432_000i64
+pub const VAMP_HARD_STOP_RATIO: f64 = 0.005
+pub const VAMP_WATCH_RATIO: f64 = 0.003
+
+@derive(std.Json, Eq, Show)
+pub struct DunningItem {
+    pub project_id: str
+    pub dunning_id: str
+    pub subscription_id: str
+    pub customer_ref: str
+    pub source_event_id: str
+    pub attempt_no: i64
+    pub scheduled_at: i64
+    pub status: str
+    pub last_error: str = ""
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RefundRequest {
+    pub project_id: str
+    pub refund_id: str
+    pub charge_id: str
+    pub subscription_id: str = ""
+    pub gross_cents: i64
+    pub refund_cents: i64
+    pub reason: str = ""
+    pub approval_token: str = ""
+    pub expected_approval_token: str = ""
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RefundDecision {
+    pub allowed: bool
+    pub error_code: str = ""
+    pub error_message: str = ""
+    pub auto_heal_allowed: bool = false
+    pub project_id: str = ""
+    pub refund_id: str = ""
+    pub charge_id: str = ""
+    pub refund_cents: i64 = 0
+    pub approval_hash: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VampStatus {
+    pub project_id: str
+    pub charges: i64
+    pub disputes: i64
+    pub ratio: Option<f64>
+    pub hard_stop: bool
+    pub level: str
+    pub recommended_action: str
+}
+
+// ---------------------------------------------------------------------------
+// Missed-Payment Recovery Poller (Dunning Queue)
+// ---------------------------------------------------------------------------
+
+priv const DUNNING_COLS: str = "project_id, dunning_id, subscription_id, customer_ref, source_event_id, attempt_no, scheduled_at, status, last_error, updated_at"
+
+priv fn decode_dunning(row: bsqlite.OutRow) -> DunningItem {
+    DunningItem {
+        project_id: row_str(row, 0u64),
+        dunning_id: row_str(row, 1u64),
+        subscription_id: row_str(row, 2u64),
+        customer_ref: row_str(row, 3u64),
+        source_event_id: row_str(row, 4u64),
+        attempt_no: row_i64(row, 5u64),
+        scheduled_at: row_i64(row, 6u64),
+        status: row_str(row, 7u64),
+        last_error: row_str(row, 8u64),
+        updated_at: row_i64(row, 9u64),
+    }
+}
+
+pub fn enqueue_dunning_schedule(
+    mut db: bsqlite.Database,
+    project_id: str,
+    subscription_id: str,
+    customer_ref: str,
+    source_event_id: str,
+    failed_at_sec: i64,
+    now_sec: i64,
+) -> Vec<DunningItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_valid_project_id(project_id) || subscription_id.trim().is_empty() || source_event_id.trim().is_empty() {
+        return []
+    }
+    if failed_at_sec <= 0i64 || failed_at_sec > 9_223_372_036_854_775_807i64 - DUNNING_DAY5_OFFSET_SECS {
+        return []
+    }
+    let offsets: Vec<i64> = [DUNNING_DAY0_OFFSET_SECS, DUNNING_DAY2_OFFSET_SECS, DUNNING_DAY5_OFFSET_SECS]
+    let out: Vec<DunningItem> = []
+    let sql = "INSERT OR IGNORE INTO pay_dunning_queue (${DUNNING_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)"
+    let attempt: i64 = 1i64
+    for offset in offsets {
+        let did = "${subscription_id}:${source_event_id}:a${attempt}"
+        let sched = failed_at_sec + offset
+        let params: Vec<bsqlite.OwnedVal> = [
+            sql_text(project_id), sql_text(did), sql_text(subscription_id),
+            sql_text(customer_ref), sql_text(source_event_id), sql_int(attempt),
+            sql_int(sched), sql_int(now_sec),
+        ]
+        let _ = db.exec_params(sql, params)?
+        out.push(DunningItem {
+            project_id: project_id.clone(),
+            dunning_id: did,
+            subscription_id: subscription_id.clone(),
+            customer_ref: customer_ref.clone(),
+            source_event_id: source_event_id.clone(),
+            attempt_no: attempt,
+            scheduled_at: sched,
+            status: "pending",
+            updated_at: now_sec,
+        })
+        attempt += 1i64
+    }
+    out
+}
+
+pub fn poll_due_dunning(
+    mut db: bsqlite.Database,
+    project_id: str,
+    now_sec: i64,
+    limit: i64,
+) -> Vec<DunningItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_valid_project_id(project_id) || limit <= 0i64 {
+        return []
+    }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_int(now_sec), sql_int(limit)]
+    let rs = db.query_params(
+        "SELECT ${DUNNING_COLS} FROM pay_dunning_queue WHERE project_id = ? AND status = 'pending' AND scheduled_at <= ? ORDER BY scheduled_at ASC, attempt_no ASC LIMIT ?",
+        params,
+    )?
+    let out: Vec<DunningItem> = []
+    for row in rs.rows {
+        out.push(decode_dunning(row))
+    }
+    out
+}
+
+pub fn mark_dunning_attempt(
+    mut db: bsqlite.Database,
+    project_id: str,
+    dunning_id: str,
+    new_status: str,
+    error_msg: str,
+    now_sec: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let valid = new_status == "sent" || new_status == "recovered" || new_status == "failed" || new_status == "canceled"
+    if !is_valid_project_id(project_id) || !valid {
+        return false
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(new_status), sql_text(error_msg), sql_int(now_sec),
+        sql_text(project_id), sql_text(dunning_id),
+    ]
+    let n = db.exec_params(
+        "UPDATE pay_dunning_queue SET status = ?, last_error = ?, updated_at = ? WHERE project_id = ? AND dunning_id = ?",
+        params,
+    )?
+    n > 0i64
+}
+
+pub fn cancel_dunning_for_subscription(
+    mut db: bsqlite.Database,
+    project_id: str,
+    subscription_id: str,
+    now_sec: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_int(now_sec), sql_text(project_id), sql_text(subscription_id)]
+    db.exec_params(
+        "UPDATE pay_dunning_queue SET status = 'canceled', updated_at = ? WHERE project_id = ? AND subscription_id = ? AND status = 'pending'",
+        params,
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Failed-Refund Guard (Blocks Duplicates, Caps <= Gross, Requires Approval)
+// ---------------------------------------------------------------------------
+
+priv fn reject_refund(req: RefundRequest, code: str, msg: str) -> RefundDecision {
+    RefundDecision {
+        allowed: false,
+        error_code: code.clone(),
+        error_message: msg.clone(),
+        auto_heal_allowed: false,
+        project_id: req.project_id.clone(),
+        refund_id: req.refund_id.clone(),
+        charge_id: req.charge_id.clone(),
+        refund_cents: req.refund_cents,
+    }
+}
+
+priv fn validate_refund_request(req: RefundRequest) -> Option<(str, str)> {
+    if !is_valid_project_id(req.project_id) {
+        return .Some(("INVALID_PROJECT_ID", "project_id is required and must be valid"))
+    }
+    if req.refund_id.trim().is_empty() || req.charge_id.trim().is_empty() {
+        return .Some(("EMPTY_REQUIRED_FIELD", "refund_id and charge_id are required"))
+    }
+    if req.gross_cents <= 0i64 || req.gross_cents > 900_000_000_000_000i64 || req.refund_cents <= 0i64 {
+        return .Some(("INVALID_AMOUNT", "gross_cents and refund_cents must be > 0 within safe bounds"))
+    }
+    if req.refund_cents > req.gross_cents {
+        return .Some(("REFUND_EXCEEDS_GROSS", "refund_cents cannot exceed gross_cents"))
+    }
+    if !getzeny.mcp_kit.verify_founder_approval(req.approval_token, req.expected_approval_token) {
+        return .Some(("APPROVAL_TOKEN_REQUIRED", "Refund requires an approval_token matching the host founder token (expected_approval_token); auto_heal_allowed is false"))
+    }
+    .None
+}
+
+pub fn request_refund(
+    mut db: bsqlite.Database,
+    req: RefundRequest,
+) -> RefundDecision needs { std.sys.Fs } fails { bsqlite.Error } {
+    if validate_refund_request(req) is .Some((code, msg)) {
+        return reject_refund(req, code, msg)
+    }
+    let approval_hash = sha256_hex_str(req.approval_token)
+    let sql = "INSERT OR IGNORE INTO pay_refunds (project_id, refund_id, charge_id, subscription_id, gross_cents, refund_cents, reason, approval_hash, auto_heal_allowed, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'approved', ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(req.project_id), sql_text(req.refund_id), sql_text(req.charge_id),
+        sql_text(req.subscription_id), sql_int(req.gross_cents), sql_int(req.refund_cents),
+        sql_text(req.reason), sql_text(approval_hash), sql_int(req.created_at),
+    ]
+    let inserted = db.exec_params(sql, params)?
+    if inserted == 0i64 {
+        return reject_refund(req, "DUPLICATE_REFUND_BLOCKED", "A refund for this charge_id or refund_id already exists in this project")
+    }
+    RefundDecision {
+        allowed: true,
+        auto_heal_allowed: false,
+        project_id: req.project_id.clone(),
+        refund_id: req.refund_id.clone(),
+        charge_id: req.charge_id.clone(),
+        refund_cents: req.refund_cents,
+        approval_hash: approval_hash,
+    }
+}
+
+pub fn has_refund_for_charge(
+    mut db: bsqlite.Database,
+    project_id: str,
+    charge_id: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(charge_id)]
+    let rs = db.query_params(
+        "SELECT 1 FROM pay_refunds WHERE project_id = ? AND charge_id = ? LIMIT 1",
+        params,
+    )?
+    !rs.rows.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Visa VAMP Dispute Monitor (Unknown -> None, Hard Stop at >= 0.005 / 0.50%)
+// ---------------------------------------------------------------------------
+
+pub fn evaluate_vamp_status(project_id: str, charges: i64, disputes: i64) -> VampStatus {
+    if charges <= 0i64 || disputes < 0i64 {
+        return VampStatus {
+            project_id: project_id.clone(),
+            charges: charges,
+            disputes: disputes,
+            ratio: .None,
+            hard_stop: false,
+            level: "unknown",
+            recommended_action: "none",
+        }
+    }
+    let ratio = disputes.to_f64() / charges.to_f64()
+    // Exact integer cross-multiplication avoids IEEE-754 boundary rounding at 0.50% (1/200) and 0.30% (3/1000).
+    let safe_mul = charges <= 9_000_000_000_000_000i64 && disputes <= 9_000_000_000_000_000i64
+    let hard_stop = if disputes >= charges {
+        true
+    } else if safe_mul {
+        disputes * 200i64 >= charges
+    } else {
+        ratio >= VAMP_HARD_STOP_RATIO
+    }
+    if hard_stop {
+        return VampStatus {
+            project_id: project_id.clone(),
+            charges: charges,
+            disputes: disputes,
+            ratio: .Some(ratio),
+            hard_stop: true,
+            level: "halt_scale",
+            recommended_action: "pause_paid_ads_and_refund_shield",
+        }
+    }
+    let watch = if safe_mul { disputes * 1000i64 >= charges * 3i64 } else { ratio >= VAMP_WATCH_RATIO }
+    let level = if watch { "watch" } else { "healthy" }
+    let action = if watch { "review_dispute_drivers" } else { "none" }
+    VampStatus {
+        project_id: project_id.clone(),
+        charges: charges,
+        disputes: disputes,
+        ratio: .Some(ratio),
+        hard_stop: false,
+        level: level,
+        recommended_action: action,
+    }
+}
+
+pub fn compute_project_vamp_status(
+    mut db: bsqlite.Database,
+    project_id: str,
+) -> VampStatus needs { std.sys.Fs } fails { bsqlite.Error } {
+    let charge_params: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(project_id)]
+    let charge_rs = db.query_params(
+        "SELECT COUNT(*) FROM (SELECT charge_id FROM pay_affiliate_splits WHERE project_id = ? AND charge_id != '' UNION SELECT charge_id FROM pay_events WHERE project_id = ? AND applied = 1 AND charge_id != '' AND event_type IN ('checkout.session.completed', 'invoice.paid', 'invoice.payment_succeeded'))",
+        charge_params,
+    )?
+    let charges = if charge_rs.rows.is_empty() { 0i64 } else { row_i64(charge_rs.rows[0u64], 0u64) }
+
+    let disp_params: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(project_id)]
+    let disp_rs = db.query_params(
+        "SELECT COUNT(*) FROM (SELECT charge_id FROM pay_affiliate_splits WHERE project_id = ? AND disputed = 1 AND charge_id != '' UNION SELECT charge_id FROM pay_events WHERE project_id = ? AND applied = 1 AND charge_id != '' AND event_type = 'charge.dispute.created')",
+        disp_params,
+    )?
+    let disputes = if disp_rs.rows.is_empty() { 0i64 } else { row_i64(disp_rs.rows[0u64], 0u64) }
+    evaluate_vamp_status(project_id, charges, disputes)
+}

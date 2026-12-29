@@ -1,0 +1,367 @@
+namespace getzeny.web_core
+
+// Incremental non-blocking HTTP request reader for the polled server.
+// Accumulates bytes across poll wakeups with O(N) header scanning (`scanned_to`),
+// strict header/body size caps (431/413), and bounded work per wakeup.
+
+priv const MAX_READ_STEPS_PER_TICK: u64 = 16u64
+
+/// Which poll interest a socket holds right now. Changes only through `want_armed`, so a
+/// keep-alive socket stays registered across requests instead of a DEL+ADD pair each time.
+@derive(Eq, Show, Copy)
+priv enum Armed { Off, Read, Write }
+
+/// Per-connection incremental non-blocking HTTP request accumulator.
+priv struct ReadingConn {
+    raw: i32
+    token: u64
+    armed: Armed
+    buf: std.bytes.Bytes
+    scanned_to: u64 = 0u64
+    have_headers: bool = false
+    hdr_end: u64 = 0u64
+    content_length: u64 = 0u64
+    cap: u64 = 0u64
+    deadline_ms: i64 = 0i64
+    served: u64 = 0u64
+    expect_continue: bool = false
+    head_guarded: bool = false
+}
+
+priv enum StepRead {
+    Idle
+    NeedMore
+    NeedHeadGuard(HttpRequest)
+    Ready(HttpRequest)
+    Fail(HttpResponse)
+    Eof
+    Closed
+}
+
+priv enum HeadScanOutcome {
+    More
+    Done
+    Fail(HttpResponse)
+    NeedGuard(HttpRequest)
+}
+
+priv fn effective_read_budget_ms(cfg: PolledServerConfig) -> i64 {
+    if cfg.read_timeout_ms <= 0i64 { DEFAULT_READ_TIMEOUT_MS } else { cfg.read_timeout_ms }
+}
+
+/// Fast-path single-recv read into a reusable scratch buffer to avoid allocating a `ReadingConn`
+/// for the common case where an entire HTTP request arrives in one packet.
+priv enum FastRead {
+    Idle
+    Ready(HttpRequest, std.bytes.Bytes)
+    Partial(ReadingConn)
+    NeedHeadGuard(ReadingConn, HttpRequest)
+    Fail(HttpResponse)
+    Eof
+    Closed
+}
+
+priv fn run_static_head_guards(bs: [u8], pos: u64, cfg: PolledServerConfig) -> Option<HttpResponse> {
+    if !cfg.allowed_hosts.is_empty() {
+        if check_head_allowed_hosts(bs, pos, cfg.allowed_hosts.view_of()) is .Some(denied) {
+            return .Some(denied)
+        }
+    }
+    if cfg.same_origin_mutations {
+        if check_head_same_origin(bs, pos, cfg.allowed_origin) is .Some(denied) {
+            return .Some(denied)
+        }
+    }
+    .None
+}
+
+priv fn step_fresh_read(
+    mut scratch: std.bytes.Bytes,
+    raw: i32,
+    token: u64,
+    armed: Armed,
+    served: u64,
+    now: i64,
+    cfg: PolledServerConfig,
+    has_head_guard: bool,
+) -> FastRead needs { std.sys.Net } {
+    scratch.clear()
+    let fd = std.os.from_raw(raw)
+    let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut scratch, 32_768u64)?) } catch { e => .Err(e) }
+    let _r = std.os.into_raw(move fd)
+    match got {
+        .Ok(0u64) => .Eof
+        .Err(std.sys.IoError { kind, .. }) => if kind is .WouldBlock { .Idle } else { .Closed }
+        .Ok(_) => finish_fresh_read(scratch.view_of(), raw, token, armed, served, now, cfg, has_head_guard)
+    }
+}
+
+priv fn build_partial_body_conn(
+    bs: [u8],
+    raw: i32,
+    token: u64,
+    armed: Armed,
+    served: u64,
+    now: i64,
+    cfg: PolledServerConfig,
+    hdr_end: u64,
+    clen: u64,
+    cap: u64,
+    expect_continue: bool,
+) -> ReadingConn {
+    let consumed = hdr_end + clen
+    let own = std.bytes.Bytes.with_capacity(std.num.clamp(consumed, 2048u64, 65_536u64))
+    own.push_bytes(bs)
+    ReadingConn {
+        raw: raw,
+        token: token,
+        armed: armed,
+        buf: move own,
+        scanned_to: bs.len(),
+        have_headers: true,
+        hdr_end: hdr_end,
+        content_length: clen,
+        cap: cap,
+        deadline_ms: sat_add_i64(now, effective_read_budget_ms(cfg)),
+        served: served,
+        expect_continue: expect_continue,
+    }
+}
+
+priv fn finish_fresh_read_with_headers(
+    bs: [u8],
+    pos: u64,
+    raw: i32,
+    token: u64,
+    armed: Armed,
+    served: u64,
+    now: i64,
+    cfg: PolledServerConfig,
+    has_head_guard: bool,
+) -> FastRead needs { std.sys.Net } {
+    if pos + 4u64 > MAX_HTTP_HEADER_BYTES {
+        return .Fail(error_response(431u16, "HTTP headers exceed 64 KB limit"))
+    }
+    let hdr_end = pos + 4u64
+    let raw_path = request_line_raw_path(bs, pos)
+    if !raw_path.is_empty() && !is_safe_path(raw_path) {
+        return .Fail(error_response(400u16, "Unsafe request path"))
+    }
+    let cap = body_cap_for_path(cfg.body_caps.view_of(), normalize_cap_path(raw_path), cfg.max_body_bytes)
+    let meta = match extract_head_meta(bs, pos, cap) {
+        .Ok(m) => m
+        .Err(res) => return .Fail(res)
+    }
+    if run_static_head_guards(bs, pos, cfg) is .Some(denied) { return .Fail(denied) }
+    let clen = meta.content_length
+    let consumed = hdr_end + clen
+    if bs.len() >= consumed {
+        let leftover = if bs.len() > consumed {
+            let lo = std.bytes.Bytes.with_capacity(bs.len() - consumed)
+            lo.push_bytes(bs[consumed..bs.len()])
+            move lo
+        } else {
+            std.bytes.Bytes.new()
+        }
+        return match move finalize_fd_request(bs, true, hdr_end, clen, cap) {
+            .Ok(req) => .Ready(move req, move leftover)
+            .Err(res) => .Fail(res)
+        }
+    }
+    if has_head_guard {
+        let pre_req = match move parse_pre_body_request(bs, pos, clen) {
+            .Ok(r) => move r
+            .Err(res) => return .Fail(res)
+        }
+        let rc = build_partial_body_conn(bs, raw, token, armed, served, now, cfg, hdr_end, clen, cap, meta.expect is .Continue)
+        return .NeedHeadGuard(move rc, move pre_req)
+    }
+    if meta.expect is .Continue {
+        let fd = std.os.from_raw(raw)
+        maybe_send_continue(fd, meta.expect, clen, bs.len(), hdr_end)
+        let _r = std.os.into_raw(move fd)
+    }
+    .Partial(build_partial_body_conn(bs, raw, token, armed, served, now, cfg, hdr_end, clen, cap, false))
+}
+
+priv fn finish_fresh_read(
+    bs: [u8],
+    raw: i32,
+    token: u64,
+    armed: Armed,
+    served: u64,
+    now: i64,
+    cfg: PolledServerConfig,
+    has_head_guard: bool,
+) -> FastRead needs { std.sys.Net } {
+    if find_crlf_crlf_from(bs, 0u64) is .Some(pos) {
+        return finish_fresh_read_with_headers(bs, pos, raw, token, armed, served, now, cfg, has_head_guard)
+    }
+    if bs.len() >= MAX_HTTP_HEADER_BYTES {
+        return .Fail(error_response(431u16, "HTTP headers exceed 64 KB limit"))
+    }
+    let own = std.bytes.Bytes.with_capacity(std.num.max(bs.len() * 2u64, 2048u64))
+    own.push_bytes(bs)
+    let rc = ReadingConn {
+        raw: raw,
+        token: token,
+        armed: armed,
+        buf: move own,
+        scanned_to: bs.len(),
+        cap: cfg.max_body_bytes,
+        deadline_ms: sat_add_i64(now, effective_read_budget_ms(cfg)),
+        served: served,
+    }
+    .Partial(move rc)
+}
+
+priv fn new_pipelined_reading_conn(
+    raw: i32,
+    token: u64,
+    armed: Armed,
+    move buf: std.bytes.Bytes,
+    served: u64,
+    now: i64,
+    cfg: PolledServerConfig,
+) -> ReadingConn {
+    ReadingConn {
+        raw: raw,
+        token: token,
+        armed: armed,
+        buf: move buf,
+        cap: cfg.max_body_bytes,
+        deadline_ms: sat_add_i64(now, effective_read_budget_ms(cfg)),
+        served: served,
+    }
+}
+
+priv fn extract_leftover(rc: ReadingConn) -> std.bytes.Bytes {
+    let consumed = rc.hdr_end + rc.content_length
+    if !rc.have_headers || rc.buf.len() <= consumed {
+        return std.bytes.Bytes.new()
+    }
+    let rem = rc.buf.len() - consumed
+    let out = std.bytes.Bytes.with_capacity(rem)
+    out.push_bytes(rc.buf.view_of()[consumed..rc.buf.len()])
+    out
+}
+
+priv fn header_scan_step(mut rc: ReadingConn, cfg: PolledServerConfig, has_head_guard: bool) -> HeadScanOutcome needs { std.sys.Net } {
+    let start = if rc.scanned_to >= 3u64 { rc.scanned_to - 3u64 } else { 0u64 }
+    if find_crlf_crlf_from(rc.buf.view_of(), start) is .Some(pos) {
+        if pos + 4u64 > MAX_HTTP_HEADER_BYTES {
+            return .Fail(error_response(431u16, "HTTP headers exceed 64 KB limit"))
+        }
+        rc.have_headers = true
+        rc.hdr_end = pos + 4u64
+        let raw_path = request_line_raw_path(rc.buf.view_of(), pos)
+        if !raw_path.is_empty() && !is_safe_path(raw_path) {
+            return .Fail(error_response(400u16, "Unsafe request path"))
+        }
+        rc.cap = body_cap_for_path(cfg.body_caps.view_of(), normalize_cap_path(raw_path), cfg.max_body_bytes)
+        let meta = match extract_head_meta(rc.buf.view_of(), pos, rc.cap) {
+            .Ok(m) => m
+            .Err(res) => return .Fail(res)
+        }
+        if run_static_head_guards(rc.buf.view_of(), pos, cfg) is .Some(denied) {
+            return .Fail(denied)
+        }
+        rc.content_length = meta.content_length
+        if has_head_guard && !rc.head_guarded && !reading_complete(rc) {
+            rc.expect_continue = meta.expect is .Continue
+            return match move parse_pre_body_request(rc.buf.view_of(), pos, rc.content_length) {
+                .Ok(pre) => .NeedGuard(move pre)
+                .Err(res) => .Fail(res)
+            }
+        }
+        if meta.expect is .Continue {
+            let fd = std.os.from_raw(rc.raw)
+            maybe_send_continue(fd, meta.expect, rc.content_length, rc.buf.len(), rc.hdr_end)
+            let _r = std.os.into_raw(move fd)
+        }
+        return .Done
+    }
+    rc.scanned_to = rc.buf.len()
+    if rc.buf.len() >= MAX_HTTP_HEADER_BYTES {
+        return .Fail(error_response(431u16, "HTTP headers exceed 64 KB limit"))
+    }
+    .More
+}
+
+priv fn step_want_bytes(rc: ReadingConn) -> u64 {
+    if !rc.have_headers {
+        let cap_plus = MAX_HTTP_HEADER_BYTES + 1u64
+        if rc.buf.len() >= cap_plus { return 0u64 }
+        return std.num.min(32_768u64, cap_plus - rc.buf.len())
+    }
+    let need_total = rc.hdr_end + rc.content_length
+    if rc.buf.len() >= need_total { return 0u64 }
+    std.num.clamp(need_total - rc.buf.len(), 1u64, 262_144u64)
+}
+
+priv fn finalize_reading(rc: ReadingConn) -> StepRead {
+    match move finalize_fd_request(rc.buf.view_of(), rc.have_headers, rc.hdr_end, rc.content_length, rc.cap) {
+        .Ok(req) => .Ready(move req)
+        .Err(res) => .Fail(res)
+    }
+}
+
+priv fn reading_complete(rc: ReadingConn) -> bool {
+    rc.have_headers && rc.buf.len() >= rc.hdr_end + rc.content_length
+}
+
+priv fn recv_once_nonblocking(mut rc: ReadingConn, want: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(rc.raw)
+    let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut rc.buf, want)?) } catch { e => .Err(e) }
+    let _r = std.os.into_raw(move fd)
+    got
+}
+
+priv fn handle_recv_result(
+    mut rc: ReadingConn,
+    got: Result<u64, std.sys.IoError>,
+    cfg: PolledServerConfig,
+    has_head_guard: bool,
+) -> Option<StepRead> needs { std.sys.Net } {
+    match got {
+        .Ok(0u64) => .Some(if rc.buf.is_empty() { .Eof } else { finalize_reading(rc) })
+        .Ok(_) => {
+            if !rc.have_headers {
+                match move header_scan_step(mut rc, cfg, has_head_guard) {
+                    .Fail(err_res) => return .Some(.Fail(err_res))
+                    .NeedGuard(pre) => return .Some(.NeedHeadGuard(move pre))
+                    .More | .Done => ()
+                }
+            }
+            if reading_complete(rc) { .Some(finalize_reading(rc)) } else { .None }
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .WouldBlock {
+                .Some(if rc.buf.is_empty() { .Idle } else { .NeedMore })
+            } else {
+                .Some(.Closed)
+            }
+        }
+    }
+}
+
+/// Non-blocking incremental read step. Never sleeps or blocks the poll loop.
+priv fn step_read_conn(mut rc: ReadingConn, cfg: PolledServerConfig, has_head_guard: bool) -> StepRead needs { std.sys.Net } {
+    if !rc.have_headers && !rc.buf.is_empty() {
+        match move header_scan_step(mut rc, cfg, has_head_guard) {
+            .Fail(err_res) => return .Fail(err_res)
+            .NeedGuard(pre) => return .NeedHeadGuard(move pre)
+            .More | .Done => ()
+        }
+    }
+    let steps = 0u64
+    while steps < MAX_READ_STEPS_PER_TICK {
+        if reading_complete(rc) { return finalize_reading(rc) }
+        let want = step_want_bytes(rc)
+        if want == 0u64 { return .Fail(error_response(431u16, "HTTP headers exceed 64 KB limit")) }
+        let got = recv_once_nonblocking(mut rc, want)
+        if move handle_recv_result(mut rc, got, cfg, has_head_guard) is .Some(done) { return done }
+        steps += 1u64
+    }
+    .NeedMore
+}

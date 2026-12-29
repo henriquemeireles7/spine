@@ -1,0 +1,119 @@
+namespace getzeny.mcp_kit
+
+@derive(std.Json, Eq, Show)
+pub struct MoneyGate {
+    pub mode: str = "test"
+    pub money_gated: bool = true
+    pub daily_cap_cents: i64 = 0i64
+    pub approval_token: str = ""
+    /// Founder-issued token that `approval_token` must match in constant time.
+    /// Empty (the default) means live money actions are always refused.
+    pub expected_approval_token: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MoneyCheckResult {
+    pub allowed: bool
+    pub mode: str
+    pub action: str
+    pub amount_cents: i64
+    pub reason: str
+    pub fix: str
+}
+
+pub fn default_money_gate() -> MoneyGate {
+    MoneyGate {
+        mode: "test",
+        money_gated: true,
+        daily_cap_cents: 0i64,
+        approval_token: "",
+        expected_approval_token: "",
+    }
+}
+
+pub fn is_gated_money_action(action: str) -> bool {
+    let a = bloodkit.mcp.normalize_security_text(action).trim()
+    if a == "live" || a == "spend" || a == "charge" || a == "refund" || a == "payout" {
+        return true
+    }
+    if a == "subscribe" || a == "ad_spend" || a == "budget_increase" || a == "price_change" || a == "payment_account" {
+        return true
+    }
+    if a.starts_with("live:") || a.starts_with("spend:") || a.starts_with("refund:") || a.starts_with("payout:") || a.starts_with("charge:") {
+        return true
+    }
+    clot.lib.textsec.contains_four_stops_signal(action)
+}
+
+priv fn refuse_money(gate: MoneyGate, action: str, amount_cents: i64, reason: str, fix: str) -> MoneyCheckResult {
+    MoneyCheckResult {
+        allowed: false,
+        mode: gate.mode.clone(),
+        action: action.clone(),
+        amount_cents: amount_cents,
+        reason: reason.clone(),
+        fix: fix.clone(),
+    }
+}
+
+pub fn check_money_action(gate: MoneyGate, action: str, amount_cents: i64) -> MoneyCheckResult {
+    let act = action.trim()
+    if act.is_empty() {
+        return refuse_money(gate, act, amount_cents, "Money action name is empty", "Provide an explicit action name")
+    }
+    if amount_cents < 0i64 {
+        return refuse_money(gate, act, amount_cents, "Negative amount_cents is not permitted", "Use a non-negative integer amount in cents")
+    }
+    let gated = is_gated_money_action(act) || amount_cents > 0i64
+    if !gated {
+        return MoneyCheckResult {
+            allowed: true,
+            mode: gate.mode.clone(),
+            action: act,
+            amount_cents: amount_cents,
+            reason: "non-monetary action allowed",
+            fix: "",
+        }
+    }
+    if !gate.money_gated {
+        return refuse_money(gate, act, amount_cents, "Four-Stops money_gated guard cannot be disabled", "Set money_gated=true on MoneyGate")
+    }
+    if gate.mode.trim() != "live" {
+        return refuse_money(gate, act, amount_cents, "Refused in non-live mode (fail-closed default is test)", "Obtain founder approval and explicitly switch mode to live")
+    }
+    if gate.approval_token.trim().is_empty() {
+        return refuse_money(gate, act, amount_cents, "Missing founder approval_token for live money action", "Pass a non-empty founder approval_token before executing")
+    }
+    if !verify_founder_approval(gate.approval_token, gate.expected_approval_token) {
+        return refuse_money(gate, act, amount_cents, "Founder approval_token is weak or does not match the configured expected token", "Set expected_approval_token (CLI: SPINE_FOUNDER_APPROVAL_TOKEN) to the founder-issued token (>=24 chars, mixed classes) and pass the same token")
+    }
+    if gate.daily_cap_cents <= 0i64 || amount_cents > gate.daily_cap_cents {
+        return refuse_money(gate, act, amount_cents, "Amount exceeds configured daily_cap_cents", "Lower amount_cents or request an approved daily cap increase")
+    }
+    MoneyCheckResult {
+        allowed: true,
+        mode: "live",
+        action: act,
+        amount_cents: amount_cents,
+        reason: "live money action authorized within daily cap",
+        fix: "",
+    }
+}
+
+pub fn money_check_to_cli_error(res: MoneyCheckResult) -> Option<CliError> {
+    if res.allowed { return .None }
+    .Some(CliError {
+        violation: "money_gate_refused:${res.action}",
+        why: res.reason.clone(),
+        fix: res.fix.clone(),
+    })
+}
+
+/// True only when `token` and `expected` are both strong founder tokens
+/// (bloodkit.mcp policy: >= 24 chars, >= 8 distinct, mixed classes, no
+/// placeholders) and match in constant time. Empty `expected` fails closed.
+pub fn verify_founder_approval(token: str, expected: str) -> bool {
+    if expected.is_empty() || !bloodkit.mcp.constant_time_eq(token, expected) { return false }
+    // token == expected here, so one strength check covers both.
+    bloodkit.mcp.is_strong_approval_token(expected, bloodkit.mcp.MoneyGatePolicy {})
+}

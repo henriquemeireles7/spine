@@ -1,0 +1,383 @@
+namespace getzeny.media
+
+@derive(std.Json, Eq, Show)
+pub struct MediaCmdResult {
+    pub ok: bool
+    pub exit_code: i64
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+}
+
+priv fn map_sandbox_exit(code: i32, timed_out: bool, blocked_reason: str) -> i64 {
+    if code < -1i32 && !timed_out && blocked_reason.is_empty() {
+        return 128i64 - code.to_i64()
+    }
+    code.to_i64()
+}
+
+priv fn build_cmd_result(
+    ok: bool,
+    exit_code: i32,
+    stdout: str,
+    stderr: str,
+    timed_out: bool,
+    blocked_reason: str,
+) -> MediaCmdResult {
+    let err = if stderr.is_empty() && !blocked_reason.is_empty() {
+        blocked_reason.clone()
+    } else {
+        stderr.clone()
+    }
+    MediaCmdResult {
+        ok: ok,
+        exit_code: map_sandbox_exit(exit_code, timed_out, blocked_reason),
+        stdout: stdout.clone(),
+        stderr: err,
+        timed_out: timed_out,
+    }
+}
+
+priv fn from_edit_cmd(r: hollyblood.edit.MediaCmdResult) -> MediaCmdResult {
+    build_cmd_result(r.ok, r.exit_code, r.stdout, r.stderr, r.timed_out, r.blocked_reason)
+}
+
+priv fn from_proc_cmd(r: bloodkit.proc.ProcResult) -> MediaCmdResult {
+    build_cmd_result(r.ok, r.exit_code, r.stdout, r.stderr, r.timed_out, r.blocked_reason)
+}
+
+/// Runs an allowlisted binary through `bloodkit.proc.run_sandboxed` using `hollyblood.edit`'s strict policy.
+priv fn run_binary_argv(bin: str, args: [str], timeout_secs: u64) -> MediaCmdResult needs { std.sys.Env, std.sys.Process } {
+    if bin.is_empty() {
+        return MediaCmdResult { ok: false, exit_code: -1, stdout: "", stderr: "binary not found", timed_out: false }
+    }
+    let policy = hollyblood.edit.make_media_proc_policy(bin, timeout_secs * 1000u64)
+    from_proc_cmd(bloodkit.proc.run_sandboxed(policy, bin, args))
+}
+
+// 64-bit ASCII bitmasks for branchless filtergraph spill scanning:
+// SPILL_FORBID_LO: control bytes 0..31 (excluding '\t' = 9) + '$'(36) '&'(38) '<'(60) '>'(62).
+// SPILL_FORBID_HI: '`'(96->32) '{'(123->59) '|'(124->60) '}'(125->61) DEL(127->63).
+// SPILL_TRIGGER_LO: '('(40) ')'(41) ';'(59) — legitimate FFmpeg filtergraph syntax spilled to script.
+priv const SPILL_FORBID_LO: u64 = 0x5000_0050_FFFF_FDFFu64
+priv const SPILL_FORBID_HI: u64 = 0xB800_0001_0000_0000u64
+priv const SPILL_TRIGGER_LO: u64 = 0x0800_0300_0000_0000u64
+
+priv fn is_filter_flag(flag: str) -> bool {
+    let n = flag.len()
+    if n < 3u64 || flag.byte(0u64) != 45u8 { return false }
+    let b1 = flag.byte(1u64)
+    if b1 != 102u8 && b1 != 118u8 && b1 != 97u8 { return false }
+    flag == "-filter_complex" || flag == "-vf" || flag == "-filter:v" || flag == "-af" || flag == "-filter:a"
+}
+
+priv fn filter_script_flags(flag: str) -> Option<(str, str)> {
+    if !is_filter_flag(flag) { return .None }
+    match flag {
+        "-filter_complex" => .Some(("-/filter_complex", "-filter_complex_script"))
+        "-vf" | "-filter:v" => .Some(("-/filter:v", "-filter_script:v"))
+        "-af" | "-filter:a" => .Some(("-/filter:a", "-filter_script:a"))
+        _ => .None
+    }
+}
+
+priv fn needs_filter_script_spill(expr: str) -> bool {
+    let bs: [u8] = expr
+    let has_fg_syntax = false
+    for b in bs {
+        if b < 64u8 {
+            let bit = 1u64 << b.to_u64()
+            if (SPILL_FORBID_LO & bit) != 0u64 { return false }
+            if (SPILL_TRIGGER_LO & bit) != 0u64 { has_fg_syntax = true }
+        } else if b < 128u8 {
+            if ((SPILL_FORBID_HI >> (b - 64u8).to_u64()) & 1u64) != 0u64 { return false }
+        }
+    }
+    has_fg_syntax
+}
+
+priv fn safe_temp_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(d) => {
+            let trimmed = d.trim()
+            if !trimmed.is_empty() && hollyblood.edit.is_safe_ffmpeg_filter_path(trimmed) { trimmed } else { "/tmp" }
+        }
+        .None => "/tmp"
+    }
+}
+
+priv const MAX_SPILLED_FILTER_BYTES: u64 = 262_144u64
+
+priv fn write_spilled_filter_script(expr: str, salt: str, idx: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if expr.len() > MAX_SPILLED_FILTER_BYTES {
+        return .Err("filtergraph exceeds ${MAX_SPILLED_FILTER_BYTES} byte spill limit")
+    }
+    let dir = safe_temp_dir()
+    let seed = "${salt}|${idx}|${expr}"
+    let digest = hollyblood.edit.bytes_to_hex(std.crypto.sha256(std.bytes.of_str(seed).view_of()))
+    let short_hex = digest[0u64..16u64].clone()
+    let attempt: u64 = 0u64
+    while attempt < 16u64 {
+        let path = std.path.join(dir, "gm_fg_${short_hex}_${idx}_${attempt}.flt")
+        if !fs_path_exists(path) {
+            let wrote = try { std.sys.write_text(path, expr)?; true } catch { std.sys.IoError { .. } => false }
+            if wrote { return .Ok(path) }
+        }
+        attempt += 1u64
+    }
+    .Err("failed writing spilled filter script")
+}
+
+priv fn cleanup_filter_scripts(paths: [str]) needs { std.sys.Fs } {
+    for p in paths { hollyblood.edit.cleanup_temp_file(p) }
+}
+
+priv fn should_retry_legacy_filter(res: hollyblood.edit.MediaCmdResult) -> bool {
+    !res.ok && (res.stderr.contains("Unrecognized option") || res.stderr.contains("Option not found"))
+}
+
+priv fn has_spillable_filter_arg(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len {
+        if is_filter_flag(args[i]) && needs_filter_script_spill(args[i + 1u64]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn run_ffmpeg_spilled(args: [str]) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let primary: Vec<str> = Vec.with_capacity(args.len)
+    let legacy: Vec<str> = Vec.with_capacity(args.len)
+    let scripts: Vec<str> = []
+    let salt = if args.is_empty() { "" } else { args[args.len - 1u64] }
+    let i: u64 = 0u64
+    while i < args.len {
+        if i + 1u64 < args.len {
+            if filter_script_flags(args[i]) is .Some((modern_flag, legacy_flag)) {
+                let expr = args[i + 1u64]
+                if needs_filter_script_spill(expr) {
+                    match write_spilled_filter_script(expr, salt, i) {
+                        .Ok(path) => {
+                            scripts.push(path.clone())
+                            primary.push(modern_flag)
+                            primary.push(path.clone())
+                            legacy.push(legacy_flag)
+                            legacy.push(path)
+                            i += 2u64
+                            continue
+                        }
+                        .Err(msg) => {
+                            cleanup_filter_scripts(scripts.view_of())
+                            return MediaCmdResult { ok: false, exit_code: -1, stdout: "", stderr: msg, timed_out: false }
+                        }
+                    }
+                }
+            }
+        }
+        primary.push(args[i].clone())
+        legacy.push(args[i].clone())
+        i += 1u64
+    }
+    let res = hollyblood.edit.run_ffmpeg_args(primary.view_of(), hollyblood.edit.DEFAULT_FFMPEG_TIMEOUT_MS)
+    let final_res = if should_retry_legacy_filter(res) {
+        hollyblood.edit.run_ffmpeg_args(legacy.view_of(), hollyblood.edit.DEFAULT_FFMPEG_TIMEOUT_MS)
+    } else {
+        res
+    }
+    cleanup_filter_scripts(scripts.view_of())
+    from_edit_cmd(final_res)
+}
+
+/// Executes FFmpeg with explicit argv through `hollyblood.edit` / `bloodkit.proc` sandbox (never shell-interpolated).
+pub fn run_ffmpeg_args(args: [str]) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if has_spillable_filter_arg(args) {
+        return run_ffmpeg_spilled(args)
+    }
+    from_edit_cmd(hollyblood.edit.run_ffmpeg_args(args, hollyblood.edit.DEFAULT_FFMPEG_TIMEOUT_MS))
+}
+
+/// Probes a media file's duration in milliseconds using sandboxed `hollyblood.edit.probe_duration_ms`.
+pub fn probe_duration_ms(media_path: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    hollyblood.edit.probe_duration_ms(media_path)
+}
+
+priv fn validate_stitch_paths(hook_path: str, body_path: str, out_path: str, caller: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !is_safe_media_path(hook_path) || !is_safe_media_path(body_path) || !is_safe_media_path(out_path) {
+        return .Err("unsafe path in ${caller}")
+    }
+    if eq_trimmed_str(hook_path, out_path) || eq_trimmed_str(body_path, out_path) {
+        return .Err("out_path must differ from hook_path and body_path")
+    }
+    if !fs_path_exists(hook_path) { return .Err("hook file not found: ${hook_path}") }
+    if !fs_path_exists(body_path) { return .Err("body file not found: ${body_path}") }
+    .Ok(())
+}
+
+/// Stitches a hook video clip and a body video clip into a unified MP4 (for scaly hook swaps and eddy exports).
+pub fn stitch_hook_and_body(hook_path: str, body_path: str, out_path: str) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    validate_stitch_paths(hook_path, body_path, out_path, "stitch_hook_and_body")?
+    let args: Vec<str> = [
+        "-y",
+        "-i", hook_path.clone(),
+        "-i", body_path.clone(),
+        "-filter_complex", "[0:v]setsar=1[v0];[1:v]setsar=1[v1];[v0][0:a][v1][1:a]concat=n=2:v=1:a=1[vout][aout]",
+        "-map", "[vout]",
+        "-map", "[aout]",
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-ar", "48000",
+        "-movflags", "+faststart",
+        out_path.clone(),
+    ]
+    let res = run_ffmpeg_args(args)
+    if !res.ok { return .Err("ffmpeg stitch failed: ${res.stderr.trim()}") }
+    .Ok(res)
+}
+
+priv fn fs_file_nonempty(p: str) -> bool needs { std.sys.Fs } {
+    hollyblood.edit.fs_file_size(p) > 0u64
+}
+
+priv fn probe_stream_signature(media_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let res = hollyblood.edit.run_ffprobe_args([
+        "-v", "error",
+        "-show_entries", "stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,sample_rate,channels",
+        "-of", "compact=p=0:nk=1",
+        media_path.clone(),
+    ], 15_000u64)
+    if !res.ok { return "" }
+    res.stdout.trim()
+}
+
+priv fn try_concat_stream_copy(hook_path: str, body_path: str, out_path: str) -> Option<MediaCmdResult> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !hook_path.starts_with("/") || !body_path.starts_with("/") { return .None }
+    if !is_safe_ffmpeg_filter_path(hook_path) || !is_safe_ffmpeg_filter_path(body_path) { return .None }
+    let hook_sig = probe_stream_signature(hook_path)
+    if hook_sig.is_empty() || hook_sig != probe_stream_signature(body_path) { return .None }
+    let list_path = "${out_path}.concat.txt"
+    let list_body = "file '${hook_path}'\nfile '${body_path}'\n"
+    let wrote = try { std.sys.write_text(list_path, list_body)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return .None }
+    defer hollyblood.edit.cleanup_temp_file(list_path)
+    let res = run_ffmpeg_args([
+        "-y",
+        "-loglevel", "error",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", list_path.clone(),
+        "-c", "copy",
+        "-movflags", "+faststart",
+        out_path.clone(),
+    ])
+    if res.ok && fs_file_nonempty(out_path) { return .Some(res) }
+    .None
+}
+
+/// Fast-path hook + body stitch using FFmpeg concat demuxer `-c copy` (~0.14s when codecs/params match),
+/// with automatic fallback to `stitch_hook_and_body` re-encode if stream-copy fails or paths require escaping.
+pub fn stitch_hook_and_body_fast(hook_path: str, body_path: str, out_path: str) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    validate_stitch_paths(hook_path, body_path, out_path, "stitch_hook_and_body_fast")?
+    if try_concat_stream_copy(hook_path, body_path, out_path) is .Some(fast_res) {
+        return .Ok(fast_res)
+    }
+    stitch_hook_and_body(hook_path, body_path, out_path)
+}
+
+priv const MAX_SVG_RASTER_CHUNK: u64 = 32u64
+
+priv fn rasterize_svg_chunk(svg_paths: [str], png_paths: [str], start: u64, end: u64) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let count = end - start
+    let args: Vec<str> = Vec.with_capacity(3u64 + count * 7u64)
+    args.push("-y")
+    args.push("-loglevel")
+    args.push("error")
+    let i = start
+    while i < end {
+        args.push("-i")
+        args.push(svg_paths[i].clone())
+        i += 1u64
+    }
+    let k = start
+    while k < end {
+        args.push("-map")
+        args.push("${k - start}:v")
+        args.push("-frames:v")
+        args.push("1")
+        args.push(png_paths[k].clone())
+        k += 1u64
+    }
+    let res = run_ffmpeg_args(args)
+    if !res.ok { return .Err("ffmpeg svg rasterize failed: ${res.stderr.trim()}") }
+    .Ok(res)
+}
+
+/// Rasterizes a batch of SVG files to PNG files in a single FFmpeg process (`librsvg` decoder; chunks at 32 for very large batches).
+pub fn rasterize_svg_batch_to_png(svg_paths: [str], png_paths: [str]) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let n = svg_paths.len()
+    if n != png_paths.len() {
+        return .Err("svg_paths and png_paths length mismatch: ${n} vs ${png_paths.len()}")
+    }
+    if n == 0u64 {
+        return .Err("svg_paths must not be empty")
+    }
+    let idx: u64 = 0u64
+    while idx < n {
+        let svg = svg_paths[idx]
+        let png = png_paths[idx]
+        if !is_safe_media_path(svg) { return .Err("unsafe svg path: ${svg}") }
+        if !is_safe_media_path(png) { return .Err("unsafe png path: ${png}") }
+        if eq_trimmed_str(svg, png) { return .Err("svg and png path must differ: ${svg}") }
+        if !fs_path_exists(svg) { return .Err("svg file not found: ${svg}") }
+        idx += 1u64
+    }
+    let pos: u64 = 0u64
+    let last_res = MediaCmdResult { ok: false, exit_code: -1, stdout: "", stderr: "", timed_out: false }
+    while pos < n {
+        let next = if pos + MAX_SVG_RASTER_CHUNK > n { n } else { pos + MAX_SVG_RASTER_CHUNK }
+        last_res = rasterize_svg_chunk(svg_paths, png_paths, pos, next)?
+        pos = next
+    }
+    .Ok(last_res)
+}
+
+/// Convenience wrapper to rasterize one SVG file to a PNG file via FFmpeg.
+pub fn rasterize_svg_to_png(svg_path: str, png_path: str) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    rasterize_svg_batch_to_png([svg_path.clone()], [png_path.clone()])
+}
+
+/// Builds clean argv for local whisper-ctranslate2 word-timestamped JSON transcription.
+pub fn build_whisper_args(audio_path: str, out_dir: str, model_dir: str) -> Result<Vec<str>, str> {
+    if !is_safe_media_path(audio_path) || !is_safe_media_path(out_dir) || !is_safe_media_path(model_dir) {
+        return .Err("unsafe path in build_whisper_args")
+    }
+    .Ok([
+        "--model_directory", model_dir.clone(),
+        "--local_files_only", "True",
+        "--output_dir", out_dir.clone(),
+        "--output_format", "json",
+        "--word_timestamps", "True",
+        "--compute_type", "int8",
+        "--device", "cpu",
+        audio_path.clone(),
+    ])
+}
+
+/// Runs local whisper-ctranslate2 to transcribe audio_path into out_dir as word-timestamped JSON.
+pub fn run_whisper_transcribe(audio_path: str, out_dir: str) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !is_safe_media_path(audio_path) || !is_safe_media_path(out_dir) {
+        return .Err("unsafe path in run_whisper_transcribe")
+    }
+    if !fs_path_exists(audio_path) { return .Err("audio file not found: ${audio_path}") }
+    let model_dir = resolve_whisper_model_dir()
+    if model_dir.is_empty() { return .Err("whisper model directory not found") }
+    let bin = resolve_binary("whisper-ctranslate2", "/usr/local/bin/whisper-ctranslate2")
+    if bin.is_empty() { return .Err("whisper-ctranslate2 binary not found") }
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { .. } => return .Err("cannot create out_dir") }
+    let args = build_whisper_args(audio_path, out_dir, model_dir)?
+    let res = run_binary_argv(bin, args, 300u64)
+    if !res.ok { return .Err("whisper-ctranslate2 failed: ${res.stderr.trim()}") }
+    .Ok(res)
+}

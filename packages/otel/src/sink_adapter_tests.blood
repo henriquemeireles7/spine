@@ -1,0 +1,52 @@
+namespace getzeny.otel
+
+test "otel pluggable sink supports noop, local_jsonl default, and opt-in freewill_http" {
+    provide { std.sys.Host } {
+        let noop = default_noop_sink()
+        assert otel_sink_kind_name(noop.kind) == "noop"
+        let r_noop = emit_via_sink(noop, ["{\"kind\":\"span\"}"])
+        assert r_noop.ok
+        assert r_noop.records_written == 0u64
+
+        let tmp = std.r#test.TempDir.with_prefix("spine-otel-sink-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let tmp_path = std.path.join(std.test.TempDir.path(tmp), "otel.jsonl")
+        let local = default_local_jsonl_sink(tmp_path.clone())
+        assert otel_sink_kind_name(local.kind) == "local_jsonl"
+        let p_sk = "sk_"
+        let r_local = emit_via_sink(local, [
+            "{\"kind\":\"span\",\"attrs\":\"secret=${p_sk}live_abcdef123456\"}",
+            "{\"kind\":\"metric\",\"name\":\"latency\"}",
+        ])
+        assert r_local.ok
+        assert !r_local.dry_run
+        assert r_local.records_written == 2u64
+        let written = std.sys.Fs.read_text(tmp_path)?
+        assert written.contains("[REDACTED]")
+        assert !written.contains("abcdef123456")
+
+        // Opt-in FreewillHttp enforces https:// and uppercase env-var token name
+        let bad_http = opt_in_freewill_sink("http://insecure.example.com/ingest", "FREEWILL_TOKEN", true)
+        assert validate_otel_sink_config(bad_http) is .Err(_)
+
+        let bad_env = opt_in_freewill_sink("https://otel.example.com/ingest", "${p_sk}live_rawtoken", true)
+        assert validate_otel_sink_config(bad_env) is .Err(_)
+
+        let fw = opt_in_freewill_sink("https://otel.example.com/v1/ingest", "FREEWILL_OTEL_TOKEN", true)
+        assert validate_otel_sink_config(fw) is .Ok(())
+        let r_fw = emit_via_sink(fw, ["{\"kind\":\"span\",\"msg\":\"email=ops@example.com\"}"])
+        assert r_fw.ok
+        assert r_fw.dry_run
+        assert r_fw.sink == "freewill_http"
+        assert r_fw.payload_preview.contains("[REDACTED_EMAIL]")
+        assert !r_fw.payload_preview.contains("ops@example.com")
+
+        // Live (dry_run=false) FreewillHttp fails closed until HTTP transport is wired
+        let fw_live = opt_in_freewill_sink("https://otel.example.com/v1/ingest", "FREEWILL_OTEL_TOKEN", false)
+        let r_fw_live = emit_via_sink(fw_live, ["{\"kind\":\"span\"}"])
+        assert !r_fw_live.ok
+        assert !r_fw_live.dry_run
+        assert r_fw_live.records_written == 0u64
+        assert !r_fw_live.error.is_empty()
+    }
+}

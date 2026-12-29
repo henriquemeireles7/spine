@@ -1,0 +1,97 @@
+namespace getzeny.otel
+
+/// Persistent, size-rotating, secret-redacting OTel JSONL sink backed by a single
+/// append file descriptor (`bloodkit.otel_sink.RotatingSink`).
+///
+/// Linear: must be explicitly closed via `close_sink(move sink)` or `sink.close()`
+/// so the underlying append file descriptor is never leaked or double-closed.
+pub linear struct OtelSink {
+    pub path: str
+    pub max_bytes: u64
+    pub max_files: u64
+    priv inner: bloodkit.otel_sink.RotatingSink
+}
+
+priv fn has_disallowed_path_byte(path: str) -> bool {
+    let bs: [u8] = path
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn map_sink_err(path: str, err: bloodkit.otel_sink.OtelSinkError) -> std.sys.IoError {
+    if err.code == "io_error" {
+        return std.sys.io(std.sys.IoKind.Other { code: 5i32 }, path)
+    }
+    std.sys.io(std.sys.IoKind.Invalid, path)
+}
+
+/// Opens a persistent, size-rotating OTel JSONL sink with explicit rotation bounds
+/// (`max_bytes >= 64`, `1 <= max_files <= 64`). Rejects empty, NUL/newline, `..`
+/// traversal, symlink, and non-regular file paths.
+pub fn open_sink_rotating(
+    path: str,
+    max_bytes: u64,
+    max_files: u64,
+) -> OtelSink needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.trim().is_empty() || has_disallowed_path_byte(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    match move try bloodkit.otel_sink.open_sink(path, max_bytes, max_files) {
+        .Ok(inner) => OtelSink {
+            path: path.clone(),
+            max_bytes: max_bytes,
+            max_files: max_files,
+            inner: move inner,
+        }
+        .Err(err) => fail map_sink_err(path, err)
+    }
+}
+
+/// Closes the persistent append file descriptor held by `sink` cleanly.
+pub fn close_sink(move sink: OtelSink) needs { std.sys.Fs } {
+    let OtelSink { inner, .. } = move sink
+    bloodkit.otel_sink.close_sink(move inner)
+}
+
+/// Closes the persistent append file descriptor held by `sink` cleanly (method form).
+pub fn OtelSink.close(move sink: OtelSink) needs { std.sys.Fs } {
+    close_sink(move sink)
+}
+
+/// Returns total bytes written through `sink` since it was opened.
+pub fn OtelSink.total_written(sink: OtelSink) -> u64 {
+    sink.inner.total_written
+}
+
+/// Returns total log rotations performed by `sink` since it was opened.
+pub fn OtelSink.rotations(sink: OtelSink) -> u64 {
+    sink.inner.rotations
+}
+
+priv fn emit_pre_redacted_line(mut sink: OtelSink, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try bloodkit.otel_sink.emit_jsonl(mut sink.inner, line) {
+        .Ok(_) => ()
+        .Err(err) => fail map_sink_err(sink.path, err)
+    }
+}
+
+/// Appends one raw JSONL line over the persistent fd after redacting secrets/PII and
+/// scrubbing embedded newlines/control bytes so every call emits strictly one line.
+pub fn OtelSink.emit_jsonl(mut sink: OtelSink, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match redact_sensitive_if_changed(line) {
+        .Some(clean) => emit_pre_redacted_line(mut sink, clean)?
+        .None => emit_pre_redacted_line(mut sink, line)?
+    }
+}
+
+/// Formats and appends one `OtelSpan` over the persistent fd (redacting every field once).
+pub fn OtelSink.emit_span(mut sink: OtelSink, span: OtelSpan) needs { std.sys.Fs } fails { std.sys.IoError } {
+    emit_pre_redacted_line(mut sink, format_span_jsonl(span))?
+}

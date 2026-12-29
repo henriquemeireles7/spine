@@ -1,0 +1,680 @@
+namespace getzeny.connectors
+
+// ---------------------------------------------------------------------------
+// Adversarial SSRF, Circuit Breaker, Dry-Run, Redaction & Push Builder Tests
+// ---------------------------------------------------------------------------
+
+test "connectors package name and valid public HTTPS URLs" {
+    assert package_name() == "getzeny.connectors"
+
+    let r1 = validate_outbound_url("https://api.stripe.com/v1/checkout/sessions", false)
+    assert r1 is .Ok(p1) && p1.scheme == "https" && p1.host == "api.stripe.com" && p1.port == 443u16 && p1.path == "/v1/checkout/sessions"
+
+    let r2 = validate_outbound_url("https://api.resend.com:8443/emails?x=1", false)
+    assert r2 is .Ok(p2) && p2.host == "api.resend.com" && p2.port == 8443u16
+
+    // Public IPv4 & IPv6 allowed
+    assert validate_outbound_url("https://1.1.1.1/dns-query", false).is_ok()
+    assert validate_outbound_url("https://[2606:4700:4700::1111]/dns-query", false).is_ok()
+}
+
+test "SSRF blocks forbidden schemes, credentials, control chars, and whitespace" {
+    assert validate_outbound_url("http://api.stripe.com/v1", false).is_err()
+    assert validate_outbound_url("http://api.stripe.com/v1", true).is_err()
+    assert validate_outbound_url("file:///etc/passwd", false).is_err()
+    assert validate_outbound_url("gopher://127.0.0.1:6379/_INFO", false).is_err()
+    assert validate_outbound_url("ftp://files.example.com/a", false).is_err()
+    assert validate_outbound_url("javascript:alert(1)", false).is_err()
+    assert validate_outbound_url("https://user:pass@api.stripe.com/v1", false).is_err()
+    assert validate_outbound_url("https://api.stripe.com@127.0.0.1/v1", false).is_err()
+    assert validate_outbound_url("https://api.stripe.com/v1\r\nX-Evil: 1", false).is_err()
+    assert validate_outbound_url("https://api.stripe.com/v1 path", false).is_err()
+    assert validate_outbound_url("https://api.stripe.com\\@127.0.0.1/", false).is_err()
+    assert validate_outbound_url("", false).is_err()
+}
+
+test "SSRF blocks localhost, internal/local domains, metadata, and private IPv4 ranges" {
+    let blocked: [str] = [
+        "https://localhost/admin",
+        "https://sub.localhost/admin",
+        "https://printer.local/status",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://service.internal/health",
+        "https://metadata/latest",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://169.254.0.1/",
+        "https://127.0.0.1/admin",
+        "https://127.255.255.254/admin",
+        "https://10.0.0.1/internal",
+        "https://10.255.255.255/",
+        "https://172.16.0.1/",
+        "https://172.31.255.254/",
+        "https://192.168.0.1/",
+        "https://192.168.1.100/",
+        "https://0.0.0.0/",
+        "https://0.1.2.3/",
+        "https://100.64.0.1/",
+        "https://100.127.255.254/",
+        "https://224.0.0.1/",
+        "https://255.255.255.255/",
+        "https://localhost./admin",
+        "https://metadata.google.internal./",
+    ]
+    for u in blocked {
+        assert validate_outbound_url(u, false).is_err()
+    }
+
+    // Boundary public IPv4 near private ranges should pass
+    assert validate_outbound_url("https://172.15.255.254/", false).is_ok()
+    assert validate_outbound_url("https://172.32.0.1/", false).is_ok()
+    assert validate_outbound_url("https://100.63.255.254/", false).is_ok()
+    assert validate_outbound_url("https://100.128.0.1/", false).is_ok()
+}
+
+test "SSRF blocks obfuscated decimal, hex, octal, and shorthand IPv4 literals" {
+    let obfuscated: [str] = [
+        "https://2130706433/",
+        "https://2852039166/",
+        "https://0x7f000001/",
+        "https://0x7f.0.0.1/",
+        "https://0x7f.0x0.0x0.0x1/",
+        "https://0xa9.0xfe.0xa9.0xfe/",
+        "https://0177.0.0.1/",
+        "https://017700000001/",
+        "https://012.0.0.1/",
+        "https://0251.0376.0251.0376/",
+        "https://127.1/",
+        "https://127.0.1/",
+        "https://10.1/",
+        "https://0/",
+        "https://08.0.0.1/",
+    ]
+    for u in obfuscated {
+        assert validate_outbound_url(u, false).is_err()
+    }
+}
+
+test "SSRF blocks private IPv6 and IPv4-mapped IPv6 literals, allow_http_local permits exact loopback only" {
+    let blocked_v6: [str] = [
+        "https://[::1]/",
+        "https://[::]/",
+        "https://[fc00::1]/",
+        "https://[fd12:3456:789a::1]/",
+        "https://[fe80::1]/",
+        "https://[fe80::1%25eth0]/",
+        "https://[::ffff:127.0.0.1]/",
+        "https://[::ffff:169.254.169.254]/",
+        "https://[::ffff:7f00:1]/",
+        "https://[::ffff:10.0.0.1]/",
+        "https://[64:ff9b::169.254.169.254]/",
+        "https://[ff02::1]/",
+    ]
+    for u in blocked_v6 {
+        assert validate_outbound_url(u, false).is_err()
+    }
+
+    // allow_http_local permits exact loopback only, still blocks metadata/RFC1918
+    assert validate_outbound_url("http://127.0.0.1:8080/health", true).is_ok()
+    assert validate_outbound_url("http://localhost:3000/api", true).is_ok()
+    assert validate_outbound_url("http://[::1]:8080/api", true).is_ok()
+    assert validate_outbound_url("http://169.254.169.254/latest", true).is_err()
+    assert validate_outbound_url("http://10.0.0.5/internal", true).is_err()
+    assert validate_outbound_url("http://example.com/plain", true).is_err()
+}
+
+test "circuit breaker transitions closed -> open -> half_open -> closed and re-opens on probe failure" {
+    let cb = new_circuit_breaker(2u64, 5000i64)
+    assert circuit_state(cb, "api.stripe.com", 1000i64) == "closed"
+    assert can_attempt(mut cb, "api.stripe.com", 1000i64)
+
+    record_failure(mut cb, "api.stripe.com", 1000i64)
+    assert circuit_state(cb, "api.stripe.com", 1100i64) == "closed"
+    assert can_attempt(mut cb, "api.stripe.com", 1100i64)
+
+    // Second failure trips circuit to open
+    record_failure(mut cb, "api.stripe.com", 1200i64)
+    assert circuit_state(cb, "api.stripe.com", 1200i64) == "open"
+    assert !can_attempt(mut cb, "api.stripe.com", 3000i64)
+
+    // Unrelated host remains closed (strict per-host isolation)
+    assert circuit_state(cb, "api.resend.com", 3000i64) == "closed"
+    assert can_attempt(mut cb, "api.resend.com", 3000i64)
+
+    // After cooldown, transitions to half_open and allows exactly one probe
+    assert circuit_state(cb, "api.stripe.com", 6200i64) == "half_open"
+    assert can_attempt(mut cb, "api.stripe.com", 6200i64)
+    assert !can_attempt(mut cb, "api.stripe.com", 6201i64)
+
+    // Probe failure immediately re-opens
+    record_failure(mut cb, "api.stripe.com", 6300i64)
+    assert circuit_state(cb, "api.stripe.com", 6300i64) == "open"
+    assert !can_attempt(mut cb, "api.stripe.com", 8000i64)
+
+    // Second cooldown probe succeeds -> closes circuit
+    assert can_attempt(mut cb, "api.stripe.com", 11300i64)
+    record_success(mut cb, "api.stripe.com")
+    assert circuit_state(cb, "api.stripe.com", 11301i64) == "closed"
+    assert can_attempt(mut cb, "api.stripe.com", 11302i64)
+}
+
+test "execute_outbound enforces SSRF, blocks header CRLF, redacts secrets, and supports dry_run" {
+    provide { std.sys.Host } {
+        let p_sk = "sk_"
+        let secret_key = "${p_sk}test_supersecret9999"
+
+        // Dry-run returns deterministic 200 with redacted Authorization and body secrets
+        let req = OutboundRequest {
+            method: "POST",
+            url: "https://api.example.com/v1/events",
+            headers: [
+                ("Authorization", "Bearer ${secret_key}"),
+                ("Content-Type", "application/json"),
+            ],
+            body: "{\"token\":\"${secret_key}\",\"email\":\"ops@example.com\"}",
+            timeout_s: 10u64,
+            max_retries: 2u64,
+            dry_run: true,
+            idempotency_key: "idem_test_1",
+        }
+        let resp = execute_outbound(req)
+        assert resp.ok
+        assert resp.dry_run
+        assert resp.status == 200u16
+        assert resp.attempts == 0u64
+        assert resp.body.contains("\"dry_run\":true")
+        assert resp.body.contains("\"[REDACTED]\"")
+        assert resp.body.contains("[REDACTED_EMAIL]")
+        assert !resp.body.contains("supersecret9999")
+        assert !resp.body.contains("ops@example.com")
+
+        // Header CRLF injection rejected even in dry_run
+        let crlf_req = OutboundRequest {
+            method: "POST",
+            url: "https://api.example.com/v1/events",
+            headers: [("X-Custom", "ok\r\nX-Injected: evil")],
+            dry_run: true,
+        }
+        let crlf_resp = execute_outbound(crlf_req)
+        assert !crlf_resp.ok
+        assert crlf_resp.error.contains("CRLF")
+
+        // SSRF rejected even in dry_run
+        let ssrf_req = OutboundRequest {
+            method: "GET",
+            url: "https://169.254.169.254/latest/meta-data/",
+            headers: [],
+            dry_run: true,
+        }
+        let ssrf_resp = execute_outbound(ssrf_req)
+        assert !ssrf_resp.ok
+        assert ssrf_resp.error.contains("SSRF")
+
+        // Breaker blocks open host
+        let cb = new_circuit_breaker(1u64, 10_000i64)
+        record_failure(mut cb, "api.example.com", 5000i64)
+        let blocked = execute_outbound_with_breaker(mut cb, req, 6000i64)
+        assert !blocked.ok
+        assert blocked.status == 503u16
+        assert blocked.error.contains("circuit breaker open")
+
+        // Redaction also protects secret tokens inside rejected error contexts
+        let bad_method_req = OutboundRequest {
+            method: "TRACE",
+            url: "https://api.example.com/v1",
+            headers: [],
+            dry_run: true,
+        }
+        let bad_m_resp = execute_outbound(bad_method_req)
+        assert !bad_m_resp.ok
+        assert bad_m_resp.error.contains("unsupported HTTP method")
+
+        // Secret redaction helper check on error path via getzeny.otel.redact_sensitive
+        let leaked_err = getzeny.otel.redact_sensitive("curl: auth Bearer ${secret_key} failed for admin@example.org")
+        assert !leaked_err.contains("supersecret9999")
+        assert !leaked_err.contains("admin@example.org")
+        assert leaked_err.contains("[REDACTED]")
+        assert leaked_err.contains("[REDACTED_EMAIL]")
+    }
+}
+
+test "freewill otel and support push builders set exact headers, idempotency, and execute dry_run" {
+    provide { std.sys.Host } {
+        let p_gh = "ghp_"
+        let tok = "${p_gh}freewilltoken123456"
+        let otel_req = build_freewill_otel_push(
+            "https://ingest.freewill.dev/v1/otel",
+            tok,
+            "{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\"}\n",
+            true,
+        )
+        assert otel_req.method == "POST"
+        assert otel_req.dry_run
+        assert otel_req.idempotency_key.starts_with("idem_otel_")
+        let otel_resp = execute_outbound(otel_req)
+        assert otel_resp.ok
+        assert !otel_resp.body.contains("freewilltoken123456")
+
+        let sup_req = build_freewill_support_push(
+            "https://ingest.freewill.dev/v1/support/mcp",
+            tok,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\"}",
+            true,
+        )
+        assert sup_req.method == "POST"
+        assert sup_req.idempotency_key.starts_with("idem_support_")
+        let sup_resp = execute_outbound(sup_req)
+        assert sup_resp.ok
+        assert !sup_resp.body.contains("freewilltoken123456")
+    }
+}
+
+test "hardening: SSRF blocks 6to4, Teredo, SIIT, RFC8215 NAT64, TEST-NET, home.arpa, bad labels, and circuit breaker bounds memory" {
+    let extra_blocked: [str] = [
+        "https://[2002:a9fe:a9fe::1]/latest/meta-data",
+        "https://[2002:7f00:1::1]/admin",
+        "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",
+        "https://[::ffff:0:127.0.0.1]/",
+        "https://[64:ff9b:1::10.0.0.1]/",
+        "https://[100::1]/",
+        "https://[2001:db8::1]/",
+        "https://192.88.99.1/",
+        "https://198.51.100.1/",
+        "https://203.0.113.1/",
+        "https://router.home.arpa/",
+        "https://-bad.example.com/",
+        "https://bad-.example.com/",
+    ]
+    for u in extra_blocked {
+        assert validate_outbound_url(u, false).is_err()
+    }
+
+    // CircuitBreaker bounds host table to MAX_CIRCUIT_HOSTS and handles backward clock skew
+    let cb = new_circuit_breaker(2u64, 5_000i64)
+    let i: u64 = 0u64
+    while i < MAX_CIRCUIT_HOSTS + 64u64 {
+        record_success(mut cb, "h${i}.example.com")
+        i += 1u64
+    }
+    assert cb.hosts.len() <= MAX_CIRCUIT_HOSTS
+
+    record_failure(mut cb, "skew.example.com", 10_000i64)
+    record_failure(mut cb, "skew.example.com", 10_001i64)
+    assert !can_attempt(mut cb, "skew.example.com", 5_000i64)
+    assert circuit_state(cb, "skew.example.com", 5_000i64) == "open"
+}
+
+test "attack: SSRF guard blocks angle-bracket and quote injection in outbound URLs" {
+    assert validate_outbound_url("https://app.getzeny.com/unsub>,<mailto:evil@attacker.com", false).is_err()
+    assert validate_outbound_url("https://app.getzeny.com/path?a=\"evil\"", false).is_err()
+    assert validate_outbound_url("https://app.getzeny.com/path?a=<script>", false).is_err()
+    assert validate_outbound_url("https://app.getzeny.com/`whoami`", false).is_err()
+}
+
+test "perf: circuit breaker Map index survives a 5,000-host eviction storm and never drops open circuits while closed hosts exist" {
+    let cb = new_circuit_breaker(2u64, 30_000i64)
+    let p: u64 = 0u64
+    while p < 32u64 {
+        record_failure(mut cb, "pinned-${p}.example.net", 1_000i64)
+        record_failure(mut cb, "pinned-${p}.example.net", 1_001i64)
+        p += 1u64
+    }
+    let i: u64 = 0u64
+    while i < 5_000u64 {
+        let h = "wh-${i}.customer-hook.example.net"
+        assert can_attempt(mut cb, h, 2_000i64)
+        record_success(mut cb, h)
+        i += 1u64
+    }
+    assert cb.hosts.len() == MAX_CIRCUIT_HOSTS
+    assert cb.index.len() == cb.hosts.len()
+    let q: u64 = 0u64
+    while q < 32u64 {
+        assert circuit_state(cb, "pinned-${q}.example.net", 2_000i64) == "open"
+        assert !can_attempt(mut cb, "pinned-${q}.example.net", 2_000i64)
+        q += 1u64
+    }
+    // Every cached slot points at the host stored there (no stale or duplicate entries).
+    let j: u64 = 0u64
+    while j < cb.hosts.len() {
+        assert cb.index.lookup(cb.hosts[j].host) is .Some(slot) && slot == j
+        j += 1u64
+    }
+    // Recent hosts are tracked; the oldest storm hosts were recycled.
+    record_failure(mut cb, "wh-4999.customer-hook.example.net", 2_100i64)
+    record_failure(mut cb, "wh-4999.customer-hook.example.net", 2_101i64)
+    assert circuit_state(cb, "wh-4999.customer-hook.example.net", 2_102i64) == "open"
+    assert cb.hosts.len() == MAX_CIRCUIT_HOSTS
+}
+
+test "circuit breaker normalizes case and whitespace and self-heals a stale index after direct hosts edits" {
+    let cb = new_circuit_breaker(1u64, 10_000i64)
+    record_failure(mut cb, "  API.Stripe.COM ", 1_000i64)
+    assert circuit_state(cb, "api.stripe.com", 1_001i64) == "open"
+    assert !can_attempt(mut cb, "Api.Stripe.Com", 1_002i64)
+    assert !can_attempt(mut cb, "   ", 1_002i64)
+    assert cb.hosts.len() == 1u64
+
+    // Direct push bypasses the index: lookups fall back and never duplicate the host.
+    cb.hosts.push(HostCircuit { host: "manual.example.com", state: "open", opened_at_ms: 1_000i64 })
+    assert circuit_state(cb, "manual.example.com", 1_001i64) == "open"
+    record_failure(mut cb, "manual.example.com", 1_002i64)
+    assert cb.hosts.len() == 2u64
+
+    // Swapping slots leaves the cache pointing at the wrong host: it must self-heal.
+    let first = cb.hosts[0u64].clone()
+    cb.hosts[0u64] = cb.hosts[1u64].clone()
+    cb.hosts[1u64] = first
+    assert circuit_state(cb, "api.stripe.com", 1_003i64) == "open"
+    record_success(mut cb, "api.stripe.com")
+    assert cb.hosts.len() == 2u64
+    assert circuit_state(cb, "api.stripe.com", 1_004i64) == "closed"
+    assert circuit_state(cb, "manual.example.com", 1_004i64) == "open"
+}
+
+test "SSRF blocks >16-byte padded hex/octal IPv4, shorthand IPv4, and canonical IPv6 reserved ranges" {
+    let bypass_urls: [str] = [
+        "https://0x0000000000000007f.0.0.1/",
+        "https://0x000000000000000a9.254.169.254/",
+        "https://00000000000000000177.1/",
+        "https://198.18.1/",
+        "https://198.18.0.1/",
+        "https://198.19.255.254/",
+        "https://127.0x0000000000000000001/",
+        "https://[0000:0000:0000:0000:0000:0000:0000:0001]/",
+        "https://[0:0:0:0:0:ffff:198.18.0.1]/",
+        "https://[::ffff:198.51.100.1]/",
+        "https://[::ffff:203.0.113.1]/",
+        "https://[0000:0000:0000:0000:ffff:0000:7f00:0001]/",
+        "https://[0064:ff9b:0000:0000:0000:0000:a9fe:a9fe]/",
+        "https://[0064:ff9b:0001::1]/",
+        "https://[0100:0000:0000:0000::1]/",
+        "https://[2001:0000::1]/",
+        "https://[2001:0002:0000::1]/",
+        "https://[2001:0db8::1]/",
+        "https://[2001:::1]/",
+        "https://[1:2:3:4:5:6:7:8:9]/",
+    ]
+    for u in bypass_urls {
+        assert validate_outbound_url(u, false).is_err()
+    }
+    // Valid public IPv4 and IPv6 remain allowed
+    assert validate_outbound_url("https://1.1.1.1/health", false).is_ok()
+    assert validate_outbound_url("https://[2606:4700:4700::1111]/health", false).is_ok()
+    assert validate_outbound_url("https://[2001:4860:4860::8888]/health", false).is_ok()
+}
+
+test "curl argv includes --globoff (-g) and dry_run never wedges circuit breaker half-open state" {
+    let parsed = match validate_outbound_url("https://api.example.com/items?range=%5B1-500%5D", false) {
+        .Ok(p) => p
+        .Err(_) => { assert false; return }
+    }
+    let req = OutboundRequest {
+        method: "GET",
+        url: "https://api.example.com/items?range=%5B1-500%5D",
+        headers: [],
+        dry_run: true,
+    }
+    let argv = build_curl_argv("/usr/bin/curl", "GET", parsed, req)
+    assert argv.contains("-g")
+
+    provide { std.sys.Host } {
+        let cb = new_circuit_breaker(1u64, 5_000i64)
+        record_failure(mut cb, "api.example.com", 1_000i64)
+        assert circuit_state(cb, "api.example.com", 2_000i64) == "open"
+
+        // After cooldown elapses, a dry_run check must succeed WITHOUT claiming half_open_in_flight.
+        let dry_resp = execute_outbound_with_breaker(mut cb, req, 7_000i64)
+        assert dry_resp.ok && dry_resp.dry_run
+        assert !cb.hosts[0u64].half_open_in_flight
+        // Subsequent live probe must NOT be wedged!
+        assert can_attempt(mut cb, "api.example.com", 7_001i64)
+    }
+}
+
+test "parity: IPv4 reserved/private ranges and tricky octal/leading-zero/obfuscated forms match bloodkit.http" {
+    // 1. Canonical reserved/private IPv4 literals: BOTH bloodkit.http and validate_outbound_url MUST block.
+    let canonical_blocked: [str] = [
+        "0.0.0.0",
+        "0.255.255.255",
+        "10.0.0.1",
+        "10.255.255.255",
+        "100.64.0.1",
+        "100.127.255.254",
+        "127.0.0.1",
+        "127.255.255.254",
+        "169.254.0.1",
+        "169.254.169.254",
+        "169.254.255.255",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.0.0.1",
+        "192.0.2.1",
+        "192.88.99.1",
+        "192.168.0.1",
+        "192.168.255.254",
+        "198.18.0.1",
+        "198.19.255.254",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "239.255.255.255",
+        "240.0.0.1",
+        "254.255.255.254",
+        "255.255.255.255",
+    ]
+    for ip in canonical_blocked {
+        assert bloodkit.http.parse_ipv4_strict(ip) is .Some(v4) && bloodkit.http.is_ipv4_private_or_reserved(v4)
+        assert validate_outbound_url("https://${ip}/", false).is_err()
+        assert validate_outbound_url("https://[::ffff:${ip}]/", false).is_err()
+    }
+
+    // 2. Canonical public IPv4 literals (including exact range boundaries): BOTH MUST allow.
+    let canonical_public: [str] = [
+        "1.1.1.1",
+        "8.8.8.8",
+        "93.184.216.34",
+        "100.63.255.255",
+        "100.128.0.0",
+        "169.253.255.255",
+        "169.255.0.0",
+        "172.15.255.255",
+        "172.32.0.0",
+        "192.0.1.1",
+        "192.167.255.255",
+        "192.169.0.0",
+        "198.17.255.255",
+        "198.20.0.0",
+        "223.255.255.255",
+    ]
+    for ip in canonical_public {
+        assert bloodkit.http.parse_ipv4_strict(ip) is .Some(v4) && !bloodkit.http.is_ipv4_private_or_reserved(v4)
+        assert validate_outbound_url("https://${ip}/", false).is_ok()
+    }
+
+    // 3. Tricky non-canonical / octal / leading-zero / hex / single-int / short-form IPv4 literals:
+    // bloodkit.http.parse_ipv4_strict MUST return .None AND validate_outbound_url MUST fail closed.
+    let tricky_non_canonical: [str] = [
+        "0177.0.0.1",
+        "010.0.0.1",
+        "127.00.0.1",
+        "127.0.00.1",
+        "127.0.0.01",
+        "001.1.1.1",
+        "1.01.1.1",
+        "1.1.01.1",
+        "1.1.1.01",
+        "08.0.0.1",
+        "0251.0376.0251.0376",
+        "2130706433",
+        "167772161",
+        "2852039166",
+        "0",
+        "0x7f.0.0.1",
+        "0x7f000001",
+        "0x7f.0x0.0x0.0x1",
+        "127.0.0.0x1",
+        "127.1",
+        "127.0.1",
+        "10.1",
+        "198.18.1",
+        "256.0.0.1",
+    ]
+    for host in tricky_non_canonical {
+        assert bloodkit.http.parse_ipv4_strict(host).is_none()
+        assert validate_outbound_url("https://${host}/", false).is_err()
+    }
+    // IPv4-mapped IPv6 with octal/leading-zero IPv4 tail MUST also fail closed.
+    assert validate_outbound_url("https://[::ffff:0177.0.0.1]/", false).is_err()
+    assert validate_outbound_url("https://[::ffff:127.00.0.1]/", false).is_err()
+    // 10..=15-digit dotless numeric literals MUST fail closed without triggering u32 overflow in bloodkit.http.
+    assert validate_outbound_url("https://017700000001/", false).is_err()
+    assert validate_outbound_url("https://9999999999/", false).is_err()
+    assert validate_outbound_url("https://123456789012345/", false).is_err()
+}
+
+test "parity: circuit breaker matches bloodkit.resilience on cooldown=0, negative/overflow timestamps, would_allow, JSON, and eviction" {
+    // 1. Direct state-machine parity with bloodkit.resilience.CircuitBreaker (closed -> open -> half_open -> open -> half_open -> closed).
+    let cb = new_circuit_breaker(2u64, 5_000i64)
+    let bk = bloodkit.resilience.CircuitBreaker.new(2u32, 5_000i64, 1u32)
+
+    assert can_attempt(mut cb, "api.parity.test", 1_000i64) == bk.allow_request(1_000i64)
+    record_failure(mut cb, "api.parity.test", 1_000i64)
+    bk.record_failure(1_000i64)
+    assert circuit_state(cb, "api.parity.test", 1_000i64) == "closed" && bk.state() == .Closed
+
+    record_failure(mut cb, "api.parity.test", 1_100i64)
+    bk.record_failure(1_100i64)
+    assert circuit_state(cb, "api.parity.test", 1_100i64) == "open" && bk.state() == .Open
+    assert can_attempt(mut cb, "api.parity.test", 6_099i64) == bk.allow_request(6_099i64)
+    assert !would_allow(cb, "api.parity.test", 6_099i64)
+
+    // At exact cooldown boundary: would_allow is read-only and does NOT claim half_open_in_flight.
+    assert would_allow(cb, "api.parity.test", 6_100i64)
+    assert circuit_state(cb, "api.parity.test", 6_100i64) == "half_open"
+    assert !cb.hosts[0u64].half_open_in_flight
+    // First probe allowed; second concurrent probe blocked.
+    assert can_attempt(mut cb, "api.parity.test", 6_100i64) == bk.allow_request(6_100i64)
+    assert cb.hosts[0u64].half_open_in_flight
+    assert !would_allow(cb, "api.parity.test", 6_101i64)
+    assert can_attempt(mut cb, "api.parity.test", 6_101i64) == bk.allow_request(6_101i64)
+
+    // Probe failure immediately re-opens.
+    record_failure(mut cb, "api.parity.test", 6_200i64)
+    bk.record_failure(6_200i64)
+    assert circuit_state(cb, "api.parity.test", 6_200i64) == "open" && bk.state() == .Open
+    assert !cb.hosts[0u64].half_open_in_flight
+
+    // Next cooldown probe succeeds -> closes circuit.
+    assert can_attempt(mut cb, "api.parity.test", 11_200i64) == bk.allow_request(11_200i64)
+    record_success(mut cb, "api.parity.test")
+    bk.record_success()
+    assert circuit_state(cb, "api.parity.test", 11_201i64) == "closed" && bk.state() == .Closed
+
+    // 2. cooldown_ms == 0 (and negative cooldown clamped to 0, threshold 0 clamped to 1).
+    let zero_cb = new_circuit_breaker(0u64, -50i64)
+    assert zero_cb.failure_threshold == 1u64
+    assert zero_cb.cooldown_ms == 0i64
+    record_failure(mut zero_cb, "zero.example.com", 500i64)
+    // Backward clock skew still blocks even when cooldown_ms == 0.
+    assert !would_allow(zero_cb, "zero.example.com", 499i64)
+    assert !can_attempt(mut zero_cb, "zero.example.com", 499i64)
+    assert circuit_state(zero_cb, "zero.example.com", 499i64) == "open"
+    // At now_ms >= opened_at_ms with cooldown_ms == 0, immediately transitions to half_open.
+    assert circuit_state(zero_cb, "zero.example.com", 500i64) == "half_open"
+    assert would_allow(zero_cb, "zero.example.com", 500i64)
+    assert can_attempt(mut zero_cb, "zero.example.com", 500i64)
+    assert !can_attempt(mut zero_cb, "zero.example.com", 500i64)
+    record_success(mut zero_cb, "zero.example.com")
+    assert circuit_state(zero_cb, "zero.example.com", 501i64) == "closed"
+
+    // 3. Negative timestamps and i64 overflow safety (no wrap/panic).
+    let neg_cb = new_circuit_breaker(1u64, 1_000i64)
+    record_failure(mut neg_cb, "neg.example.com", -500i64)
+    assert !can_attempt(mut neg_cb, "neg.example.com", -1_000i64)
+    assert !can_attempt(mut neg_cb, "neg.example.com", 499i64)
+    assert circuit_state(neg_cb, "neg.example.com", 499i64) == "open"
+    assert circuit_state(neg_cb, "neg.example.com", 500i64) == "half_open"
+    assert can_attempt(mut neg_cb, "neg.example.com", 500i64)
+
+    let extreme_cb = new_circuit_breaker(1u64, 5_000i64)
+    let i64_min: i64 = -9_223_372_036_854_775_807i64 - 1i64
+    let i64_max: i64 = 9_223_372_036_854_775_807i64
+    record_failure(mut extreme_cb, "extreme.example.com", i64_min + 10i64)
+    assert circuit_state(extreme_cb, "extreme.example.com", i64_max - 10i64) == "half_open"
+    assert would_allow(extreme_cb, "extreme.example.com", i64_max - 10i64)
+    assert can_attempt(mut extreme_cb, "extreme.example.com", i64_max - 10i64)
+
+    // 4. JSON roundtrip compatibility for CircuitBreaker and HostCircuit.
+    let json_s = std.json.encode(cb)
+    let dec = try std.json.decode<CircuitBreaker>(json_s)
+    assert dec is .Ok(decoded) && decoded == cb
+}
+
+test "ten-rounds: SSRF blocks IPv4-in-IPv6 overflow, zone-IDs, uppercase IPv6, trailing dots, and circuit >u32::MAX threshold" {
+    // Regression: >9-digit dotted octet inside IPv6 tail must fail closed instead of panicking in u32 parse.
+    let hostile_v6: [str] = [
+        "https://[::ffff:9999999999.0.1]/",
+        "https://[::ffff:0.9999999999.1]/",
+        "https://[::ffff:017700000001.1]/",
+        "https://[::ffff:1234567890.1.1]/",
+        "https://[fe80::1%eth0]/",
+        "https://[2606:4700:4700::1111%eth0]/",
+        "https://[2606:4700:4700::1111%25eth0]/",
+        "https://[::FFFF:127.0.0.1]/",
+        "https://[::FfFf:169.254.169.254]/",
+        "https://[::FFFF:7F00:0001]/",
+        "https://[FE80::1]/",
+        "https://[FC00::1]/",
+        "https://LOCALHOST/",
+        "https://127.0.0.1./",
+        "https://localhost./",
+        "https://api.stripe.com./",
+    ]
+    for u in hostile_v6 {
+        assert validate_outbound_url(u, false).is_err()
+    }
+    // allow_http_local must still reject zone-IDs and trailing dots on loopback.
+    assert validate_outbound_url("http://[::1%eth0]/", true).is_err()
+    assert validate_outbound_url("http://localhost./", true).is_err()
+    assert validate_outbound_url("http://127.0.0.1./", true).is_err()
+    assert validate_outbound_url("http://LOCALHOST:8080/ok", true).is_ok()
+
+    // Regression: failure_threshold > u32::MAX must NOT truncate to u32 and trip early.
+    let huge_thresh: u64 = 4_294_967_297u64 // u32::MAX + 2 (wrapping to u32 would be 1u32!)
+    let cb = new_circuit_breaker(huge_thresh, 5_000i64)
+    record_failure(mut cb, "huge.example.com", 1_000i64)
+    assert circuit_state(cb, "huge.example.com", 1_001i64) == "closed"
+    assert can_attempt(mut cb, "huge.example.com", 1_001i64)
+    record_failure(mut cb, "huge.example.com", 1_002i64)
+    assert circuit_state(cb, "huge.example.com", 1_003i64) == "closed"
+    // Manually advance consecutive_failures to huge_thresh - 1 -> next failure MUST trip.
+    cb.hosts[0u64].consecutive_failures = huge_thresh - 1u64
+    record_failure(mut cb, "huge.example.com", 1_004i64)
+    assert circuit_state(cb, "huge.example.com", 1_005i64) == "open"
+    assert !can_attempt(mut cb, "huge.example.com", 1_005i64)
+}
+
+pub fn bench_circuit_hotpath(mut b: std.perf.Bencher) -> u64 {
+    let cb = new_circuit_breaker(5u64, 30_000i64)
+    let hosts: [str; 4] = [
+        "api.stripe.com",
+        "api.resend.com",
+        "ingest.freewill.dev",
+        "hooks.example.net",
+    ]
+    for h in hosts {
+        record_success(mut cb, h)
+    }
+    let acc: u64 = 0u64
+    let ts: i64 = 10_000i64
+    while b.step() {
+        for h in hosts {
+            if would_allow(cb, h, ts) && can_attempt(mut cb, h, ts) {
+                record_success(mut cb, h)
+                acc = acc.wrapping_add(1u64)
+            }
+        }
+        ts += 1i64
+    }
+    acc
+}

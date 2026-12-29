@@ -1,0 +1,295 @@
+// Tier 3 (Surfaces · MCP, Doctor, Flagship macOS Bundle).
+namespace starter_app
+
+// ---------------------------------------------------------------------------
+// Doctor (getzeny.guard DAG + getzeny.contract Zero-Drift + MoneyGate)
+// ---------------------------------------------------------------------------
+
+pub fn doctor_json(cfg: StarterConfig) -> str {
+    let base = getzeny.mcp_kit.format_doctor_json(cfg.app_slug, "test")
+    let pkgs = all_spine_packages()
+    let gate = getzeny.mcp_kit.default_money_gate()
+    let live_blocked = !getzeny.mcp_kit.check_money_action(gate, "live:charge", 100i64).allowed
+    let dag = verify_starter_dag()
+    let drift = verify_starter_contract_drift()
+    let all_ok = dag.ok && drift.ok && live_blocked
+    let w = std.json.Writer.with_capacity(768u64)
+    w.begin_object()
+    w.field_bool("ok", all_ok)
+    w.field_str("app", cfg.app_slug)
+    w.field_str("display_name", cfg.app_name)
+    w.field_str("version", APP_VERSION)
+    w.field_str("profile", APP_PROFILE)
+    w.field_str("mode", "test")
+    w.field_bool("money_gated", true)
+    w.field_bool("live_money_blocked", live_blocked)
+    w.field_bool("dag_ok", dag.ok)
+    w.field_u64("dag_modules", dag.module_count)
+    w.field_u64("dag_edges", dag.edge_count)
+    w.field_u64("dag_violations", dag.violations.len())
+    w.field_bool("contract_ok", drift.ok)
+    w.field_u64("contract_checked", drift.checked_count)
+    w.field_u64("contract_drift_count", drift.drift_count)
+    w.field_u64("spine_package_count", pkgs.len())
+    try { w.field_raw("spine_packages", std.json.encode(pkgs))? } catch { std.json.Bad { .. } => () }
+    try { w.field_raw("mcp_kit_doctor", base)? } catch { std.json.Bad { .. } => w.field_str("mcp_kit_doctor", base) }
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// MCP Stdio Server (5 Tools)
+// ---------------------------------------------------------------------------
+
+pub fn starter_mcp_tools() -> Vec<getzeny.mcp_kit.McpTool> {
+    [
+        getzeny.mcp_kit.McpTool {
+            name: "starter.health",
+            description: "Return starter app health, 5-tier DAG check, contract drift status, and spine package list",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        getzeny.mcp_kit.McpTool {
+            name: "starter.enqueue_job",
+            description: "Enqueue a persistent SQLite WAL background job",
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\"},\"queue\":{\"type\":\"string\"},\"payload_json\":{\"type\":\"string\"}}}",
+        },
+        getzeny.mcp_kit.McpTool {
+            name: "starter.create_checkout",
+            description: "Create a strictly test-mode dry-run Stripe checkout manifest",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"customer_ref\":{\"type\":\"string\"},\"plan_code\":{\"type\":\"string\"},\"amount_cents\":{\"type\":\"integer\"}}}",
+        },
+        getzeny.mcp_kit.McpTool {
+            name: "starter.create_share",
+            description: "Create an expiring HMAC-signed share link for a stored object",
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"object_id\"],\"properties\":{\"object_id\":{\"type\":\"string\"},\"ttl_s\":{\"type\":\"integer\"},\"max_downloads\":{\"type\":\"integer\"}}}",
+        },
+        getzeny.mcp_kit.McpTool {
+            name: "starter.flow_transition",
+            description: "Execute a transactional bloodflows workflow transition",
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"instance_id\"],\"properties\":{\"blueprint_id\":{\"type\":\"string\"},\"instance_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\"}}}",
+        },
+    ]
+}
+
+priv fn mcp_call_enqueue(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    args_raw: str,
+) -> getzeny.mcp_kit.McpCallResult needs { std.sys.Fs, std.sys.Clock } {
+    let fields = parse_body_fields(args_raw)
+    let job_req = getzeny.jobs.EnqueueRequest {
+        project_id: cfg.project_id.clone(),
+        queue: field_str(fields, "queue", "default"),
+        kind: field_str(fields, "kind", "demo.task"),
+        payload_json: field_str(fields, "payload_json", "{}"),
+        idempotency_key: field_str(fields, "idempotency_key", ""),
+    }
+    match getzeny.jobs.enqueue_job(mut db, job_req, getzeny.web_core.now_ms()) {
+        .Ok(rec) => {
+            let encoded = std.json.encode(rec)
+            getzeny.mcp_kit.McpCallResult { ok: true, text: encoded.clone(), structured_json: encoded }
+        }
+        .Err(e) => getzeny.mcp_kit.McpCallResult { ok: false, text: e }
+    }
+}
+
+priv fn mcp_call_checkout(
+    cfg: StarterConfig,
+    args_raw: str,
+) -> getzeny.mcp_kit.McpCallResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    let resp = checkout_action(cfg, args_raw)
+    getzeny.mcp_kit.McpCallResult {
+        ok: resp.status >= 200u16 && resp.status < 300u16,
+        text: resp.body.clone(),
+        structured_json: if resp.status < 300u16 { resp.body } else { "" },
+    }
+}
+
+priv fn mcp_call_share(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    args_raw: str,
+) -> getzeny.mcp_kit.McpCallResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let fields = parse_body_fields(args_raw)
+    let oid = field_str(fields, "object_id", "")
+    let ttl_s = field_i64(fields, "ttl_s", 3600i64)
+    let max_dl = field_i64(fields, "max_downloads", 5i64)
+    let scfg = storage_config_from(cfg)
+    match getzeny.storage.create_share_link(mut db, scfg, cfg.project_id, oid, ttl_s, max_dl, now_epoch_s()) {
+        .Ok(grant) => {
+            let encoded = std.json.encode(grant)
+            getzeny.mcp_kit.McpCallResult { ok: true, text: encoded.clone(), structured_json: encoded }
+        }
+        .Err(e) => getzeny.mcp_kit.McpCallResult { ok: false, text: e }
+    }
+}
+
+priv fn mcp_call_flow(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    args_raw: str,
+) -> getzeny.mcp_kit.McpCallResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    // Local stdio MCP runs as the operator, so it calls the flow handler directly instead of the
+    // public HTTP entry (which demands a signed-in caller for member actions).
+    let resp = flow_transition_action(cfg, args_raw)
+    getzeny.mcp_kit.McpCallResult {
+        ok: resp.status >= 200u16 && resp.status < 300u16,
+        text: resp.body.clone(),
+        structured_json: if resp.status < 300u16 { resp.body } else { "" },
+    }
+}
+
+pub fn handle_mcp_tool(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    tool_name: str,
+    args_raw: str,
+) -> getzeny.mcp_kit.McpCallResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let t0 = if cfg.otel_path.is_empty() { 0i64 } else { getzeny.web_core.now_ms() }
+    let res = if tool_name == "starter.health" {
+        let doc = doctor_json(cfg)
+        getzeny.mcp_kit.McpCallResult { ok: true, text: doc.clone(), structured_json: doc }
+    } else if tool_name == "starter.enqueue_job" {
+        mcp_call_enqueue(mut db, cfg, args_raw)
+    } else if tool_name == "starter.create_checkout" {
+        mcp_call_checkout(cfg, args_raw)
+    } else if tool_name == "starter.create_share" {
+        mcp_call_share(mut db, cfg, args_raw)
+    } else if tool_name == "starter.flow_transition" {
+        mcp_call_flow(mut db, cfg, args_raw)
+    } else {
+        getzeny.mcp_kit.McpCallResult { ok: false, text: "Unknown tool: ${tool_name}" }
+    }
+    emit_span_if_enabled(cfg, "mcp.tool.${tool_name}", if res.ok { "ok" } else { "error" }, t0)
+    res
+}
+
+priv fn noop_mcp_handler(_name: str, _args: str) -> getzeny.mcp_kit.McpCallResult {
+    getzeny.mcp_kit.McpCallResult { ok: false, text: "unhandled" }
+}
+
+pub fn dispatch_starter_mcp_line(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    raw_line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if raw_line.trim().is_empty() { return .None }
+    let t0 = if cfg.otel_path.is_empty() { 0i64 } else { getzeny.web_core.now_ms() }
+    emit_span_if_enabled(cfg, "mcp.dispatch", "ok", t0)
+    let req = match getzeny.mcp_kit.parse_jsonrpc_request(raw_line) {
+        .Ok(r) => r
+        .Err(err) => return .Some(getzeny.mcp_kit.encode_error("null", err.0, err.1))
+    }
+    if req.method.starts_with("notifications/") || !req.has_id {
+        return .None
+    }
+    if req.method == "tools/call" {
+        return match getzeny.mcp_kit.extract_tool_call(req) {
+            .Ok(call) => {
+                let res = handle_mcp_tool(mut db, cfg, call.0, call.1)
+                .Some(getzeny.mcp_kit.encode_jsonrpc_result(req.id_raw, getzeny.mcp_kit.encode_tool_result(res)))
+            }
+            .Err(err) => .Some(getzeny.mcp_kit.encode_error(req.id_raw, err.0, err.1))
+        }
+    }
+    let tools = starter_mcp_tools()
+    getzeny.mcp_kit.dispatch_mcp_line(raw_line, cfg.app_slug, APP_VERSION, tools.view_of(), noop_mcp_handler)
+}
+
+pub fn run_mcp_stdio(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let next = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } | std.io.TooLong { .. } => break
+            std.Malformed { .. } => {
+                let err = getzeny.mcp_kit.encode_error("null", getzeny.mcp_kit.JSONRPC_PARSE_ERROR, "Invalid UTF-8 frame")
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${err}\n"))
+                continue
+            }
+        }
+        match next {
+            .None => break
+            .Some(line) => {
+                if dispatch_starter_mcp_line(mut db, cfg, line) is .Some(resp) {
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${resp}\n"))
+                }
+            }
+        }
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Flagship macOS .app Bundle (getzeny.macos_shell chrome)
+// ---------------------------------------------------------------------------
+
+pub fn default_bundle_spec(cfg: StarterConfig, binary_path: str) -> getzeny.macos_shell.AppBundleSpec {
+    let bin = if binary_path.trim().is_empty() { "/usr/local/bin/${cfg.app_slug}" } else { binary_path.trim() }
+    getzeny.macos_shell.AppBundleSpec {
+        app_name: cfg.app_name.clone(),
+        bundle_id: "com.getzeny.${cfg.app_slug}",
+        version: APP_VERSION,
+        binary_path: bin,
+        icon_svg: getzeny.macos_shell.DEFAULT_FALLBACK_ICON_SVG,
+        port: cfg.port,
+        url_scheme: cfg.app_slug.clone(),
+    }
+}
+
+pub fn default_flagship_bundle_config(cfg: StarterConfig, binary_path: str) -> getzeny.macos_shell.MacBundleConfig {
+    getzeny.macos_shell.default_mac_bundle_config(default_bundle_spec(cfg, binary_path))
+}
+
+pub fn run_bundle_command(
+    cfg: StarterConfig,
+    out_dir: Option<str>,
+    binary_path: str,
+) -> (u8, str) needs { std.sys.Fs, std.sys.Process } {
+    let mac_cfg = default_flagship_bundle_config(cfg, binary_path)
+    if getzeny.macos_shell.validate_mac_bundle_config(mac_cfg) is .Err(e) {
+        return (2u8, getzeny.mcp_kit.format_cli_error_json(getzeny.mcp_kit.CliError {
+            violation: "invalid_bundle_spec",
+            why: e,
+            fix: "Ensure app_name, bundle_id, version, binary_path, port, and chrome bounds are valid",
+        }))
+    }
+    if out_dir is .Some(dir) {
+        return match getzeny.macos_shell.install_flagship_app_bundle(mac_cfg, dir) {
+            .Ok(res) => (0u8, std.json.encode(res))
+            .Err(e) => (2u8, getzeny.mcp_kit.format_cli_error_json(getzeny.mcp_kit.CliError {
+                violation: "bundle_install_failed",
+                why: e,
+                fix: "Pass a writable --out directory without path traversal",
+            }))
+        }
+    }
+    let plist = getzeny.macos_shell.render_info_plist_for_bundle(mac_cfg)
+    let launcher = getzeny.macos_shell.render_launcher_script(mac_cfg.bundle)
+    let swift_src = match getzeny.macos_shell.render_flagship_swift_launcher(mac_cfg) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let chrome_css = getzeny.macos_shell.render_desktop_chrome_css(mac_cfg.chrome)
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("installed", false)
+    w.field_bool("flagship_chrome", true)
+    w.field_bool("transparent_titlebar", mac_cfg.chrome.transparent_titlebar)
+    w.field_bool("vibrancy_enabled", mac_cfg.chrome.vibrancy_enabled)
+    w.field_str("app_name", mac_cfg.bundle.app_name)
+    w.field_str("bundle_id", mac_cfg.bundle.bundle_id)
+    w.field_str("version", mac_cfg.bundle.version)
+    w.field_u64("port", mac_cfg.bundle.port.to_u64())
+    w.field_u64("plist_bytes", plist.len())
+    w.field_u64("launcher_bytes", launcher.len())
+    w.field_u64("swift_launcher_bytes", swift_src.len())
+    w.field_u64("chrome_css_bytes", chrome_css.len())
+    w.end_object()
+    (0u8, w.finish())
+}

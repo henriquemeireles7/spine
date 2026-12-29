@@ -1,0 +1,314 @@
+namespace getzeny.macos_shell
+
+priv fn sample_spec() -> AppBundleSpec {
+    AppBundleSpec {
+        app_name: "Eddy",
+        bundle_id: "com.getzeny.eddy",
+        version: "0.2.0",
+        binary_path: "/usr/local/bin/eddy",
+        icon_svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" fill=\"#2563eb\"/></svg>\n",
+        port: 7810u16,
+        url_scheme: "eddy",
+    }
+}
+
+test "macos_shell package name" {
+    assert package_name() == "getzeny.macos_shell"
+}
+
+test "plist rendering escapes xml and includes url scheme" {
+    let spec = sample_spec()
+    let plist = render_info_plist(spec)
+    assert plist.contains("<key>CFBundleName</key><string>Eddy</string>")
+    assert plist.contains("<key>CFBundleIdentifier</key><string>com.getzeny.eddy</string>")
+    assert plist.contains("<key>CFBundleShortVersionString</key><string>0.2.0</string>")
+    assert plist.contains("<key>CFBundleIconFile</key><string>icon.svg</string>")
+    assert plist.contains("<key>CFBundleURLSchemes</key>")
+    assert plist.contains("<string>eddy</string>")
+
+    let xss = AppBundleSpec {
+        app_name: "TestApp",
+        bundle_id: "com.getzeny.test",
+        version: "1.0.0",
+        binary_path: "/opt/bin/app",
+        icon_svg: "",
+        port: 8080u16,
+        url_scheme: "",
+    }
+    let p2 = render_info_plist(xss)
+    assert !p2.contains("CFBundleURLSchemes")
+    assert xml_escape("a&b<c>\"d\"'e'") == "a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;"
+}
+
+test "bundle validation rejects traversal and injection" {
+    assert validate_bundle_spec(sample_spec()).is_ok()
+
+    let bad_name = AppBundleSpec { app_name: "../Evil", bundle_id: "com.getzeny.x", version: "1.0.0", binary_path: "/bin/x", icon_svg: "", port: 8080u16, url_scheme: "" }
+    assert validate_bundle_spec(bad_name).is_err()
+
+    let bad_slash = AppBundleSpec { app_name: "Foo/Bar", bundle_id: "com.getzeny.x", version: "1.0.0", binary_path: "/bin/x", icon_svg: "", port: 8080u16, url_scheme: "" }
+    assert validate_bundle_spec(bad_slash).is_err()
+
+    let bad_id = AppBundleSpec { app_name: "Eddy", bundle_id: "nodot", version: "1.0.0", binary_path: "/bin/x", icon_svg: "", port: 8080u16, url_scheme: "" }
+    assert validate_bundle_spec(bad_id).is_err()
+
+    let bad_bin = AppBundleSpec { app_name: "Eddy", bundle_id: "com.getzeny.eddy", version: "1.0.0", binary_path: "/usr/../etc/passwd", icon_svg: "", port: 8080u16, url_scheme: "" }
+    assert validate_bundle_spec(bad_bin).is_err()
+
+    let bad_scheme = AppBundleSpec { app_name: "Eddy", bundle_id: "com.getzeny.eddy", version: "1.0.0", binary_path: "/bin/x", icon_svg: "", port: 8080u16, url_scheme: "123bad" }
+    assert validate_bundle_spec(bad_scheme).is_err()
+
+    let bad_port = AppBundleSpec { app_name: "Eddy", bundle_id: "com.getzeny.eddy", version: "1.0.0", binary_path: "/bin/x", icon_svg: "", port: 0u16, url_scheme: "" }
+    assert validate_bundle_spec(bad_port).is_err()
+
+    assert !is_safe_fs_path("/tmp/a\tb")
+    assert !is_safe_fs_path("..")
+    assert !is_safe_fs_path("a/..")
+    assert is_safe_fs_path("/Applications/Eddy.app")
+}
+
+test "install_app_bundle writes valid macOS bundle layout and rejects bad target_dir" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("getzeny-mac-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+
+        let spec = sample_spec()
+        let bad = install_app_bundle(spec, "${dir}/../escape")
+        assert bad.is_err()
+
+        let installed = install_app_bundle(spec, dir)
+        assert installed.is_ok()
+        let res = installed.ok() ?? BundleInstallResult { app_dir: "", plist_path: "", launcher_path: "", icon_path: "", ok: false }
+        assert res.ok
+
+        let plist_txt = try { std.sys.Fs.read_text(res.plist_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        let launcher_txt = try { std.sys.Fs.read_text(res.launcher_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        let icon_txt = try { std.sys.Fs.read_text(res.icon_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+
+        assert plist_txt.contains("com.getzeny.eddy")
+        assert launcher_txt.starts_with("#!/bin/sh\n")
+        assert launcher_txt.contains("--port 7810")
+        assert icon_txt.contains("<svg")
+    }
+}
+
+test "sha256 verification and atomic update dry-run vs apply" {
+    let payload = std.bytes.of_str("getzeny-binary-v2")
+    let hex = sha256_hex_bytes(payload.view_of())
+    assert hex.len() == 64u64
+    assert verify_update_sha256(payload.view_of(), hex)
+    assert !verify_update_sha256(payload.view_of(), "0000000000000000000000000000000000000000000000000000000000000000")
+    assert !verify_update_sha256(payload.view_of(), "short")
+    assert version_is_newer("0.2.0", "0.1.9")
+    assert version_is_newer("v1.0.0", "0.9.9")
+    assert !version_is_newer("0.2.0", "0.2.0")
+    assert !version_is_newer("0.1.0", "0.2.0")
+
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("getzeny-upd-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let art_path = std.path.join(dir, "eddy-new.bin")
+        let tgt_path = std.path.join(dir, "eddy")
+        let _w1 = try { std.sys.write_text(art_path, "getzeny-binary-v2")?; true } catch { std.sys.IoError { .. } => false }
+        let _w2 = try { std.sys.write_text(tgt_path, "getzeny-binary-v1")?; true } catch { std.sys.IoError { .. } => false }
+
+        let manifest = UpdateManifest {
+            app_name: "Eddy",
+            current_version: "0.1.0",
+            target_version: "0.2.0",
+            artifact_url: "https://releases.getzeny.com/eddy-0.2.0.bin",
+            artifact_path: art_path.clone(),
+            target_binary_path: tgt_path.clone(),
+            expected_sha256: hex.clone(),
+        }
+
+        // Dry-run default verifies checksum without modifying target binary.
+        let dry = plan_atomic_update_default(manifest)
+        assert dry.is_ok()
+        let dp = dry.ok() ?? UpdatePlan { ok: false, dry_run: false, needs_update: false, verified_sha256: "", staging_path: "", backup_path: "", steps: [], error: "" }
+        assert dp.dry_run && dp.needs_update && dp.verified_sha256 == hex
+        let before = try { std.sys.Fs.read_text(tgt_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        assert before == "getzeny-binary-v1"
+
+        // Checksum mismatch fails closed.
+        let bad_hash = UpdateManifest {
+            app_name: "Eddy",
+            current_version: "0.1.0",
+            target_version: "0.2.0",
+            artifact_url: "https://releases.getzeny.com/eddy-0.2.0.bin",
+            artifact_path: art_path.clone(),
+            target_binary_path: tgt_path.clone(),
+            expected_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        }
+        assert plan_atomic_update(bad_hash, false).is_err()
+
+        // Unsafe path fails closed.
+        let bad_path = UpdateManifest {
+            app_name: "Eddy",
+            current_version: "0.1.0",
+            target_version: "0.2.0",
+            artifact_url: "https://releases.getzeny.com/eddy-0.2.0.bin",
+            artifact_path: "${dir}/../escape.bin",
+            target_binary_path: tgt_path.clone(),
+            expected_sha256: hex.clone(),
+        }
+        assert plan_atomic_update(bad_path, true).is_err()
+
+        // Non-https URL fails closed.
+        let bad_url = UpdateManifest {
+            app_name: "Eddy",
+            current_version: "0.1.0",
+            target_version: "0.2.0",
+            artifact_url: "http://insecure.example/eddy.bin",
+            artifact_path: art_path.clone(),
+            target_binary_path: tgt_path.clone(),
+            expected_sha256: hex.clone(),
+        }
+        assert plan_atomic_update(bad_url, true).is_err()
+
+        // Same artifact and target path fails closed.
+        let same_path = UpdateManifest {
+            app_name: "Eddy",
+            current_version: "0.1.0",
+            target_version: "0.2.0",
+            artifact_url: "https://releases.getzeny.com/eddy-0.2.0.bin",
+            artifact_path: tgt_path.clone(),
+            target_binary_path: tgt_path.clone(),
+            expected_sha256: hex.clone(),
+        }
+        assert plan_atomic_update(same_path, true).is_err()
+
+        // Real atomic swap replaces target, keeps backup, and sets executable +x (0755) mode.
+        let exec_script = "#!/bin/sh\necho swapped-v2\n"
+        let exec_hex = sha256_hex_bytes(std.bytes.of_str(exec_script).view_of())
+        let exec_art = std.path.join(dir, "eddy-exec-v2.bin")
+        let _w3 = try { std.sys.write_text(exec_art, exec_script)?; true } catch { std.sys.IoError { .. } => false }
+        let exec_manifest = UpdateManifest {
+            app_name: "Eddy",
+            current_version: "0.1.0",
+            target_version: "0.2.0",
+            artifact_url: "https://releases.getzeny.com/eddy-0.2.0.bin",
+            artifact_path: exec_art.clone(),
+            target_binary_path: tgt_path.clone(),
+            expected_sha256: exec_hex.clone(),
+        }
+        let applied = plan_atomic_update(exec_manifest, false)
+        assert applied.is_ok()
+        let after = try { std.sys.Fs.read_text(tgt_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        assert after == exec_script
+        let bak_txt = try { std.sys.Fs.read_text(dp.backup_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        assert bak_txt == "getzeny-binary-v1"
+
+        // Prove swapped binary has +x executable permission and executes cleanly.
+        let test_x_cmd = std.sys.argv_command(["test", "-x", tgt_path.clone()])
+        let test_x = try { std.sys.Process.run_status(test_x_cmd)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert test_x.status == std.sys.Exit.Code(0u8)
+
+        let run_cmd = std.sys.argv_command([tgt_path.clone()])
+        run_cmd.stdout = std.sys.Stream.Capture
+        let run_out = try { std.sys.Process.run_status(run_cmd)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert run_out.status == std.sys.Exit.Code(0u8)
+        assert run_out.stdout.trim() == "swapped-v2"
+    }
+}
+
+test "semver pre-release comparison treats release newer than pre-release" {
+    assert version_is_newer("1.2.3", "1.2.3-rc.1")
+    assert !version_is_newer("1.2.3-rc.1", "1.2.3")
+    assert version_is_newer("1.2.3-rc.2", "1.2.3-rc.1")
+    assert version_is_newer("1.2.3-rc.10", "1.2.3-rc.2")
+    assert version_is_newer("1.2.3-beta.1", "1.2.3-alpha.9")
+    assert !version_is_newer("1.2.3-rc.1", "1.2.3-rc.1")
+    assert version_is_newer("1.2.3+build2", "1.2.3-rc.1+build1")
+    assert !version_is_newer("1.2.3+build2", "1.2.3+build1")
+}
+
+test "attack: updater rejects SSRF, userinfo, backslash, and empty-host artifact URLs" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("getzeny-upd-atk-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let art_path = std.path.join(dir, "new.bin")
+        let tgt_path = std.path.join(dir, "app")
+        let payload = std.bytes.of_str("bin-v2")
+        let hex = sha256_hex_bytes(payload.view_of())
+        let _w = try { std.sys.write_text(art_path, "bin-v2")?; true } catch { std.sys.IoError { .. } => false }
+
+        let bad_urls: [str] = [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1/eddy.bin",
+            "https://localhost/eddy.bin",
+            "https://localhost./eddy.bin",
+            "https://172.16.0.1/eddy.bin",
+            "https://172.31.255.254/eddy.bin",
+            "https://100.64.0.1/eddy.bin",
+            "https://100.127.255.254/eddy.bin",
+            "https://[::ffff:127.0.0.1]/eddy.bin",
+            "https://[0:0:0:0:0:ffff:127.0.0.1]/eddy.bin",
+            "https://[::ffff:7f00:1]/eddy.bin",
+            "https://0177.0.0.1/eddy.bin",
+            "https://0x7f.0.0.1/eddy.bin",
+            "https://127.0.0.01/eddy.bin",
+            "https://user:pass@releases.getzeny.com/eddy.bin",
+            "https://releases.getzeny.com\\@evil.example/eddy.bin",
+            "https://",
+        ]
+        for bad_u in bad_urls {
+            let m = UpdateManifest {
+                app_name: "Eddy",
+                current_version: "0.1.0",
+                target_version: "0.2.0",
+                artifact_url: bad_u.clone(),
+                artifact_path: art_path.clone(),
+                target_binary_path: tgt_path.clone(),
+                expected_sha256: hex.clone(),
+            }
+            assert plan_atomic_update(m, true).is_err()
+        }
+
+        // Public edge IPv4 ranges adjacent to RFC 1918 / CGNAT remain allowed.
+        let ok_urls: [str] = [
+            "https://releases.getzeny.com/eddy.bin",
+            "https://172.15.0.1/eddy.bin",
+            "https://172.32.0.1/eddy.bin",
+            "https://100.63.0.1/eddy.bin",
+            "https://100.128.0.1/eddy.bin",
+        ]
+        for ok_u in ok_urls {
+            let m = UpdateManifest {
+                app_name: "Eddy",
+                current_version: "0.1.0",
+                target_version: "0.2.0",
+                artifact_url: ok_u.clone(),
+                artifact_path: art_path.clone(),
+                target_binary_path: tgt_path.clone(),
+                expected_sha256: hex.clone(),
+            }
+            assert plan_atomic_update(m, true).is_ok()
+        }
+    }
+}
+
+test "macos_shell perf benchmark plist and sha256 verification" {
+    provide { std.sys.Host } {
+        let spec = sample_spec()
+        let payload = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        let expected = sha256_hex_bytes(payload.view_of())
+        let t0 = std.sys.Clock.now()
+        let total_len: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 5000u64 {
+            let _v = validate_bundle_spec(spec)
+            let p = render_info_plist(spec)
+            total_len += p.len()
+            assert verify_update_sha256(payload.view_of(), expected)
+            i += 1u64
+        }
+        let t1 = std.sys.Clock.now()
+        let us = (t1 - t0) / 1000u64
+        std.sys.Stdio.eprintln("BENCH_MACOS_SHELL iters_5000_us=${us} total_plist_bytes=${total_len}")
+        assert total_len > 0u64
+    }
+}

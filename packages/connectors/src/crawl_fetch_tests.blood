@@ -1,0 +1,53 @@
+namespace getzeny.connectors
+
+test "check_https_scrape_url enforces SSRF and public-only TLS fence" {
+    // Public HTTPS URL passes and canonicalizes.
+    let ok = check_https_scrape_url("https://example.com/pricing?utm_source=test#hero", false)
+    assert ok is .Ok(_)
+
+    // Private / loopback / cloud metadata / non-HTTP URLs rejected fail-closed.
+    assert check_https_scrape_url("http://127.0.0.1:8080/admin", false).is_err()
+    assert check_https_scrape_url("http://169.254.169.254/latest/meta-data/", false).is_err()
+    assert check_https_scrape_url("file:///etc/passwd", false).is_err()
+    assert check_https_scrape_url("https://api.stripe.com/v1/charges", false).is_err()
+    assert check_https_scrape_url("https://example.com/reset?token=secret123", false).is_err()
+}
+
+test "safe_fetch_https and safe_scrape_page reject SSRF and serve cached markdown" {
+    provide { std.sys.Host } {
+        // SSRF blocked before any network socket is opened.
+        assert safe_fetch_https("http://127.0.0.1:9999/secret", 1_000i64, false).is_err()
+        assert safe_fetch_https("https://checkout.stripe.com/pay", 1_000i64, false).is_err()
+
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+
+        let blocked = safe_scrape_page(mut db, "http://169.254.169.254/latest/", bloodkit.crawl.ScrapeOptions {})
+        assert !blocked.ok
+        assert blocked.fetched_via == "error"
+
+        // Seed the SQLite crawl cache and prove safe_scrape_page hits cache cleanly with 0 network calls.
+        assert bloodkit.crawl.init_crawl_cache(mut db) is .Ok(_)
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let url = "https://example.com/offer"
+        let seed = bloodkit.crawl.ScrapeResult {
+            ok: true,
+            url: url.clone(),
+            final_url: url.clone(),
+            status: 200u16,
+            title: "Example Offer",
+            markdown: "# Example Offer\n\nFast native Blood stack.",
+            fetched_via: "http",
+            etag: "\"v1\"",
+        }
+        assert bloodkit.crawl.save_crawl_cache(mut db, seed, now_ms) is .Ok(_)
+
+        let hit = safe_scrape_page(mut db, url, bloodkit.crawl.ScrapeOptions {
+            cache_ttl_ms: 600_000i64,
+        })
+        assert hit.ok
+        assert hit.cached
+        assert hit.title == "Example Offer"
+        assert hit.markdown.contains("Fast native Blood stack.")
+    }
+}

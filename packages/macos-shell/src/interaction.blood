@@ -1,0 +1,540 @@
+namespace getzeny.macos_shell
+
+pub const MOD_NONE: u8 = 0u8
+pub const MOD_CTRL: u8 = 1u8
+pub const MOD_ALT: u8 = 2u8
+pub const MOD_SHIFT: u8 = 4u8
+pub const MOD_META: u8 = 8u8
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FocusDirection { Next, Prev }
+
+@derive(std.Json, Eq, Show)
+pub struct FocusNode {
+    pub id: str
+    pub tab_index: i32
+    pub context: str
+    pub focusable: bool
+    pub trap_group: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FocusTree {
+    pub nodes: Vec<FocusNode>
+    pub focused: Option<str>
+    pub active_trap_group: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeyStroke {
+    pub key: str
+    pub mods: u8
+}
+
+@derive(std.Json, Eq, Show)
+pub enum KeyDispatchResult {
+    Matched(str),
+    PendingChord(str),
+    Unhandled,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeyBinding {
+    pub first: KeyStroke
+    pub second: Option<KeyStroke>
+    pub action: str
+    pub context: str
+    pub priority: i32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Keymap {
+    pub bindings: Vec<KeyBinding>
+    pub pending_first: Option<KeyStroke>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Viewport {
+    pub width: f64
+    pub height: f64
+    pub scale_factor: f64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PopoverPlacement {
+    BottomStart, BottomCenter, BottomEnd,
+    TopStart, TopCenter, TopEnd,
+    RightStart, RightCenter, RightEnd,
+    LeftStart, LeftCenter, LeftEnd,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PopoverSpec {
+    pub preferred: PopoverPlacement
+    pub offset_px: f64
+    pub margin_px: f64
+    pub allow_flip: bool
+    pub allow_shift: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PopoverLayout {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub placement: PopoverPlacement
+    pub flipped: bool
+    pub clamped: bool
+    pub arrow_x: f64
+    pub arrow_y: f64
+}
+
+priv fn has_control_chars(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Creates an empty FocusTree.
+pub fn new_focus_tree() -> FocusTree {
+    FocusTree { nodes: [], focused: .None, active_trap_group: "" }
+}
+
+priv fn find_focus_node_idx(tree: FocusTree, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn is_node_allowed_in_trap(tree: FocusTree, node: FocusNode) -> bool {
+    tree.active_trap_group.is_empty() || node.trap_group == tree.active_trap_group
+}
+
+/// Registers or updates a focusable node in deterministic registration order.
+pub fn register_focus_node(mut tree: FocusTree, node: FocusNode) -> Result<(), str> {
+    if node.id.trim().is_empty() || has_control_chars(node.id) { return .Err("invalid focus node id") }
+    if has_control_chars(node.context) || has_control_chars(node.trap_group) {
+        return .Err("focus node context or trap_group contains control chars")
+    }
+    match find_focus_node_idx(tree, node.id) {
+        .Some(idx) => { tree.nodes[idx] = node.clone() }
+        .None => { tree.nodes.push(node.clone()) }
+    }
+    .Ok(())
+}
+
+/// Focuses a node by ID if it is focusable and allowed by any active focus trap.
+pub fn set_focus(mut tree: FocusTree, id: str) -> bool {
+    match find_focus_node_idx(tree, id) {
+        .Some(idx) => {
+            let node = tree.nodes[idx]
+            if !node.focusable || !is_node_allowed_in_trap(tree, node) { return false }
+            tree.focused = .Some(node.id.clone())
+            true
+        }
+        .None => false
+    }
+}
+
+/// Clears the current focus selection.
+pub fn clear_focus(mut tree: FocusTree) { tree.focused = .None }
+
+/// Returns the currently focused node ID, if any.
+pub fn focused_id(tree: FocusTree) -> Option<str> { tree.focused.clone() }
+
+/// Returns active contexts derived from the focused node and any active focus trap.
+pub fn active_contexts(tree: FocusTree) -> Vec<str> {
+    let out: Vec<str> = []
+    match tree.focused {
+        .Some(fid) => match find_focus_node_idx(tree, fid) {
+            .Some(idx) => {
+                let ctx = tree.nodes[idx].context.clone()
+                if !ctx.is_empty() { out.push(ctx) }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    if !tree.active_trap_group.is_empty() {
+        let already = out.len() > 0u64 && out[0u64] == tree.active_trap_group
+        if !already { out.push(tree.active_trap_group.clone()) }
+    }
+    out
+}
+
+priv fn ordered_tab_ids(tree: FocusTree) -> Vec<str> {
+    let n = tree.nodes.len()
+    let positive_keys: Vec<u64> = Vec.with_capacity(n)
+    let zero_ids: Vec<str> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let node = tree.nodes[i]
+        if node.focusable && node.tab_index >= 0i32 && is_node_allowed_in_trap(tree, node) {
+            if node.tab_index > 0i32 {
+                positive_keys.push((node.tab_index.to_u64() << 32u64) | (i & 0xffffffffu64))
+            } else {
+                zero_ids.push(node.id.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    heapsort_u64(mut positive_keys)
+    let out: Vec<str> = Vec.with_capacity(positive_keys.len() + zero_ids.len())
+    for k in positive_keys { out.push(tree.nodes[k & 0xffffffffu64].id.clone()) }
+    for z in zero_ids { out.push(z.clone()) }
+    out
+}
+
+/// Activates a modal focus trap; moves focus inside trap_group if current focus is outside.
+pub fn activate_focus_trap(mut tree: FocusTree, trap_group: str) {
+    tree.active_trap_group = trap_group.clone()
+    if trap_group.is_empty() { return }
+    let keep = match tree.focused {
+        .Some(fid) => match find_focus_node_idx(tree, fid) {
+            .Some(idx) => tree.nodes[idx].focusable && tree.nodes[idx].trap_group == trap_group
+            .None => false
+        }
+        .None => false
+    }
+    if keep { return }
+    let order = ordered_tab_ids(tree)
+    tree.focused = if order.len() > 0u64 { .Some(order[0u64].clone()) } else { .None }
+}
+
+/// Releases any active modal focus trap.
+pub fn release_focus_trap(mut tree: FocusTree) { tree.active_trap_group = "" }
+
+priv fn find_str_index(items: [str], needle: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Advances focus deterministically (positive tab_index asc, then 0 in registration order; wraps inside trap).
+pub fn advance_focus(mut tree: FocusTree, dir: FocusDirection) -> Option<str> {
+    let order = ordered_tab_ids(tree)
+    let n = order.len()
+    if n == 0u64 {
+        tree.focused = .None
+        return .None
+    }
+    let cur_pos: Option<u64> = match tree.focused {
+        .Some(fid) => find_str_index(order.view_of(), fid)
+        .None => .None
+    }
+    let next_idx = match cur_pos {
+        .Some(pos) => match dir {
+            .Next => (pos + 1u64) % n
+            .Prev => if pos == 0u64 { n - 1u64 } else { pos - 1u64 }
+        }
+        .None => match dir {
+            .Next => 0u64
+            .Prev => n - 1u64
+        }
+    }
+    let next_id = order[next_idx].clone()
+    tree.focused = .Some(next_id.clone())
+    .Some(next_id)
+}
+
+priv fn parse_modifier_token(tok: str) -> Result<u8, str> {
+    if tok == "ctrl" || tok == "control" { return .Ok(MOD_CTRL) }
+    if tok == "alt" || tok == "opt" || tok == "option" { return .Ok(MOD_ALT) }
+    if tok == "shift" { return .Ok(MOD_SHIFT) }
+    if tok == "cmd" || tok == "command" || tok == "meta" || tok == "super" { return .Ok(MOD_META) }
+    .Err("unknown key modifier: ${tok}")
+}
+
+priv fn normalize_key_token(raw: str) -> Result<str, str> {
+    if raw.is_empty() || raw.len() > 24u64 { return .Err("invalid key token length") }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b <= 32u8 || b >= 127u8 { return .Err("key token contains whitespace or control char") }
+        i = i + 1u64
+    }
+    if raw == "esc" { return .Ok("escape") }
+    if raw == "return" { return .Ok("enter") }
+    if raw == "del" { return .Ok("delete") }
+    if raw == "spacebar" { return .Ok("space") }
+    .Ok(raw.clone())
+}
+
+/// Parses and normalizes a key stroke spec (e.g. "cmd+k", "ctrl+shift+p", "escape", "tab").
+pub fn parse_key_stroke(spec: str) -> Result<KeyStroke, str> {
+    if spec.is_empty() || spec.len() > 64u64 || has_control_chars(spec) {
+        return .Err("invalid key stroke specification")
+    }
+    let trimmed = spec.trim().lower()
+    if trimmed.is_empty() { return .Err("empty key stroke specification") }
+    let parts: Vec<str> = []
+    for p in trimmed.split("+") {
+        if p.is_empty() { return .Err("empty segment in key stroke specification") }
+        parts.push(p.clone())
+    }
+    let mods: u8 = MOD_NONE
+    let n = parts.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        mods = mods | parse_modifier_token(parts[i])?
+        i = i + 1u64
+    }
+    let key = normalize_key_token(parts[n - 1u64])?
+    .Ok(KeyStroke { key: key, mods: mods })
+}
+
+/// Formats a KeyStroke into canonical lowercase notation.
+pub fn format_key_stroke(stroke: KeyStroke) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64 + stroke.key.len())
+    if (stroke.mods & MOD_CTRL) != 0u8 { out.push_str("ctrl+") }
+    if (stroke.mods & MOD_ALT) != 0u8 { out.push_str("alt+") }
+    if (stroke.mods & MOD_SHIFT) != 0u8 { out.push_str("shift+") }
+    if (stroke.mods & MOD_META) != 0u8 { out.push_str("meta+") }
+    out.push_str(stroke.key)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Creates an empty Keymap.
+pub fn new_keymap() -> Keymap { Keymap { bindings: [], pending_first: .None } }
+
+priv fn validate_binding_meta(action: str, context: str) -> Result<(), str> {
+    if action.trim().is_empty() || has_control_chars(action) { return .Err("invalid keymap action") }
+    if has_control_chars(context) { return .Err("invalid keymap context") }
+    .Ok(())
+}
+
+/// Binds a single key stroke to an action in a context with priority.
+pub fn bind_key(mut map: Keymap, spec: str, action: str, context: str, priority: i32) -> Result<(), str> {
+    validate_binding_meta(action, context)?
+    let first = parse_key_stroke(spec)?
+    map.bindings.push(KeyBinding {
+        first: first, second: .None, action: action.clone(), context: context.clone(), priority: priority,
+    })
+    .Ok(())
+}
+
+/// Binds a two-step chord (first_spec followed by second_spec) to an action.
+pub fn bind_chord(
+    mut map: Keymap, first_spec: str, second_spec: str, action: str, context: str, priority: i32,
+) -> Result<(), str> {
+    validate_binding_meta(action, context)?
+    let first = parse_key_stroke(first_spec)?
+    let second = parse_key_stroke(second_spec)?
+    map.bindings.push(KeyBinding {
+        first: first, second: .Some(second), action: action.clone(), context: context.clone(), priority: priority,
+    })
+    .Ok(())
+}
+
+priv fn context_specificity(binding_ctx: str, active: [str]) -> i32 {
+    if binding_ctx.is_empty() { return 1i32 }
+    for ctx in active {
+        if ctx == binding_ctx { return 2i32 }
+    }
+    0i32
+}
+
+priv fn is_better_match(spec: i32, prio: i32, best_spec: i32, best_prio: i32) -> bool {
+    if spec != best_spec { return spec > best_spec }
+    prio > best_prio
+}
+
+priv fn dispatch_chord_second(map: Keymap, prev: KeyStroke, stroke: KeyStroke, contexts: [str]) -> KeyDispatchResult {
+    let best_spec: i32 = 0i32
+    let best_prio: i32 = -2147483647i32
+    let best_action = ""
+    let found = false
+    for b in map.bindings {
+        let is_match = match b.second {
+            .Some(sec) => b.first == prev && sec == stroke
+            .None => false
+        }
+        if !is_match { continue }
+        let spec = context_specificity(b.context, contexts)
+        if spec == 0i32 { continue }
+        if !found || is_better_match(spec, b.priority, best_spec, best_prio) {
+            best_spec = spec
+            best_prio = b.priority
+            best_action = b.action.clone()
+            found = true
+        }
+    }
+    if found { .Matched(best_action) } else { .Unhandled }
+}
+
+/// Dispatches a key stroke against active contexts with exact-context > wildcard > priority and 2-step chords.
+pub fn dispatch_key_event(mut map: Keymap, stroke: KeyStroke, contexts: [str]) -> KeyDispatchResult {
+    let pending = map.pending_first.clone()
+    match pending {
+        .Some(prev) => {
+            map.pending_first = .None
+            return dispatch_chord_second(map, prev, stroke, contexts)
+        }
+        .None => {}
+    }
+    let best_spec: i32 = 0i32
+    let best_prio: i32 = -2147483647i32
+    let best_action = ""
+    let best_is_chord = false
+    let found = false
+    for b in map.bindings {
+        if b.first != stroke { continue }
+        let spec = context_specificity(b.context, contexts)
+        if spec == 0i32 { continue }
+        let is_chord = b.second.is_some()
+        let better = !found || is_better_match(spec, b.priority, best_spec, best_prio)
+            || (spec == best_spec && b.priority == best_prio && is_chord && !best_is_chord)
+        if better {
+            best_spec = spec
+            best_prio = b.priority
+            best_action = b.action.clone()
+            best_is_chord = is_chord
+            found = true
+        }
+    }
+    if !found { return .Unhandled }
+    if best_is_chord {
+        map.pending_first = .Some(stroke.clone())
+        return .PendingChord(format_key_stroke(stroke))
+    }
+    .Matched(best_action)
+}
+
+priv fn validate_popover_inputs(anchor: Rect, w: f64, h: f64, vp: Viewport, spec: PopoverSpec) -> Result<(), str> {
+    let anchor_ok = std.f64.is_finite(anchor.x) && std.f64.is_finite(anchor.y)
+        && std.f64.is_finite(anchor.width) && std.f64.is_finite(anchor.height)
+        && anchor.width >= 0.0 && anchor.height >= 0.0
+    if !anchor_ok { return .Err("invalid anchor rect") }
+    if !std.f64.is_finite(w) || !std.f64.is_finite(h) || w < 0.0 || h < 0.0 {
+        return .Err("invalid popover dimensions")
+    }
+    let vp_ok = std.f64.is_finite(vp.width) && std.f64.is_finite(vp.height)
+        && std.f64.is_finite(vp.scale_factor) && vp.width > 0.0 && vp.height > 0.0 && vp.scale_factor > 0.0
+    if !vp_ok { return .Err("invalid viewport dimensions") }
+    if !std.f64.is_finite(spec.offset_px) || spec.offset_px < 0.0
+        || !std.f64.is_finite(spec.margin_px) || spec.margin_px < 0.0 {
+        return .Err("invalid popover offset or margin")
+    }
+    .Ok(())
+}
+
+priv fn flip_placement(p: PopoverPlacement) -> PopoverPlacement {
+    match p {
+        .BottomStart => .TopStart
+        .BottomCenter => .TopCenter
+        .BottomEnd => .TopEnd
+        .TopStart => .BottomStart
+        .TopCenter => .BottomCenter
+        .TopEnd => .BottomEnd
+        .RightStart => .LeftStart
+        .RightCenter => .LeftCenter
+        .RightEnd => .LeftEnd
+        .LeftStart => .RightStart
+        .LeftCenter => .RightCenter
+        .LeftEnd => .RightEnd
+    }
+}
+
+priv fn raw_popover_xy(a: Rect, w: f64, h: f64, p: PopoverPlacement, off: f64) -> (f64, f64) {
+    let cx = a.x + ((a.width - w) * 0.5)
+    let cy = a.y + ((a.height - h) * 0.5)
+    let end_x = (a.x + a.width) - w
+    let end_y = (a.y + a.height) - h
+    match p {
+        .BottomStart => (a.x, a.y + a.height + off)
+        .BottomCenter => (cx, a.y + a.height + off)
+        .BottomEnd => (end_x, a.y + a.height + off)
+        .TopStart => (a.x, (a.y - h) - off)
+        .TopCenter => (cx, (a.y - h) - off)
+        .TopEnd => (end_x, (a.y - h) - off)
+        .RightStart => (a.x + a.width + off, a.y)
+        .RightCenter => (a.x + a.width + off, cy)
+        .RightEnd => (a.x + a.width + off, end_y)
+        .LeftStart => ((a.x - w) - off, a.y)
+        .LeftCenter => ((a.x - w) - off, cy)
+        .LeftEnd => ((a.x - w) - off, end_y)
+    }
+}
+
+priv fn primary_overflow(x: f64, y: f64, w: f64, h: f64, vp: Viewport, margin: f64, p: PopoverPlacement) -> f64 {
+    let raw = match p {
+        .BottomStart | .BottomCenter | .BottomEnd => (y + h) - (vp.height - margin)
+        .TopStart | .TopCenter | .TopEnd => margin - y
+        .RightStart | .RightCenter | .RightEnd => (x + w) - (vp.width - margin)
+        .LeftStart | .LeftCenter | .LeftEnd => margin - x
+    }
+    if raw > 0.0 { raw } else { 0.0 }
+}
+
+priv fn clamp_f64_range(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn clamp_axis(pos: f64, size: f64, vp_extent: f64, margin: f64) -> f64 {
+    let hi = (vp_extent - margin) - size
+    if hi >= margin { return clamp_f64_range(pos, margin, hi) }
+    let fallback_hi = vp_extent - size
+    if fallback_hi <= 0.0 { return 0.0 }
+    clamp_f64_range(pos, 0.0, fallback_hi)
+}
+
+priv fn popover_arrow(anchor: Rect, x: f64, y: f64, w: f64, h: f64, p: PopoverPlacement) -> (f64, f64) {
+    let acx = anchor.x + (anchor.width * 0.5)
+    let acy = anchor.y + (anchor.height * 0.5)
+    match p {
+        .BottomStart | .BottomCenter | .BottomEnd => (clamp_f64_range(acx - x, 0.0, w), 0.0)
+        .TopStart | .TopCenter | .TopEnd => (clamp_f64_range(acx - x, 0.0, w), h)
+        .RightStart | .RightCenter | .RightEnd => (0.0, clamp_f64_range(acy - y, 0.0, h))
+        .LeftStart | .LeftCenter | .LeftEnd => (w, clamp_f64_range(acy - y, 0.0, h))
+    }
+}
+
+/// Computes an anchored popover layout with fail-closed validation, axis auto-flip, and viewport clamping.
+pub fn compute_popover_layout(
+    anchor: Rect, popover_w: f64, popover_h: f64, viewport: Viewport, spec: PopoverSpec,
+) -> Result<PopoverLayout, str> {
+    validate_popover_inputs(anchor, popover_w, popover_h, viewport, spec)?
+    let chosen = spec.preferred
+    let (mut_x, mut_y) = raw_popover_xy(anchor, popover_w, popover_h, chosen, spec.offset_px)
+    let flipped = false
+    let ov = primary_overflow(mut_x, mut_y, popover_w, popover_h, viewport, spec.margin_px, chosen)
+    if spec.allow_flip && ov > 0.0 {
+        let alt = flip_placement(chosen)
+        let (ax, ay) = raw_popover_xy(anchor, popover_w, popover_h, alt, spec.offset_px)
+        if primary_overflow(ax, ay, popover_w, popover_h, viewport, spec.margin_px, alt) < ov {
+            chosen = alt
+            mut_x = ax
+            mut_y = ay
+            flipped = true
+        }
+    }
+    let final_x = if spec.allow_shift { clamp_axis(mut_x, popover_w, viewport.width, spec.margin_px) } else { mut_x }
+    let final_y = if spec.allow_shift { clamp_axis(mut_y, popover_h, viewport.height, spec.margin_px) } else { mut_y }
+    let clamped = final_x != mut_x || final_y != mut_y
+    let (arrow_x, arrow_y) = popover_arrow(anchor, final_x, final_y, popover_w, popover_h, chosen)
+    .Ok(PopoverLayout {
+        x: final_x, y: final_y, width: popover_w, height: popover_h,
+        placement: chosen, flipped: flipped, clamped: clamped, arrow_x: arrow_x, arrow_y: arrow_y,
+    })
+}

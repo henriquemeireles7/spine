@@ -1,0 +1,12 @@
+Package {
+    name: "getzeny.ui"
+    version: "0.2.0"
+    caps: [.Fs, .Stdio]
+    test_caps: [.Fs, .Stdio, .Clock]
+    deps: [
+        Dep { name: "bloodui.core", source: .Git { url: "https://github.com/henriquemeireles7/bloodui.git", rev: "ebabbc561eff545f7bb0c2d87e30b7957767ea71", path: "packages/core" }, caps: [] }
+        Dep { name: "bloodui.themes", source: .Git { url: "https://github.com/henriquemeireles7/bloodui.git", rev: "ebabbc561eff545f7bb0c2d87e30b7957767ea71", path: "packages/themes" }, caps: [] }
+        Dep { name: "bloodui.site", source: .Git { url: "https://github.com/henriquemeireles7/bloodui.git", rev: "ebabbc561eff545f7bb0c2d87e30b7957767ea71", path: "packages/site" }, caps: [] }
+        Dep { name: "bloodkit.visual", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ab6fe7ee157f961d686f9fd1c026197676358bab", path: "packages/visual" }, caps: [.Fs] }
+    ]
+}

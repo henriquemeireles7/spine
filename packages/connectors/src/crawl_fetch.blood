@@ -1,0 +1,58 @@
+namespace getzeny.connectors
+
+// ---------------------------------------------------------------------------
+// Native Blood SSRF-Safe HTTPS Fetch & Crawl Scrape Bridge (bloodkit.http + bloodkit.crawl)
+// ---------------------------------------------------------------------------
+
+/// Validates that `url` passes both the `bloodkit.http` SSRF parser and the
+/// `bloodkit.crawl` public-only TLS fence (blocking private IPs, auth/payment hosts, and secrets).
+pub fn check_https_scrape_url(url: str, allow_loopback: bool) -> Result<str, str> {
+    let empty_hdrs: Vec<bloodkit.http.HttpHeader> = []
+    let fence = bloodkit.crawl.check_public_only_tls_fence(url, empty_hdrs.view_of(), false, allow_loopback)
+    if !fence.allowed {
+        return .Err("tls_fence_blocked: ${fence.reason}")
+    }
+    let canon = bloodkit.crawl.canonicalize_crawl_url(url)
+    if bloodkit.http.parse_client_url_parts(canon, allow_loopback) is .Err(e) {
+        return .Err("ssrf_blocked: ${e}")
+    }
+    .Ok(canon)
+}
+
+/// Performs an SSRF-safe native Blood HTTP/HTTPS GET using `bloodkit.http.http_get_safe`
+/// after enforcing the public-only TLS fence.
+pub fn safe_fetch_https(
+    url: str,
+    timeout_ms: i64,
+    allow_loopback: bool,
+) -> Result<bloodkit.http.ClientResponse, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let _canon = check_https_scrape_url(url, allow_loopback)?
+    let opts = bloodkit.http.ClientOptions {
+        allow_loopback: allow_loopback,
+        timeout_ms: if timeout_ms <= 0i64 { 15_000i64 } else { timeout_ms },
+        max_response_bytes: 4_194_304u64,
+        max_redirects: 5u64,
+        headers: [],
+    }
+    bloodkit.http.http_get_safe(url, opts)
+}
+
+/// Scrapes a public URL into clean Markdown via `bloodkit.crawl.scrape_page` with SQLite cache,
+/// SSRF enforcement, and public-only TLS fence.
+pub fn safe_scrape_page(
+    mut db: bsqlite.Database,
+    url: str,
+    opts: bloodkit.crawl.ScrapeOptions,
+) -> bloodkit.crawl.ScrapeResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if check_https_scrape_url(url, opts.allow_loopback) is .Err(err_msg) {
+        return bloodkit.crawl.ScrapeResult {
+            ok: false,
+            url: url.clone(),
+            final_url: url.clone(),
+            status: 0u16,
+            fetched_via: "error",
+            error: err_msg,
+        }
+    }
+    bloodkit.crawl.scrape_page(mut db, url, opts)
+}

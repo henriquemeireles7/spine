@@ -1,0 +1,269 @@
+namespace getzeny.jobs
+
+pub const DEFAULT_MAX_ATTEMPTS: i64 = 3i64
+pub const MAX_ATTEMPTS_LIMIT: i64 = 100i64
+pub const DEFAULT_BACKOFF_MS: i64 = 1_000i64
+pub const MAX_BACKOFF_MS: i64 = 3_600_000i64
+
+pub fn package_name() -> str {
+    "getzeny.jobs"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnqueueRequest {
+    pub project_id: str
+    pub job_id: str = ""
+    pub queue: str = "default"
+    pub kind: str
+    pub payload_json: str = "{}"
+    pub idempotency_key: str = ""
+    pub priority: i64 = 0i64
+    pub max_attempts: i64 = 3i64
+    pub run_after_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JobRecord {
+    pub project_id: str
+    pub job_id: str
+    pub queue: str
+    pub kind: str
+    pub payload_json: str
+    pub idempotency_key: str
+    pub state: str
+    pub priority: i64
+    pub progress_pct: i64
+    pub progress_msg: str
+    pub attempts: i64
+    pub max_attempts: i64
+    pub run_after_ms: i64
+    pub lease_owner: str
+    pub lease_until_ms: i64
+    pub result_json: str
+    pub last_error: str
+    pub created_ms: i64
+    pub updated_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScheduleRequest {
+    pub project_id: str
+    pub schedule_id: str
+    pub queue: str = "default"
+    pub kind: str
+    pub payload_json: str = "{}"
+    pub interval_ms: i64
+    pub next_run_ms: i64
+    pub enabled: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScheduleRecord {
+    pub project_id: str
+    pub schedule_id: str
+    pub queue: str
+    pub kind: str
+    pub payload_json: str
+    pub interval_ms: i64
+    pub next_run_ms: i64
+    pub enabled: bool
+    pub last_run_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QueueStats {
+    pub project_id: str
+    pub queue: str
+    pub queued: i64
+    pub running: i64
+    pub done: i64
+    pub dead: i64
+}
+
+priv const JOBS_SCHEMA_CHECK_SQL: str = "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('spine_jobs','idx_spine_jobs_due','idx_spine_jobs_lease','idx_spine_jobs_idem','idx_spine_jobs_idem_lookup','idx_spine_jobs_lease_all','spine_schedules','idx_spine_schedules_due')"
+priv const JOBS_SCHEMA_OBJECT_COUNT: i64 = 8i64
+
+/// bsqlite never seeks a partial index, so `idx_spine_jobs_idem_lookup` and
+/// `idx_spine_jobs_lease_all` are full (non-partial) twins of the partial idem/lease
+/// indexes. `CREATE INDEX IF NOT EXISTS` keeps the upgrade additive and idempotent.
+pub fn init_jobs_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chk = db.query(JOBS_SCHEMA_CHECK_SQL)?
+    if !chk.rows.is_empty() && getzeny.web_core.row_i64(chk.rows[0u64], 0u64) == JOBS_SCHEMA_OBJECT_COUNT {
+        return
+    }
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS spine_jobs (
+            project_id TEXT NOT NULL,
+            job_id TEXT NOT NULL,
+            queue TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            idempotency_key TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'queued',
+            priority INTEGER NOT NULL DEFAULT 0,
+            progress_pct INTEGER NOT NULL DEFAULT 0,
+            progress_msg TEXT NOT NULL DEFAULT '',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
+            run_after_ms INTEGER NOT NULL DEFAULT 0,
+            lease_owner TEXT NOT NULL DEFAULT '',
+            lease_until_ms INTEGER NOT NULL DEFAULT 0,
+            result_json TEXT NOT NULL DEFAULT '',
+            last_error TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, job_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_spine_jobs_due
+            ON spine_jobs(project_id, queue, state, priority DESC, run_after_ms ASC, created_ms ASC, job_id ASC);
+        CREATE INDEX IF NOT EXISTS idx_spine_jobs_lease
+            ON spine_jobs(project_id, queue, state, lease_until_ms ASC)
+            WHERE state = 'running';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_spine_jobs_idem
+            ON spine_jobs(project_id, idempotency_key)
+            WHERE idempotency_key != '';
+        CREATE INDEX IF NOT EXISTS idx_spine_jobs_idem_lookup
+            ON spine_jobs(project_id, idempotency_key);
+        CREATE INDEX IF NOT EXISTS idx_spine_jobs_lease_all
+            ON spine_jobs(project_id, queue, state, lease_until_ms);
+
+        CREATE TABLE IF NOT EXISTS spine_schedules (
+            project_id TEXT NOT NULL,
+            schedule_id TEXT NOT NULL,
+            queue TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            interval_ms INTEGER NOT NULL,
+            next_run_ms INTEGER NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_run_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, schedule_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_spine_schedules_due
+            ON spine_schedules(project_id, enabled, next_run_ms);
+    """
+    let _ = db.exec(ddl)?
+}
+
+pub fn open_jobs_memory() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    let res = try init_jobs_schema(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+pub fn compute_backoff_ms(base_backoff_ms: i64, attempts: i64) -> i64 {
+    let base = if base_backoff_ms <= 0i64 { DEFAULT_BACKOFF_MS } else { base_backoff_ms }
+    if base >= MAX_BACKOFF_MS { return MAX_BACKOFF_MS }
+    let raw_exp = if attempts <= 1i64 { 0i64 } else { attempts - 1i64 }
+    let exp = if raw_exp > 20i64 { 20i64 } else { raw_exp }
+    let mult = 1i64 << exp
+    if base >= MAX_BACKOFF_MS / mult {
+        return MAX_BACKOFF_MS
+    }
+    let delay = base * mult
+    if delay > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { delay }
+}
+
+priv fn is_safe_label(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn fast_tag_hex(input: str) -> str {
+    let h = std.hash.xxh64(input, 0x517c_c1b7_2722_0a95u64)
+    format_prefixed_u64_hex("", h)
+}
+
+priv fn format_prefixed_u64_hex(prefix: str, h: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 16u64)
+    if !prefix.is_empty() {
+        out.push_str(prefix)
+    }
+    let shift: u64 = 60u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let nib = (h >> shift) & 0xFu64
+        out.push_byte(std.enc.hex_digit_lower(nib))
+        if shift >= 4u64 { shift -= 4u64 }
+        i += 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "job_0000000000000000" }
+}
+
+priv fn make_auto_job_id_salted(
+    tenant: str,
+    queue: str,
+    kind: str,
+    now_ms: i64,
+    priority: i64,
+    payload: str,
+    seq_salt: u64,
+    batch_salt: str,
+) -> str {
+    let h = 0x517c_c1b7_2722_0a95u64 ^ seq_salt.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    if !batch_salt.is_empty() {
+        h = std.hash.xxh64(batch_salt, h)
+    }
+    h = std.hash.xxh64(tenant, h)
+    h = std.hash.xxh64(queue, h ^ 0x9E37_79B9_7F4A_7C15u64)
+    h = std.hash.xxh64(kind, h ^ now_ms.to_u64())
+    h = std.hash.xxh64(payload, h ^ priority.to_u64().wrapping_mul(0xBF58_476D_1CE4_E5B9u64))
+    format_prefixed_u64_hex("job_", h)
+}
+
+priv fn jobs_tx_enter(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    if db.is_in_transaction() { return false }
+    match try db.exec("BEGIN IMMEDIATE") {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn jobs_tx_leave(mut db: bsqlite.Database, entered: bool, commit: bool) needs { std.sys.Fs } {
+    if !entered || !db.is_in_transaction() { return }
+    if commit && (try db.exec("COMMIT")).is_ok() { return }
+    if db.is_in_transaction() {
+        let _ = try db.exec("ROLLBACK")
+    }
+}
+
+priv fn decode_job_row(r: bsqlite.OutRow) -> JobRecord {
+    JobRecord {
+        project_id: getzeny.web_core.row_str(r, 0u64),
+        job_id: getzeny.web_core.row_str(r, 1u64),
+        queue: getzeny.web_core.row_str(r, 2u64),
+        kind: getzeny.web_core.row_str(r, 3u64),
+        payload_json: getzeny.web_core.row_str(r, 4u64),
+        idempotency_key: getzeny.web_core.row_str(r, 5u64),
+        state: getzeny.web_core.row_str(r, 6u64),
+        priority: getzeny.web_core.row_i64(r, 7u64),
+        progress_pct: getzeny.web_core.row_i64(r, 8u64),
+        progress_msg: getzeny.web_core.row_str(r, 9u64),
+        attempts: getzeny.web_core.row_i64(r, 10u64),
+        max_attempts: getzeny.web_core.row_i64(r, 11u64),
+        run_after_ms: getzeny.web_core.row_i64(r, 12u64),
+        lease_owner: getzeny.web_core.row_str(r, 13u64),
+        lease_until_ms: getzeny.web_core.row_i64(r, 14u64),
+        result_json: getzeny.web_core.row_str(r, 15u64),
+        last_error: getzeny.web_core.row_str(r, 16u64),
+        created_ms: getzeny.web_core.row_i64(r, 17u64),
+        updated_ms: getzeny.web_core.row_i64(r, 18u64),
+    }
+}
+
+priv const JOB_SELECT_COLS: str = "project_id, job_id, queue, kind, payload_json, idempotency_key, state, priority, progress_pct, progress_msg, attempts, max_attempts, run_after_ms, lease_owner, lease_until_ms, result_json, last_error, created_ms, updated_ms"

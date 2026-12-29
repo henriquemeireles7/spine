@@ -1,0 +1,590 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Stripe Webhook Signature Verification & Entitlement State Machine
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_WEBHOOK_TOLERANCE_SECS: i64 = 300i64
+pub const MAX_WEBHOOK_PAYLOAD_BYTES: u64 = 65536u64
+priv const MAX_SIG_HEADER_BYTES: u64 = 4096u64
+priv const MIN_WEBHOOK_SECRET_LEN: u64 = 8u64
+priv const FIRST_MILLIS_TIMESTAMP: i64 = 100_000_000_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct SigVerifyResult {
+    pub ok: bool
+    pub timestamp: i64 = 0
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebhookEvent {
+    pub project_id: str
+    pub event_id: str
+    pub event_type: str
+    pub event_created: i64
+    pub subscription_id: str = ""
+    pub charge_id: str = ""
+    pub customer_ref: str = ""
+    pub plan_code: str = ""
+    pub provider_status: str = ""
+    pub cancel_at_period_end: bool = false
+    pub is_trial: bool = false
+    pub dispute_status: str = ""
+    pub payload_hash: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SubscriptionRecord {
+    pub project_id: str
+    pub subscription_id: str
+    pub customer_ref: str
+    pub plan_code: str
+    pub state: str
+    pub last_event_created: i64
+    pub last_event_id: str
+    pub settled_charge_id: str
+    pub cancel_at_period_end: bool
+    pub updated_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebhookOutcome {
+    pub accepted: bool
+    pub duplicate: bool = false
+    pub applied: bool = false
+    pub stale: bool = false
+    pub state: str = ""
+    pub has_access: bool = false
+    pub dunning_enqueued: bool = false
+    pub dunning_canceled: bool = false
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TransitionResult {
+    pub applied: bool
+    pub next_state: str
+    pub enqueue_dunning: bool = false
+    pub cancel_dunning: bool = false
+    pub reason: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Entitlement States
+// ---------------------------------------------------------------------------
+
+pub fn is_canonical_state(state: str) -> bool {
+    state == "trial"
+        || state == "active"
+        || state == "cancel_scheduled"
+        || state == "past_due"
+        || state == "canceled"
+        || state == "refunded"
+        || state == "disputed"
+}
+
+pub fn has_access(state: str) -> bool {
+    state == "trial"
+        || state == "active"
+        || state == "cancel_scheduled"
+        || state == "past_due"
+}
+
+// ---------------------------------------------------------------------------
+// Stripe Signature Header Signing & Constant-Time Verification
+// ---------------------------------------------------------------------------
+
+pub fn sign_stripe_sig_header(payload: str, secret: str, timestamp_sec: i64) -> str {
+    let signed = "${timestamp_sec}.${payload}"
+    let mac = hmac_sha256_hex(secret, signed)
+    "t=${timestamp_sec},v1=${mac}"
+}
+
+priv fn trim_span(s: str, start: u64, end: u64) -> (u64, u64) {
+    let lo = start
+    let hi = end
+    while lo < hi && (s.byte(lo) == 32u8 || s.byte(lo) == 9u8) {
+        lo += 1u64
+    }
+    while hi > lo && (s.byte(hi - 1u64) == 32u8 || s.byte(hi - 1u64) == 9u8) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn parse_dec_ts(h: [u8], lo: u64, hi: u64) -> Option<i64> {
+    if lo >= hi || (hi - lo) > 18u64 { return .None }
+    let acc: i64 = 0i64
+    for i in lo..hi {
+        let b = h[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn extract_stripe_ts(header: str) -> Option<i64> {
+    let h: [u8] = header
+    let pos: u64 = 0u64
+    while pos < h.len {
+        let end = std.bytes.find_byte(h, pos, h.len, 44u8)
+        let eq = std.bytes.find_byte(h, pos, end, 61u8)
+        if eq < end {
+            let (ks, ke) = trim_span(header, pos, eq)
+            if ke == ks + 1u64 && h[ks] == 116u8 {
+                let (vs, ve) = trim_span(header, eq + 1u64, end)
+                return parse_dec_ts(h, vs, ve)
+            }
+        }
+        pos = end + 1u64
+    }
+    .None
+}
+
+priv fn map_sig_check_reason(chk: bloodflows.core.WebhookSigCheck) -> str {
+    match chk {
+        .Verified => "verified"
+        .MissingSecretOrHeader => "missing_secret_or_header"
+        .SecretTooShort => "secret_too_short"
+        .HeaderTooLarge => "header_too_large"
+        .Malformed => "malformed_header"
+        .MissingTimestamp => "missing_timestamp"
+        .InvalidTimestamp => "invalid_timestamp"
+        .MissingSignature => "missing_v1_signature"
+        .OutsideTolerance => "timestamp_out_of_tolerance"
+        .Mismatch => "signature_mismatch"
+    }
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 - v } else { v }
+}
+
+pub fn verify_stripe_sig_header(
+    payload: str,
+    sig_header: str,
+    secret: str,
+    now_sec: i64,
+    tolerance_sec: i64,
+) -> SigVerifyResult {
+    if secret.is_empty() || sig_header.is_empty() {
+        return SigVerifyResult { ok: false, reason: "missing_secret_or_header" }
+    }
+    if sig_header.len() > MAX_SIG_HEADER_BYTES {
+        return SigVerifyResult { ok: false, reason: "header_too_large" }
+    }
+    if payload.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return SigVerifyResult { ok: false, reason: "payload_too_large" }
+    }
+    if now_sec <= 0i64 || tolerance_sec < 0i64 {
+        return SigVerifyResult { ok: false, reason: "invalid_clock_or_tolerance" }
+    }
+    let opts = bloodflows.core.WebhookVerifyOptions {
+        tolerance_s: tolerance_sec,
+        min_secret_len: MIN_WEBHOOK_SECRET_LEN,
+        max_header_len: MAX_SIG_HEADER_BYTES,
+        max_signatures: bloodflows.core.MAX_WEBHOOK_SIGNATURES,
+    }
+    let chk = bloodflows.core.check_webhook_signature(payload, sig_header, secret, now_sec, opts)
+    let ts = match chk {
+        .Verified | .MissingSignature | .OutsideTolerance | .Mismatch => {
+            match extract_stripe_ts(sig_header) {
+                .Some(v) => v
+                .None => { return SigVerifyResult { ok: false, reason: "invalid_timestamp" } }
+            }
+        }
+        _ => { return SigVerifyResult { ok: false, reason: map_sig_check_reason(chk) } }
+    }
+    if ts <= 0i64 || ts >= FIRST_MILLIS_TIMESTAMP {
+        return SigVerifyResult { ok: false, timestamp: ts, reason: "invalid_timestamp" }
+    }
+    SigVerifyResult {
+        ok: chk == .Verified,
+        timestamp: ts,
+        reason: map_sig_check_reason(chk),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Transition Evaluator
+// ---------------------------------------------------------------------------
+
+priv fn map_provider_sub_status(provider_status: str, cancel_at_period_end: bool) -> TransitionResult {
+    if provider_status == "trialing" {
+        let st = if cancel_at_period_end { "cancel_scheduled" } else { "trial" }
+        return TransitionResult { applied: true, next_state: st, reason: "sub_updated_trial" }
+    }
+    if provider_status == "active" {
+        let st = if cancel_at_period_end { "cancel_scheduled" } else { "active" }
+        return TransitionResult { applied: true, next_state: st, cancel_dunning: true, reason: "sub_updated_active" }
+    }
+    if provider_status == "past_due" {
+        return TransitionResult { applied: true, next_state: "past_due", reason: "sub_updated_past_due" }
+    }
+    if provider_status == "canceled" || provider_status == "unpaid" || provider_status == "incomplete_expired" {
+        return TransitionResult { applied: true, next_state: "canceled", cancel_dunning: true, reason: "sub_updated_canceled" }
+    }
+    TransitionResult { applied: false, next_state: "", reason: "unknown_provider_status" }
+}
+
+priv fn is_terminal_state(state: str) -> bool {
+    state == "canceled" || state == "refunded" || state == "disputed"
+}
+
+priv fn evaluate_dispute_closed(current_state: str, dispute_status: str) -> TransitionResult {
+    if dispute_status == "won" {
+        if current_state != "disputed" {
+            return TransitionResult { applied: false, next_state: current_state.clone(), reason: "dispute_closed_not_disputed" }
+        }
+        return TransitionResult { applied: true, next_state: "cancel_scheduled", reason: "dispute_won" }
+    }
+    if dispute_status == "lost" {
+        if current_state == "refunded" || current_state == "canceled" {
+            return TransitionResult { applied: false, next_state: current_state.clone(), reason: "terminal_state_preserved" }
+        }
+        return TransitionResult { applied: true, next_state: "disputed", cancel_dunning: true, reason: "dispute_lost" }
+    }
+    if dispute_status == "warning_closed" {
+        return TransitionResult { applied: false, next_state: current_state.clone(), reason: "inquiry_closed_noop" }
+    }
+    TransitionResult { applied: false, next_state: current_state.clone(), reason: "unknown_dispute_status" }
+}
+
+pub fn evaluate_state_transition(current_state: str, ev: WebhookEvent) -> TransitionResult {
+    if ev.event_type == "checkout.session.completed" {
+        if is_terminal_state(current_state) {
+            return TransitionResult { applied: false, next_state: current_state.clone(), reason: "terminal_state_preserved" }
+        }
+        let st = if ev.is_trial { "trial" } else { "active" }
+        return TransitionResult { applied: true, next_state: st, cancel_dunning: true, reason: "checkout_completed" }
+    }
+    if ev.event_type == "invoice.paid" || ev.event_type == "invoice.payment_succeeded" {
+        if is_terminal_state(current_state) {
+            return TransitionResult { applied: false, next_state: current_state.clone(), reason: "terminal_state_preserved" }
+        }
+        let st = if current_state == "cancel_scheduled" && ev.cancel_at_period_end { "cancel_scheduled" } else { "active" }
+        return TransitionResult { applied: true, next_state: st, cancel_dunning: true, reason: "invoice_paid" }
+    }
+    if ev.event_type == "invoice.payment_failed" {
+        if is_terminal_state(current_state) {
+            return TransitionResult { applied: false, next_state: current_state.clone(), reason: "terminal_state_preserved" }
+        }
+        return TransitionResult { applied: true, next_state: "past_due", enqueue_dunning: true, reason: "invoice_payment_failed" }
+    }
+    if ev.event_type == "customer.subscription.updated" {
+        if is_terminal_state(current_state) {
+            return TransitionResult { applied: false, next_state: current_state.clone(), reason: "terminal_state_preserved" }
+        }
+        let mapped = map_provider_sub_status(ev.provider_status, ev.cancel_at_period_end)
+        if !mapped.applied {
+            return TransitionResult { applied: false, next_state: current_state.clone(), reason: mapped.reason }
+        }
+        return mapped
+    }
+    if ev.event_type == "customer.subscription.deleted" {
+        return TransitionResult { applied: true, next_state: "canceled", cancel_dunning: true, reason: "subscription_deleted" }
+    }
+    if ev.event_type == "charge.refunded" {
+        return TransitionResult { applied: true, next_state: "refunded", cancel_dunning: true, reason: "charge_refunded" }
+    }
+    if ev.event_type == "charge.dispute.created" {
+        return TransitionResult { applied: true, next_state: "disputed", cancel_dunning: true, reason: "dispute_created" }
+    }
+    if ev.event_type == "charge.dispute.closed" {
+        return evaluate_dispute_closed(current_state, ev.dispute_status)
+    }
+    TransitionResult { applied: false, next_state: current_state.clone(), reason: "unsupported_event_type" }
+}
+
+// ---------------------------------------------------------------------------
+// bsqlite Persistence & Idempotent Webhook Application
+// ---------------------------------------------------------------------------
+
+priv const SUB_COLS: str = "project_id, subscription_id, customer_ref, plan_code, state, last_event_created, last_event_id, settled_charge_id, cancel_at_period_end, updated_at"
+
+priv fn decode_subscription(row: bsqlite.OutRow) -> SubscriptionRecord {
+    SubscriptionRecord {
+        project_id: row_str(row, 0u64),
+        subscription_id: row_str(row, 1u64),
+        customer_ref: row_str(row, 2u64),
+        plan_code: row_str(row, 3u64),
+        state: row_str(row, 4u64),
+        last_event_created: row_i64(row, 5u64),
+        last_event_id: row_str(row, 6u64),
+        settled_charge_id: row_str(row, 7u64),
+        cancel_at_period_end: row_bool(row, 8u64),
+        updated_at: row_i64(row, 9u64),
+    }
+}
+
+pub fn get_subscription(
+    mut db: bsqlite.Database,
+    project_id: str,
+    subscription_id: str,
+) -> Option<SubscriptionRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(subscription_id)]
+    let rs = db.query_params(
+        "SELECT ${SUB_COLS} FROM pay_subscriptions WHERE project_id = ? AND subscription_id = ? LIMIT 1",
+        params,
+    )?
+    if rs.rows.is_empty() { return .None }
+    .Some(decode_subscription(rs.rows[0u64]))
+}
+
+pub fn get_entitlement_access(
+    mut db: bsqlite.Database,
+    project_id: str,
+    subscription_id: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sub = get_subscription(mut db, project_id, subscription_id)?
+    match sub {
+        .Some(s) => has_access(s.state)
+        .None => false
+    }
+}
+
+pub fn count_project_events(
+    mut db: bsqlite.Database,
+    project_id: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id)]
+    let rs = db.query_params("SELECT COUNT(*) FROM pay_events WHERE project_id = ?", params)?
+    if rs.rows.is_empty() { return 0i64 }
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+priv fn validate_webhook_event(ev: WebhookEvent) -> Option<str> {
+    if !is_valid_project_id(ev.project_id) {
+        return .Some("invalid_project_id")
+    }
+    if ev.event_id.trim().is_empty() || ev.event_type.trim().is_empty() {
+        return .Some("missing_event_id_or_type")
+    }
+    if ev.subscription_id.trim().is_empty() {
+        return .Some("missing_subscription_id")
+    }
+    if ev.event_created <= 0i64 || ev.event_created >= FIRST_MILLIS_TIMESTAMP {
+        return .Some("invalid_event_created")
+    }
+    .None
+}
+
+priv fn merge_str(incoming: str, existing: str) -> str {
+    if !incoming.is_empty() { incoming.clone() } else { existing.clone() }
+}
+
+pub fn apply_webhook_event(
+    mut db: bsqlite.Database,
+    ev: WebhookEvent,
+    now_sec: i64,
+) -> WebhookOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = apply_webhook_batch(mut db, [ev.clone()], now_sec)?
+    out[0u64].clone()
+}
+
+priv fn bind_event_stmt(
+    mut st: bsqlite.Statement,
+    ev: WebhookEvent,
+    status_after: str,
+    applied: bool,
+    reason: str,
+    now_sec: i64,
+) fails { bsqlite.Error } {
+    st.bind(1u32, sql_text(ev.project_id))?
+    st.bind(2u32, sql_text(ev.event_id))?
+    st.bind(3u32, sql_text(ev.event_type))?
+    st.bind(4u32, sql_int(ev.event_created))?
+    st.bind(5u32, sql_text(ev.subscription_id))?
+    st.bind(6u32, sql_text(ev.charge_id))?
+    st.bind(7u32, sql_text(ev.customer_ref))?
+    st.bind(8u32, sql_text(status_after))?
+    st.bind(9u32, sql_bool(applied))?
+    st.bind(10u32, sql_text(reason))?
+    st.bind(11u32, sql_text(ev.payload_hash))?
+    st.bind(12u32, sql_int(now_sec))?
+}
+
+priv fn bind_sub_stmt(mut st: bsqlite.Statement, sub: SubscriptionRecord) fails { bsqlite.Error } {
+    st.bind(1u32, sql_text(sub.project_id))?
+    st.bind(2u32, sql_text(sub.subscription_id))?
+    st.bind(3u32, sql_text(sub.customer_ref))?
+    st.bind(4u32, sql_text(sub.plan_code))?
+    st.bind(5u32, sql_text(sub.state))?
+    st.bind(6u32, sql_int(sub.last_event_created))?
+    st.bind(7u32, sql_text(sub.last_event_id))?
+    st.bind(8u32, sql_text(sub.settled_charge_id))?
+    st.bind(9u32, sql_bool(sub.cancel_at_period_end))?
+    st.bind(10u32, sql_int(sub.updated_at))?
+}
+
+priv fn exec_prepared_event(
+    mut db: bsqlite.Database,
+    mut ev_st: bsqlite.Statement,
+    ev: WebhookEvent,
+    status_after: str,
+    applied: bool,
+    reason: str,
+    now_sec: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    bind_event_stmt(mut ev_st, ev, status_after, applied, reason, now_sec)?
+    let _ = ev_st.step(mut db)?
+    let changed = db.changes()
+    ev_st.reset(mut db)?
+    changed
+}
+
+priv fn apply_cached_event(
+    mut db: bsqlite.Database,
+    mut ev_st: bsqlite.Statement,
+    mut sub_st: bsqlite.Statement,
+    mut sub_cache: std.Map<str, Option<SubscriptionRecord>>,
+    ev: WebhookEvent,
+    now_sec: i64,
+) -> WebhookOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
+    if validate_webhook_event(ev) is .Some(err_reason) {
+        return WebhookOutcome { accepted: false, reason: err_reason }
+    }
+    let cache_key = "${ev.project_id}\0${ev.subscription_id}"
+    let existing_sub = try {
+        sub_cache.get(cache_key)?.clone()
+    } catch {
+        std.NotFound { .. } => {
+            let loaded = get_subscription(mut db, ev.project_id, ev.subscription_id)?
+            sub_cache.insert(cache_key.clone(), loaded.clone())
+            loaded
+        }
+    }
+    let cur_state = match existing_sub {
+        .Some(s) => s.state.clone()
+        .None => ""
+    }
+    if existing_sub is .Some(sub) && ev.event_created < sub.last_event_created {
+        let ins = exec_prepared_event(mut db, mut ev_st, ev, sub.state, false, "stale_out_of_order", now_sec)?
+        let is_dup = ins == 0i64
+        return WebhookOutcome {
+            accepted: true,
+            duplicate: is_dup,
+            stale: !is_dup,
+            applied: false,
+            state: sub.state.clone(),
+            has_access: has_access(sub.state),
+            reason: if is_dup { "duplicate_event" } else { "stale_out_of_order" },
+        }
+    }
+    let tr = evaluate_state_transition(cur_state, ev)
+    let target_state = if tr.applied { tr.next_state.clone() } else { cur_state.clone() }
+    let inserted = exec_prepared_event(mut db, mut ev_st, ev, target_state, tr.applied, tr.reason, now_sec)?
+    if inserted == 0i64 {
+        return WebhookOutcome {
+            accepted: true,
+            duplicate: true,
+            applied: false,
+            state: cur_state.clone(),
+            has_access: has_access(cur_state),
+            reason: "duplicate_event",
+        }
+    }
+    if !tr.applied {
+        return WebhookOutcome {
+            accepted: true,
+            applied: false,
+            state: cur_state.clone(),
+            has_access: has_access(cur_state),
+            reason: tr.reason,
+        }
+    }
+    let (prev_cust, prev_plan, prev_charge) = match existing_sub {
+        .Some(s) => (s.customer_ref.clone(), s.plan_code.clone(), s.settled_charge_id.clone())
+        .None => ("", "", "")
+    }
+    let next_sub = SubscriptionRecord {
+        project_id: ev.project_id.clone(),
+        subscription_id: ev.subscription_id.clone(),
+        customer_ref: merge_str(ev.customer_ref, prev_cust),
+        plan_code: merge_str(ev.plan_code, prev_plan),
+        state: tr.next_state.clone(),
+        last_event_created: ev.event_created,
+        last_event_id: ev.event_id.clone(),
+        settled_charge_id: merge_str(ev.charge_id, prev_charge),
+        cancel_at_period_end: ev.cancel_at_period_end || tr.next_state == "cancel_scheduled",
+        updated_at: now_sec,
+    }
+    bind_sub_stmt(mut sub_st, next_sub)?
+    let _ = sub_st.step(mut db)?
+    sub_st.reset(mut db)?
+    sub_cache.insert(cache_key, .Some(next_sub.clone()))
+    let enqueued = false
+    let canceled = false
+    if tr.enqueue_dunning {
+        let items = enqueue_dunning_schedule(
+            mut db, ev.project_id, ev.subscription_id, next_sub.customer_ref,
+            ev.event_id, ev.event_created, now_sec,
+        )?
+        enqueued = !items.is_empty()
+    }
+    let is_terminal = ev.event_type == "customer.subscription.deleted"
+        || ev.event_type == "charge.refunded"
+        || ev.event_type == "charge.dispute.created"
+    if tr.cancel_dunning && (cur_state == "past_due" || is_terminal) {
+        let n = cancel_dunning_for_subscription(mut db, ev.project_id, ev.subscription_id, now_sec)?
+        canceled = n > 0i64
+    }
+    WebhookOutcome {
+        accepted: true,
+        applied: true,
+        state: tr.next_state.clone(),
+        has_access: has_access(tr.next_state),
+        dunning_enqueued: enqueued,
+        dunning_canceled: canceled,
+        reason: tr.reason,
+    }
+}
+
+pub fn apply_webhook_batch(
+    mut db: bsqlite.Database,
+    events: Vec<WebhookEvent>,
+    now_sec: i64,
+) -> Vec<WebhookOutcome> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if events.is_empty() {
+        return []
+    }
+    let began = begin_tx(mut db)
+    let ev_sql = "INSERT OR IGNORE INTO pay_events (project_id, event_id, event_type, event_created, subscription_id, charge_id, customer_ref, status_after, applied, reason, payload_hash, processed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let sub_sql = "INSERT OR REPLACE INTO pay_subscriptions (${SUB_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let ev_st = match move try db.prepare(ev_sql) {
+        .Ok(s) => s
+        .Err(e) => {
+            end_tx(mut db, began, false)
+            fail e
+        }
+    }
+    let sub_st = match move try db.prepare(sub_sql) {
+        .Ok(s) => s
+        .Err(e) => {
+            finish_stmt(move ev_st, mut db)
+            end_tx(mut db, began, false)
+            fail e
+        }
+    }
+    let sub_cache: std.Map<str, Option<SubscriptionRecord>> = std.Map.new()
+    let res = try {
+        let out: Vec<WebhookOutcome> = []
+        for ev in events {
+            out.push(apply_cached_event(mut db, mut ev_st, mut sub_st, mut sub_cache, ev, now_sec)?)
+        }
+        out
+    }
+    finish_stmt(move sub_st, mut db)
+    finish_stmt(move ev_st, mut db)
+    match res {
+        .Ok(out) => {
+            end_tx(mut db, began, true)
+            out
+        }
+        .Err(e) => {
+            end_tx(mut db, began, false)
+            fail e
+        }
+    }
+}

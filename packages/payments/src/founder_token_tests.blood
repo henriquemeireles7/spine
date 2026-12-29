@@ -1,0 +1,90 @@
+namespace getzeny.payments
+
+// cl-c9a7: every live-money gate in payments must match the host's founder token
+// (bloodkit.mcp constant-time + strength check via getzeny.mcp_kit), not just see a non-empty one.
+
+priv fn host_founder_token() -> str { "Founder-Confirm-9472-Alpha-Zeta" }
+
+test "security: checkout refuses live mode on a token the host did not configure or that does not match" {
+    let req = mk_checkout_req("eddy", "tok1")
+    let cfg = default_payment_config("eddy")
+    cfg.mode = "live"
+    cfg.api_key = "${"sk_live_"}tokencheck"
+
+    cfg.founder_approval_token = "x"
+    assert build_checkout_manifest(cfg, req).error_code == "LIVE_KEY_BLOCKED"
+
+    cfg.founder_approval_token = host_founder_token()
+    assert build_checkout_manifest(cfg, req).error_code == "LIVE_KEY_BLOCKED"
+
+    cfg.expected_founder_approval_token = "Founder-Confirm-9472-Other-Key"
+    assert build_checkout_manifest(cfg, req).error_code == "LIVE_KEY_BLOCKED"
+
+    cfg.founder_approval_token = "x"
+    cfg.expected_founder_approval_token = "x"
+    assert build_checkout_manifest(cfg, req).error_code == "LIVE_KEY_BLOCKED"
+
+    cfg.founder_approval_token = host_founder_token()
+    cfg.expected_founder_approval_token = host_founder_token()
+    assert build_checkout_manifest(cfg, req).ok
+}
+
+test "security: stripe connect transfer refuses a non-matching founder token" {
+    let cfg = default_payment_config("yaptocash")
+    cfg.api_key = "${"sk_test_"}connect_key_555"
+    cfg.founder_approval_token = "x"
+    assert build_stripe_connect_transfer_http(cfg, "acct_creator01", 4200i64, "USD", "payout_tok", true).is_err()
+    cfg.founder_approval_token = host_founder_token()
+    assert build_stripe_connect_transfer_http(cfg, "acct_creator01", 4200i64, "USD", "payout_tok", true).is_err()
+    cfg.expected_founder_approval_token = host_founder_token()
+    assert build_stripe_connect_transfer_http(cfg, "acct_creator01", 4200i64, "USD", "payout_tok", true).is_ok()
+}
+
+test "security: lastlink live mode refuses a non-matching founder token" {
+    let cfg = LastlinkConfig { test_mode: false, webhook_secret: "ll_whsec_unit_test_brl", founder_approval_token: "x" }
+    assert assert_lastlink_mode_allowed(cfg).is_err()
+    cfg.founder_approval_token = host_founder_token()
+    assert assert_lastlink_mode_allowed(cfg).is_err()
+    cfg.expected_founder_approval_token = host_founder_token()
+    assert assert_lastlink_mode_allowed(cfg).is_ok()
+}
+
+test "security: request_refund refuses token x (cl-c9a7 repro) and a weak matching token" {
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let any = RefundRequest {
+            project_id: "yaptocash", refund_id: "rf_tok_1", charge_id: "ch_tok",
+            gross_cents: 4900i64, refund_cents: 100i64, reason: "requested",
+            approval_token: "x", created_at: 1_750_000_000i64,
+        }
+        let d_any = request_refund(mut db, any)?
+        assert !d_any.allowed && d_any.error_code == "APPROVAL_TOKEN_REQUIRED"
+
+        let weak = RefundRequest {
+            project_id: "yaptocash", refund_id: "rf_tok_2", charge_id: "ch_tok",
+            gross_cents: 4900i64, refund_cents: 100i64, reason: "requested",
+            approval_token: "x", expected_approval_token: "x", created_at: 1_750_000_000i64,
+        }
+        let d_weak = request_refund(mut db, weak)?
+        assert !d_weak.allowed && d_weak.error_code == "APPROVAL_TOKEN_REQUIRED"
+        assert !has_refund_for_charge(mut db, "yaptocash", "ch_tok")?
+
+        let ok = RefundRequest {
+            project_id: "yaptocash", refund_id: "rf_tok_3", charge_id: "ch_tok",
+            gross_cents: 4900i64, refund_cents: 100i64, reason: "requested",
+            approval_token: host_founder_token(), expected_approval_token: host_founder_token(), created_at: 1_750_000_000i64,
+        }
+        let d_ok = request_refund(mut db, ok)?
+        assert d_ok.allowed && !d_ok.auto_heal_allowed
+    }
+}
+
+test "parity: streaming encode_form_pairs matches percent-encoding spec" {
+    let body = encode_form_pairs([
+        ("mode", "subscription"),
+        ("success_url", "https://eddy.getzeny.com/ok?session=1&plan=pro"),
+        ("line_items[0][quantity]", "1"),
+    ])
+    assert body == "mode=subscription&success_url=https%3A%2F%2Feddy.getzeny.com%2Fok%3Fsession%3D1%26plan%3Dpro&line_items%5B0%5D%5Bquantity%5D=1"
+}

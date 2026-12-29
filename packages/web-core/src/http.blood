@@ -1,0 +1,452 @@
+namespace getzeny.web_core
+
+pub const MAX_HTTP_HEADER_BYTES: u64 = bloodkit.http.DEFAULT_MAX_HEADER_BYTES
+pub const MAX_HTTP_BODY_BYTES: u64 = bloodkit.http.DEFAULT_MAX_BODY_BYTES
+pub const SECURITY_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n"
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub version: str = "HTTP/1.1"
+    pub host: str = ""
+    pub content_type: str = ""
+    pub auth_header: str = ""
+    pub cookie_header: str = ""
+    pub origin: str = ""
+    pub content_length: u64 = 0u64
+    pub headers: Vec<HttpHeader> = []
+    pub body: str = ""
+    pub body_bytes: Vec<u8> = []
+    pub keep_alive: bool = false
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16 = 200u16
+    pub status_text: str = "OK"
+    pub content_type: str = "application/json; charset=utf-8"
+    pub body: str = ""
+    pub body_bytes: Vec<u8> = []
+    pub extra_headers: str = ""
+    pub cache_control: str = "no-cache"
+    pub is_sse: bool = false
+    pub security_applied: bool = false
+    pub keep_alive: bool = false
+    pub body_file: str = ""
+    pub body_file_offset: u64 = 0u64
+    pub body_file_len: u64 = 0u64
+    pub sse_stream_key: str = ""
+    pub sse_cursor: u64 = 0u64
+}
+
+pub const KEEP_ALIVE_TIMEOUT_S: u64 = 10u64
+
+pub fn response_body_len(res: HttpResponse) -> u64 {
+    if !res.body_file.is_empty() { return res.body_file_len }
+    if !res.body_bytes.is_empty() { return res.body_bytes.len() }
+    res.body.len()
+}
+
+pub fn is_streamed_sse(res: HttpResponse) -> bool {
+    res.is_sse && !res.sse_stream_key.is_empty()
+}
+
+pub fn sse_stream_response(stream_key: str, cursor: u64) -> HttpResponse {
+    HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: "text/event-stream; charset=utf-8",
+        body: "retry: 3000\n\n",
+        cache_control: "no-cache",
+        is_sse: true,
+        sse_stream_key: stream_key.clone(),
+        sse_cursor: cursor,
+    }
+}
+
+// Keep the four cl-4ddf cases until the pinned bloodkit.http includes them.
+pub fn status_reason(status: u16) -> str {
+    match status {
+        206u16 => "Partial Content"
+        303u16 => "See Other"
+        402u16 => "Payment Required"
+        410u16 => "Gone"
+        415u16 => "Unsupported Media Type"
+        416u16 => "Range Not Satisfiable"
+        417u16 => "Expectation Failed"
+        431u16 => "Request Header Fields Too Large"
+        502u16 => "Bad Gateway"
+        504u16 => "Gateway Timeout"
+        _ => bloodkit.http.status_reason(status)
+    }
+}
+
+/// Finds the first `\r\n\r\n` header terminator at or after `start` using a skip-4 byte scan.
+pub fn find_header_end_from(bs: [u8], start: u64) -> Option<u64> {
+    let n = bs.len()
+    if n < 4u64 { return .None }
+    let lim = n - 3u64
+    if start >= lim { return .None }
+    let i = start
+    while i < lim {
+        let b3 = bs[i + 3u64]
+        if b3 == 10u8 {
+            if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 {
+                return .Some(i)
+            }
+            i += 2u64
+        } else if b3 == 13u8 {
+            i += 1u64
+        } else {
+            i += 4u64
+        }
+    }
+    .None
+}
+
+/// Returns true if `s[start..end]` contains CR (`\r`), LF (`\n`), or NUL (`\0`).
+pub fn has_crlf_or_nul_span(s: str, start: u64, end: u64) -> bool {
+    let bs: [u8] = s
+    let hi = if end < bs.len() { end } else { bs.len() }
+    let i = start
+    while i < hi {
+        let b = bs[i]
+        if b <= 13u8 && (b == 13u8 || b == 10u8 || b == 0u8) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` payload, enforcing `max_bytes`.
+pub fn decode_chunked_body(raw: [u8], max_bytes: u64) -> Result<Vec<u8>, str> {
+    bloodkit.http.decode_chunked_body(raw, max_bytes)
+}
+
+pub fn json_response(status: u16, body_json: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        status_text: status_reason(status),
+        content_type: "application/json; charset=utf-8",
+        body: body_json.clone(),
+        is_sse: false,
+    }
+}
+
+pub fn html_response(status: u16, body_html: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        status_text: status_reason(status),
+        content_type: "text/html; charset=utf-8",
+        body: body_html.clone(),
+        is_sse: false,
+    }
+}
+
+pub fn error_response(status: u16, message: str) -> HttpResponse {
+    let w = std.json.Writer.with_capacity(message.len() + 48u64)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_i64("status", status.to_i64())
+    w.field_str("error", message)
+    w.end_object()
+    json_response(status, w.finish())
+}
+
+pub fn format_sse_frame(event_name: str, data_json: str) -> str {
+    let trimmed = event_name.trim()
+    let evt = if trimmed.is_empty() { "message" } else { trimmed }
+    bloodkit.http.encode_sse_event(evt, data_json, "")
+}
+
+pub fn sse_event(event_name: str, data_json: str) -> HttpResponse {
+    HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: "text/event-stream; charset=utf-8",
+        body: "retry: 3000\n${format_sse_frame(event_name, data_json)}",
+        cache_control: "no-cache",
+        is_sse: true,
+    }
+}
+
+priv fn range_has_ctl(raw: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_safe_header_field(mut out: std.bytes.Bytes, s: str) {
+    if !range_has_ctl(s, 0u64, s.len()) {
+        out.push_bytes(s)
+        return
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn is_tchar(b: u8) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+        return true
+    }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`'
+        || b == '|' || b == '~'
+}
+
+priv fn is_valid_extra_header_name(extra: str, start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    let i = start
+    while i < end {
+        if !is_tchar(extra.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn extra_span_eq_ci(s: str, start: u64, end: u64, lower_target: str) -> bool {
+    if end - start != lower_target.len() { return false }
+    for i in 0u64..lower_target.len() {
+        if std.text.ascii_lower(s.byte(start + i)) != lower_target.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_forbidden_extra_header(s: str, start: u64, end: u64) -> bool {
+    extra_span_eq_ci(s, start, end, "content-length")
+        || extra_span_eq_ci(s, start, end, "transfer-encoding")
+        || extra_span_eq_ci(s, start, end, "connection")
+        || extra_span_eq_ci(s, start, end, "keep-alive")
+        || extra_span_eq_ci(s, start, end, "upgrade")
+}
+
+priv fn push_safe_extra_headers(mut out: std.bytes.Bytes, extra: str) {
+    let n = extra.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = find_byte_in_range(extra, pos, n, '\n')
+        let end = if nl > pos && extra.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+        if end > pos {
+            let colon = find_byte_in_range(extra, pos, end, ':')
+            if colon > pos && colon < end
+                && is_valid_extra_header_name(extra, pos, colon)
+                && !is_forbidden_extra_header(extra, pos, colon)
+            {
+                let i = pos
+                while i < end {
+                    let b = extra.byte(i)
+                    if b >= 32u8 && b != 127u8 { out.push_byte(b) }
+                    i += 1u64
+                }
+                out.push_bytes("\r\n")
+            }
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+}
+
+priv fn push_http_headers(mut out: std.bytes.Bytes, res: HttpResponse) {
+    push_http_headers_opts(mut out, res, false)
+}
+
+priv fn push_http_headers_opts(mut out: std.bytes.Bytes, res: HttpResponse, known_default_sec: bool) {
+    let clen = response_body_len(res)
+    out.push_bytes("HTTP/1.1 ")
+    out.push_u64(res.status.to_u64())
+    out.push_byte(' ')
+    push_safe_header_field(mut out, res.status_text)
+    if !res.content_type.is_empty() {
+        out.push_bytes("\r\nContent-Type: ")
+        push_safe_header_field(mut out, res.content_type)
+    }
+    if !res.is_sse && res.status != 304u16 {
+        out.push_bytes("\r\nContent-Length: ")
+        out.push_u64(clen)
+    }
+    out.push_bytes("\r\nCache-Control: ")
+    if res.cache_control.is_empty() {
+        out.push_bytes("no-cache")
+    } else {
+        push_safe_header_field(mut out, res.cache_control)
+    }
+    out.push_bytes("\r\n")
+    if known_default_sec {
+        out.push_bytes(DEFAULT_SECURITY_HEADERS_WIRE)
+    } else if !res.extra_headers.is_empty() {
+        if res.security_applied && res.extra_headers.len() == DEFAULT_SECURITY_HEADERS_WIRE.len() && res.extra_headers == DEFAULT_SECURITY_HEADERS_WIRE {
+            out.push_bytes(DEFAULT_SECURITY_HEADERS_WIRE)
+        } else {
+            push_safe_extra_headers(mut out, res.extra_headers)
+        }
+    }
+    if !known_default_sec && !res.security_applied { out.push_bytes(SECURITY_HEADERS) }
+    push_connection_header(mut out, res)
+}
+
+priv fn push_connection_header(mut out: std.bytes.Bytes, res: HttpResponse) {
+    if is_streamed_sse(res) {
+        out.push_bytes("X-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n")
+        return
+    }
+    if res.keep_alive && !res.is_sse {
+        out.push_bytes("Connection: keep-alive\r\nKeep-Alive: timeout=")
+        out.push_u64(KEEP_ALIVE_TIMEOUT_S)
+        out.push_bytes("\r\n\r\n")
+        return
+    }
+    out.push_bytes("Connection: close\r\n\r\n")
+}
+
+pub fn encode_http_headers(res: HttpResponse) -> str {
+    let out = std.bytes.Bytes.with_capacity(res.extra_headers.len() + 256u64)
+    push_http_headers(mut out, res)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn encode_http_response(res: HttpResponse) -> str {
+    let no_body = res.status == 304u16
+    let blen = if no_body { 0u64 } else if !res.body_bytes.is_empty() { res.body_bytes.len() } else { res.body.len() }
+    let out = std.bytes.Bytes.with_capacity(blen + res.extra_headers.len() + 256u64)
+    push_http_headers(mut out, res)
+    if !no_body {
+        if !res.body_bytes.is_empty() { out.push_bytes(res.body_bytes.view_of()) } else { out.push_bytes(res.body) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn url_decode(s: str) -> str {
+    bloodkit.http.url_decode(s)
+}
+
+priv fn find_byte_in_range(raw: str, start: u64, end: u64, needle: u8) -> u64 {
+    let i = start
+    while i < end {
+        if raw.byte(i) == needle { return i }
+        i += 1u64
+    }
+    end
+}
+
+priv fn range_has_pct_or_plus(src: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = src.byte(i)
+        if b == '%' || b == '+' { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn parse_query_params(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if query.is_empty() { return out }
+    let pos = 0u64
+    let n = query.len()
+    while pos < n {
+        let amp = find_byte_in_range(query, pos, n, '&')
+        let eq = find_byte_in_range(query, pos, amp, '=')
+        if amp > pos {
+            if eq < amp {
+                out.push((url_decode(query[pos..eq].clone()), url_decode(query[(eq + 1u64)..amp].clone())))
+            } else {
+                out.push((url_decode(query[pos..amp].clone()), "1"))
+            }
+        }
+        pos = if amp < n { amp + 1u64 } else { n }
+    }
+    out
+}
+
+priv fn range_eq_str(src: str, start: u64, end: u64, target: str) -> bool {
+    let len = end - start
+    if len != target.len() { return false }
+    for i in 0u64..len {
+        if src.byte(start + i) != target.byte(i) { return false }
+    }
+    true
+}
+
+priv fn query_key_matches(query: str, start: u64, end: u64, key: str) -> bool {
+    if end <= start { return false }
+    if !range_has_pct_or_plus(query, start, end) {
+        return range_eq_str(query, start, end, key)
+    }
+    url_decode(query[start..end].clone()) == key
+}
+
+pub fn query_param(query: str, key: str) -> str {
+    if query.is_empty() || key.is_empty() { return "" }
+    let pos = 0u64
+    let n = query.len()
+    while pos < n {
+        let amp = find_byte_in_range(query, pos, n, '&')
+        let eq = find_byte_in_range(query, pos, amp, '=')
+        if query_key_matches(query, pos, eq, key) {
+            if eq < amp { return url_decode(query[(eq + 1u64)..amp].clone()) }
+            return "1"
+        }
+        pos = if amp < n { amp + 1u64 } else { n }
+    }
+    ""
+}
+
+pub fn get_header(req: HttpRequest, name: str) -> str {
+    let target = ascii_lower_str(name.trim())
+    for h in req.headers {
+        if h.name == target { return h.value.clone() }
+    }
+    ""
+}
+
+pub fn wants_keep_alive(version: str, connection: str) -> bool {
+    let c = ascii_lower_str(connection)
+    if version == "HTTP/1.1" { return !c.contains("close") }
+    version == "HTTP/1.0" && c.contains("keep-alive")
+}
+
+priv fn from_bloodkit_request(move br: bloodkit.http.HttpRequest) -> HttpRequest {
+    let hdrs = Vec.with_capacity<HttpHeader>(br.headers.len())
+    let connection = ""
+    for h in br.headers {
+        if h.name == "connection" { connection = h.value.clone() }
+        hdrs.push(HttpHeader { name: h.name, value: h.value })
+    }
+    let keep = wants_keep_alive(br.version, connection)
+    HttpRequest {
+        method: br.method,
+        path: br.path,
+        query: br.query,
+        version: br.version,
+        host: br.host,
+        content_type: br.content_type,
+        auth_header: br.auth_header,
+        cookie_header: br.cookie_header,
+        origin: br.origin,
+        content_length: br.content_length,
+        headers: hdrs,
+        body: br.body,
+        keep_alive: keep,
+    }
+}
+
+pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
+    match move bloodkit.http.parse_request_with_limits(raw, MAX_HTTP_HEADER_BYTES, MAX_HTTP_BODY_BYTES) {
+        .Ok(br) => .Some(from_bloodkit_request(move br))
+        .Err(_) => .None
+    }
+}

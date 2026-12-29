@@ -1,0 +1,293 @@
+namespace getzeny.mcp_kit
+
+pub const JSONRPC_PARSE_ERROR: i64 = -32700i64
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600i64
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601i64
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602i64
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603i64
+
+@derive(std.Json, Eq, Show)
+pub struct McpTool {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str = "{\"type\":\"object\",\"properties\":{}}"
+}
+
+@derive(Eq, Show)
+pub struct McpRequest {
+    pub jsonrpc: str
+    pub has_id: bool
+    pub id_raw: str
+    pub method: str
+    pub params_raw: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpCallResult {
+    pub ok: bool
+    pub text: str
+    pub structured_json: str = ""
+}
+
+pub fn encode_jsonrpc_result(id_raw: str, result_raw: str) -> str {
+    bloodkit.mcp.encode_jsonrpc_result(id_raw, result_raw)
+}
+
+pub fn encode_error(id_raw: str, code: i64, message: str) -> str {
+    bloodkit.mcp.encode_jsonrpc_error(id_raw, code, message)
+}
+
+pub fn encode_initialize_result(server_name: str, server_version: str) -> str {
+    let w = std.json.Writer.with_capacity(server_name.len() + server_version.len() + 128u64)
+    w.begin_object()
+    w.field_str("protocolVersion", bloodkit.mcp.MCP_PROTOCOL_VERSION)
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", server_name)
+    w.field_str("version", server_version)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_tools_list(tools: [McpTool]) -> str {
+    let w = std.json.Writer.with_capacity(tools.len() * 128u64 + 32u64)
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    for tool in tools {
+        w.begin_object()
+        w.field_str("name", tool.name)
+        w.field_str("description", tool.description)
+        let schema = if tool.input_schema_json.trim().is_empty() {
+            "{\"type\":\"object\",\"properties\":{}}"
+        } else {
+            tool.input_schema_json.clone()
+        }
+        try {
+            w.field_raw("inputSchema", schema)?
+        } catch {
+            std.json.Bad { .. } => {
+                w.key("inputSchema")
+                w.begin_object()
+                w.field_str("type", "object")
+                w.end_object()
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn auto_structured_json(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() { return "" }
+    let first = t.byte(0u64)
+    let maybe_json = first == '[' || first == '"' || first == '-' || first == 't' || first == 'f' || first == 'n' || (first >= '0' && first <= '9')
+    if !maybe_json { return "" }
+    try {
+        let c = std.json.Cursor.new(t)
+        let k = c.kind()?
+        let raw = c.raw()?
+        if raw.len() != t.len() { return "" }
+        let body = std.text.from_utf8_lossy(raw)
+        if k == std.json.Kind.Array { "{\"items\":${body}}" } else { "{\"result\":${body}}" }
+    } catch {
+        std.json.Bad { .. } => ""
+    }
+}
+
+pub fn encode_tool_result(res: McpCallResult) -> str {
+    let w = std.json.Writer.with_capacity(res.text.len() + res.structured_json.len() + 64u64)
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", res.text)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", !res.ok)
+    let sc = if !res.structured_json.is_empty() {
+        res.structured_json.trim()
+    } else if res.ok {
+        auto_structured_json(res.text)
+    } else {
+        ""
+    }
+    if !sc.is_empty() {
+        try { w.field_raw("structuredContent", sc)? } catch { std.json.Bad { .. } => () }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn has_trailing_after_json(trimmed: str) -> bool {
+    let cur = std.json.Cursor.new(trimmed)
+    let raw_res = try { cur.raw()? } catch { std.json.Bad { .. } => return true }
+    raw_res.len() != trimmed.len()
+}
+
+priv fn key_matches(bs: [u8], s: str) -> bool {
+    let n = bs.len()
+    if n != s.len() || n == 0u64 { return n == 0u64 && s.is_empty() }
+    std.bytes.eq(bs, s)
+}
+
+priv fn extract_raw_params(trimmed: str) -> str {
+    let cur = std.json.Cursor.new(trimmed)
+    let p_opt = try { cur.get_field("params")? } catch { std.json.Bad { .. } => .None }
+    match p_opt {
+        .Some(pc) => try { std.text.from_utf8_lossy(pc.raw()?) } catch { std.json.Bad { .. } => "{}" }
+        .None => "{}"
+    }
+}
+
+pub fn parse_jsonrpc_request(raw_line: str) -> Result<McpRequest, (i64, str)> {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() {
+        return .Err((JSONRPC_INVALID_REQUEST, "Empty JSON-RPC payload"))
+    }
+    if trimmed.byte(0u64) == '{' && has_trailing_after_json(trimmed) {
+        return .Err((JSONRPC_PARSE_ERROR, "Parse error: invalid or trailing JSON"))
+    }
+    match bloodkit.mcp.parse_rpc_line(trimmed) {
+        .Err(err) => .Err((err.error_code, err.error_message))
+        .Ok(br) => {
+            let params_raw = if br.method == "tools/call" && !br.tool_name.is_empty() {
+                let w = std.json.Writer.with_capacity(br.tool_name.len() + br.args_json.len() + 32u64)
+                w.begin_object()
+                w.field_str("name", br.tool_name)
+                try { w.field_raw("arguments", br.args_json)? } catch { std.json.Bad { .. } => w.field_str("arguments", br.args_json) }
+                w.end_object()
+                w.finish()
+            } else if trimmed.contains("\"params\"") {
+                extract_raw_params(trimmed)
+            } else {
+                "{}"
+            }
+            .Ok(McpRequest {
+                jsonrpc: "2.0",
+                has_id: br.has_id,
+                id_raw: br.id_raw,
+                method: br.method,
+                params_raw: params_raw,
+            })
+        }
+    }
+}
+
+pub fn extract_tool_call(req: McpRequest) -> Result<(str, str), (i64, str)> {
+    if req.params_raw == "{}" {
+        return .Err((JSONRPC_INVALID_PARAMS, "tools/call requires params.name"))
+    }
+    let cur = std.json.Cursor.new(req.params_raw)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err((JSONRPC_INVALID_PARAMS, "tools/call params must be valid JSON")) }
+    if !(kind is .Object) {
+        return .Err((JSONRPC_INVALID_PARAMS, "tools/call params must be an object"))
+    }
+    let name = ""
+    let args_raw = "{}"
+    loop {
+        let next = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err((JSONRPC_INVALID_PARAMS, "tools/call params must be valid JSON")) }
+        match next {
+            .None => break
+            .Some(field) => {
+                let n = field.key_raw.len()
+                if n == 4u64 && key_matches(field.key_raw, "name") {
+                    name = try { field.value.as_str()? } catch { std.json.Bad { .. } => return .Err((JSONRPC_INVALID_PARAMS, "tools/call params.name must be a string")) }
+                } else if n == 9u64 && key_matches(field.key_raw, "arguments") {
+                    args_raw = try { std.text.from_utf8_lossy(field.value.raw()?) } catch { std.json.Bad { .. } => "{}" }
+                }
+            }
+        }
+    }
+    if name.trim().is_empty() {
+        return .Err((JSONRPC_INVALID_PARAMS, "tools/call requires params.name"))
+    }
+    .Ok((name, args_raw))
+}
+
+pub fn dispatch_mcp_line(
+    raw_line: str,
+    server_name: str,
+    server_version: str,
+    tools: [McpTool],
+    on_call: (str, str) -> McpCallResult,
+) -> Option<str> {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.byte(0u64) == '{' && has_trailing_after_json(trimmed) {
+        return .Some(encode_error("null", JSONRPC_PARSE_ERROR, "Parse error: invalid or trailing JSON"))
+    }
+    let br = match bloodkit.mcp.parse_rpc_line(trimmed) {
+        .Ok(r) => r
+        .Err(err) => return .Some(encode_error("null", err.error_code, err.error_message))
+    }
+    if br.method.starts_with("notifications/") || !br.has_id {
+        return .None
+    }
+    if br.method == "tools/call" {
+        if br.tool_name.trim().is_empty() {
+            return .Some(encode_error(br.id_raw, JSONRPC_INVALID_PARAMS, "tools/call requires params.name"))
+        }
+        return .Some(encode_jsonrpc_result(br.id_raw, encode_tool_result(on_call(br.tool_name, br.args_json))))
+    }
+    if br.method == "initialize" {
+        return .Some(encode_jsonrpc_result(br.id_raw, encode_initialize_result(server_name, server_version)))
+    }
+    if br.method == "ping" {
+        return .Some(encode_jsonrpc_result(br.id_raw, "{}"))
+    }
+    if br.method == "tools/list" {
+        return .Some(encode_jsonrpc_result(br.id_raw, encode_tools_list(tools)))
+    }
+    .Some(encode_error(br.id_raw, JSONRPC_METHOD_NOT_FOUND, "Method not found: ${br.method}"))
+}
+
+pub fn run_stdio_loop(
+    server_name: str,
+    server_version: str,
+    tools: [McpTool],
+    on_call: (str, str) -> McpCallResult,
+) -> u8 needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let next = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => {
+                let err = encode_error("null", JSONRPC_INTERNAL_ERROR, "stdin read failure")
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${err}\n"))
+                break
+            }
+            std.Malformed { .. } => {
+                let err = encode_error("null", JSONRPC_PARSE_ERROR, "Invalid UTF-8 in JSON-RPC frame")
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${err}\n"))
+                continue
+            }
+            std.io.TooLong { .. } => {
+                let err = encode_error("null", JSONRPC_PARSE_ERROR, "JSON-RPC frame exceeds line limit")
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${err}\n"))
+                break
+            }
+        }
+        match next {
+            .None => break
+            .Some(line) => {
+                if dispatch_mcp_line(line, server_name, server_version, tools, on_call) is .Some(resp) {
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${resp}\n"))
+                }
+            }
+        }
+    }
+    0u8
+}

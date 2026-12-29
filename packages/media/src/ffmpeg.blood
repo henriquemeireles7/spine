@@ -1,0 +1,58 @@
+namespace getzeny.media
+
+/// Standard speech audio cleanup filtergraph: highpass + FFT denoise + EBU R128 -14 LUFS loudnorm.
+pub fn build_audio_cleanup_filter() -> str {
+    "highpass=f=80,afftdn=nf=-25,loudnorm=I=-14:TP=-1.5:LRA=11"
+}
+
+/// Resolves canonical target dimensions for supported aspect ratios (delegated to `hollyblood.edit`).
+pub fn ratio_dimensions(ratio: str) -> Result<(u32, u32), str> {
+    hollyblood.edit.ratio_dimensions(ratio)
+}
+
+/// Builds a scale+crop FFmpeg video filtergraph for 9:16, 16:9, 1:1, or 4:5 (delegated to `hollyblood.edit`).
+pub fn build_ratio_filter(ratio: str) -> Result<str, str> {
+    hollyblood.edit.build_ratio_filter(ratio)
+}
+
+/// Builds a crop-first scale filtergraph after strictly enforcing the 1.00x upscale cap (`hollyblood.edit`).
+pub fn build_ratio_filter_checked(ratio: str, src_width: u32, src_height: u32) -> Result<str, str> {
+    hollyblood.edit.build_ratio_filter_checked(ratio, src_width, src_height)
+}
+
+/// Formats milliseconds as fixed 3-decimal seconds (e.g. 1250 -> "1.250") (delegated to `hollyblood.edit`).
+pub fn format_ms_seconds(ms: u64) -> str {
+    hollyblood.edit.format_ms_seconds(ms)
+}
+
+priv fn eq_trimmed_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let al: u64 = 0u64
+    let ar = ab.len
+    while al < ar && ab[al] <= 32u8 { al += 1u64 }
+    while ar > al && ab[ar - 1u64] <= 32u8 { ar -= 1u64 }
+    let bl: u64 = 0u64
+    let br = bb.len
+    while bl < br && bb[bl] <= 32u8 { bl += 1u64 }
+    while br > bl && bb[br - 1u64] <= 32u8 { br -= 1u64 }
+    if ar - al != br - bl { return false }
+    std.bytes.eq(ab[al..ar], bb[bl..br])
+}
+
+/// Builds FFmpeg argv to trim and concatenate the given KeepRanges into an MP4 output (`hollyblood.edit`).
+pub fn build_trim_concat_args(input: str, ranges: [KeepRange], output: str) -> Result<Vec<str>, str> {
+    if eq_trimmed_str(input, output) {
+        return .Err("output media path must differ from input media path")
+    }
+    if ranges.is_empty() {
+        return .Err("ranges must not be empty")
+    }
+    let edit_ranges = to_edit_ranges(ranges)
+    hollyblood.edit.build_trim_concat_args(input, edit_ranges.view_of(), output)
+}
+
+/// Escapes a filesystem path for FFmpeg's `ass=` / `subtitles=` filtergraph argument (`hollyblood.edit`).
+pub fn escape_ass_filter_path(path: str) -> str {
+    hollyblood.edit.escape_ass_filter_path(path)
+}

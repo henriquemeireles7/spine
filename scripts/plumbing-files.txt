@@ -1,0 +1,7 @@
+# Local files whose job a shared package already does (see docs/research/2026-12-28-*.md).
+# One path per line; G-01 sums their line counts. Remove a line when its swap card lands.
+# (packages/ui/src/contrast.blood delegated to bloodui.themes in cl-4024)
+# (packages/media/src/{timeline,captions,ffmpeg,exec}.blood delegated to hollyblood.edit + bloodkit.proc in cl-d448 / cl-9c1a)
+# (packages/connectors/src/circuit.blood state transitions delegated to bloodkit.resilience.CircuitBreaker in 1bb3abf)
+packages/otel/src/redact.blood            bloodkit:cl-9bd3 -> bloodkit.vault (redaction gaps)
+packages/guard/src/redacted.blood         bloodkit:cl-9bd3 -> bloodkit.vault

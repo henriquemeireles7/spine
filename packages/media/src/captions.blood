@@ -1,0 +1,36 @@
+namespace getzeny.media
+
+@derive(Eq, Show)
+pub enum CaptionPreset {
+    HormoziBold
+    CleanEditorial
+    KineticNeon
+}
+
+priv fn to_edit_preset(preset: CaptionPreset) -> hollyblood.edit.CaptionPreset {
+    match preset {
+        .HormoziBold => hollyblood.edit.CaptionPreset.HormoziBold
+        .CleanEditorial => hollyblood.edit.CaptionPreset.CleanEditorial
+        .KineticNeon => hollyblood.edit.CaptionPreset.KineticNeon
+    }
+}
+
+/// Formats milliseconds into ASS timestamp format H:MM:SS.CC (delegated to `hollyblood.edit`).
+pub fn format_ass_timestamp(ms: u64) -> str {
+    hollyblood.edit.format_ass_timestamp(ms)
+}
+
+/// Sanitizes word text for safe ASS dialogue embedding (delegated to `hollyblood.edit`).
+pub fn sanitize_ass_text(text: str, uppercase: bool) -> str {
+    hollyblood.edit.sanitize_ass_text(text, uppercase)
+}
+
+priv const MAX_CAPTION_DIM: u32 = 16_384u32
+
+/// Generates a complete ASS v4+ subtitle script with word-by-word active highlight timing (`hollyblood.edit`).
+pub fn generate_ass_subtitles(words: [WordToken], preset: CaptionPreset, width: u32, height: u32) -> str {
+    let w = if width > MAX_CAPTION_DIM { MAX_CAPTION_DIM } else { width }
+    let h = if height > MAX_CAPTION_DIM { MAX_CAPTION_DIM } else { height }
+    let edit_words = to_edit_words(words, hollyblood.edit.MAX_CAPTION_WORDS)
+    hollyblood.edit.generate_ass_subtitles(edit_words.view_of(), to_edit_preset(preset), w, h)
+}

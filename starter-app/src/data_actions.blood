@@ -1,0 +1,130 @@
+// Tier 2 (Data · Actions): checkout and flow-transition actions shared by the HTTP and MCP
+// surfaces, so neither surface has to call into the other.
+namespace starter_app
+
+priv fn now_epoch_s() -> i64 needs { std.sys.Clock } {
+    let ms = getzeny.web_core.now_ms()
+    if ms <= 0i64 { 1i64 } else { ms / 1000i64 }
+}
+
+priv fn spine_error_response(err: getzeny.guard.SpineError) -> getzeny.web_core.HttpResponse {
+    getzeny.web_core.json_response(err.http_status, getzeny.guard.SpineError.to_json(err))
+}
+
+/// Runs one flow transition from form or JSON body fields, binding `actor_id` to `authed_actor`
+/// when invoked from an authenticated HTTP session so callers cannot spoof another user's identity.
+pub fn flow_transition_action_for_actor(
+    cfg: StarterConfig,
+    body: str,
+    authed_actor: Option<str>,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let fields = parse_body_fields(body)
+    let actor = match authed_actor {
+        .Some(id) => id
+        .None => field_str(fields, "actor_id", "usr_starter")
+    }
+    let scope = match try verify_workspace_tenant_scope(cfg.project_id, actor, "member", true) {
+        .Ok(s) => s
+        .Err(err) => return spine_error_response(err)
+    }
+    let req_tenant = field_str(fields, "tenant_id", "")
+    let tenant_check = try assert_workspace_tenant_access(scope, req_tenant)
+    if tenant_check is .Err(err) {
+        return spine_error_response(err)
+    }
+    let req_role = field_str(fields, "actor_role", "").trim()
+    if !req_role.is_empty() && req_role != scope.role {
+        return spine_error_response(make_spine_error(
+            "ROLE_ESCALATION_DENIED",
+            .Auth,
+            403u16,
+            "Cannot assert an elevated workflow role.",
+            "Requested actor_role '${req_role}' does not match verified session role '${scope.role}'.",
+            "Workflow transitions always execute under the caller's verified role.",
+            "Omit actor_role or pass your verified role.",
+        ))
+    }
+    let out = match try execute_flow_transition(
+        cfg,
+        scope,
+        field_str(fields, "blueprint_id", ""),
+        field_str(fields, "instance_id", "flow_demo_1"),
+        field_str(fields, "action", ""),
+        scope.role.clone(),
+        field_str(fields, "note", ""),
+        field_str(fields, "idempotency_key", ""),
+        getzeny.web_core.now_ms(),
+    ) {
+        .Ok(r) => r
+        .Err(err) => return spine_error_response(err)
+    }
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("blueprint_id", out.blueprint_id)
+    w.field_str("instance_id", out.instance_id)
+    w.field_str("state", out.state)
+    w.field_i64("rev", out.rev)
+    w.field_bool("replayed", out.replayed)
+    w.field_u64("event_count", out.event_count)
+    w.field_str("actor_id", scope.actor_id.as_str())
+    w.field_str("badge_html", out.badge_html)
+    w.field_str("timeline_html", out.timeline_html)
+    w.end_object()
+    getzeny.web_core.json_response(200u16, w.finish())
+}
+
+/// Runs one flow transition from form or JSON body fields; stdio MCP calls this as the local operator.
+pub fn flow_transition_action(
+    cfg: StarterConfig,
+    body: str,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    flow_transition_action_for_actor(cfg, body, .None)
+}
+
+/// Builds a money-gated checkout from body fields; HTTP and MCP both call this.
+pub fn checkout_action(
+    cfg: StarterConfig,
+    body: str,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    let fields = parse_body_fields(body)
+    let requested_mode = field_str(fields, "mode", "test")
+    let amount = field_i64(fields, "amount_cents", 1900i64)
+    let decision = match try evaluate_checkout_policy(requested_mode, amount, .None) {
+        .Ok(d) => d
+        .Err(err) => return spine_error_response(err)
+    }
+    let pay_cfg = getzeny.payments.default_payment_config(cfg.project_id)
+    let ck_req = getzeny.payments.CheckoutRequest {
+        project_id: cfg.project_id.clone(),
+        customer_ref: field_str(fields, "customer_ref", "cust_starter_demo"),
+        plan_code: field_str(fields, "plan_code", "pro_monthly"),
+        billing_mode: field_str(fields, "billing_mode", "subscription"),
+        amount_cents: decision.amount_cents,
+        currency: field_str(fields, "currency", "USD"),
+        success_url: field_str(fields, "success_url", "http://127.0.0.1:8080/billing/success"),
+        cancel_url: field_str(fields, "cancel_url", "http://127.0.0.1:8080/billing/cancel"),
+        nonce: field_str(fields, "nonce", ""),
+    }
+    let manifest = getzeny.payments.build_checkout_manifest(pay_cfg, ck_req)
+    if !manifest.ok {
+        return getzeny.web_core.error_response(400u16, "${manifest.error_code}: ${manifest.error_message}")
+    }
+    let out_body = match getzeny.payments.execute_stripe_checkout(pay_cfg, ck_req, true) {
+        .Ok(r) => r.body
+        .Err(e) => return getzeny.web_core.error_response(400u16, e)
+    }
+    let w = std.json.Writer.with_capacity(manifest.payload_json.len() + out_body.len() + 256u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("mode", manifest.mode)
+    w.field_bool("money_gated", manifest.money_gated)
+    w.field_bool("dry_run", decision.dry_run)
+    w.field_str("session_id", manifest.session_id)
+    w.field_str("idempotency_key", manifest.idempotency_key)
+    w.field_i64("amount_cents", manifest.amount_cents)
+    w.field_str("currency", manifest.currency)
+    try { w.field_raw("outbound_preview", out_body)? } catch { std.json.Bad { .. } => w.field_str("outbound_preview", out_body) }
+    w.end_object()
+    getzeny.web_core.json_response(200u16, w.finish())
+}

@@ -1,0 +1,572 @@
+namespace getzeny.connectors
+
+// ---------------------------------------------------------------------------
+// Unit, Attack & Performance Tests for Public-Only TLS Fence, Bareweb & Webcrawl
+// ---------------------------------------------------------------------------
+
+test "public TLS fence allows public docs and marketing HTTPS URLs" {
+    let allowed: [str] = [
+        "https://docs.blood-lang.org/guide/getting-started",
+        "https://getzeny.com/pricing?plan=pro&lang=en",
+        "https://example.org/blog/payload-optimization",
+        "https://news.ycombinator.com/item?id=42",
+    ]
+    for u in allowed {
+        let chk = evaluate_public_tls_fence(u, [("Accept", "text/html")], false)
+        assert chk.outcome == .AllowPublic
+        assert !chk.normalized_host.is_empty()
+    }
+}
+
+test "public TLS fence blocks SSRF, auth context, sensitive headers, paths, queries, and processors" {
+    // SSRF and unsafe schemes -> BlockedUnsafeUrl
+    let ssrf_urls: [str] = [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1/public",
+        "https://[::1]/public",
+        "file:///etc/passwd",
+        "http://example.com/docs",
+        "https://user:pass@example.com/docs",
+    ]
+    for u in ssrf_urls {
+        let chk = evaluate_public_tls_fence(u, [], false)
+        assert chk.outcome == .BlockedUnsafeUrl
+    }
+
+    // Auth context -> BlockedAuthOrPrivate
+    let auth_ctx = evaluate_public_tls_fence("https://docs.example.com/guide", [], true)
+    assert auth_ctx.outcome == .BlockedAuthOrPrivate
+    assert auth_ctx.normalized_host == "docs.example.com"
+
+    // Sensitive headers -> BlockedAuthOrPrivate
+    let bad_headers: [(str, str)] = [
+        ("Authorization", "Bearer tok_123"),
+        ("Cookie", "sid=abc"),
+        ("Proxy-Authorization", "Basic abc"),
+        ("X-Api-Key", "k_123"),
+        ("X-Custom-Token", "t_123"),
+        ("X-Client-Secret", "s_123"),
+        ("X-Session-Id", "sess_123"),
+    ]
+    for h in bad_headers {
+        let chk = evaluate_public_tls_fence("https://docs.example.com/guide", [(h.0.clone(), h.1.clone())], false)
+        assert chk.outcome == .BlockedAuthOrPrivate
+    }
+
+    // Sensitive paths, queries, and payment/identity processor hosts -> BlockedAuthOrPrivate
+    let private_urls: [str] = [
+        "https://example.com/login",
+        "https://example.com/v1/signin?next=/home",
+        "https://example.com/oauth/authorize",
+        "https://example.com/auth/callback",
+        "https://example.com/checkout/session",
+        "https://example.com/billing/portal",
+        "https://example.com/payment/confirm",
+        "https://example.com/pay/now",
+        "https://example.com/admin/users",
+        "https://example.com/account/profile",
+        "https://example.com/webhook/stripe",
+        "https://example.com/docs?token=secret123",
+        "https://example.com/docs?code=oauth999",
+        "https://example.com/docs?session=abc",
+        "https://example.com/docs?api_key=xyz",
+        "https://checkout.stripe.com/c/pay/cs_test_1",
+        "https://api.stripe.com/v1/charges",
+        "https://billing.stripe.com/p/login/1",
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+    ]
+    for u in private_urls {
+        let chk = evaluate_public_tls_fence(u, [], false)
+        assert chk.outcome == .BlockedAuthOrPrivate
+    }
+}
+
+test "bareweb argv builder supports Privacy/Compat profiles, all dump formats, screenshots, and actions" {
+    let req = BrowseRequest {
+        url: "https://docs.blood-lang.org/reference",
+        tier: .AutoEscalate,
+        profile: .Privacy,
+        dump: .Markdown,
+        viewport_w: 1440u32,
+        viewport_h: 900u32,
+        screenshot_path: "/tmp/bareweb_shot.png",
+        timeout_ms: 12_000u64,
+        actions: [.Click("btn_accept"), .Fill("search_input", "blood"), .Submit("search_form")],
+        headers: [("Accept-Language", "en-US")],
+    }
+    let .Ok(argv) = build_bareweb_args(req) else { assert false; return }
+    assert argv[0u64] == "--profile" && argv[1u64] == "privacy"
+    assert argv[2u64] == "--dump" && argv[3u64] == "markdown"
+    assert argv[4u64] == "--viewport" && argv[5u64] == "1440x900"
+    assert argv[6u64] == "--timeout-ms" && argv[7u64] == "12000"
+    assert argv[8u64] == "--screenshot" && argv[9u64] == "/tmp/bareweb_shot.png"
+    assert argv[argv.len() - 2u64] == "--"
+    assert argv[argv.len() - 1u64] == "https://docs.blood-lang.org/reference"
+
+    // Compat profile + Agent, Links, Json dumps
+    let req_agent = BrowseRequest { url: "https://example.com/", profile: .Compat, dump: .Agent }
+    assert build_bareweb_args(req_agent) is .Ok(a1) && a1[1u64] == "compat" && a1[3u64] == "agent"
+
+    let req_links = BrowseRequest { url: "https://example.com/", profile: .Privacy, dump: .Links }
+    assert build_bareweb_args(req_links) is .Ok(a2) && a2[3u64] == "links"
+
+    let req_json = BrowseRequest { url: "https://example.com/", profile: .Compat, dump: .Json }
+    assert build_bareweb_args(req_json) is .Ok(a3) && a3[3u64] == "json"
+
+    // Out-of-bounds viewport and timeout rejected
+    assert build_bareweb_args(BrowseRequest { url: "https://example.com/", viewport_w: 100u32 }).is_err()
+    assert build_bareweb_args(BrowseRequest { url: "https://example.com/", viewport_h: 5000u32 }).is_err()
+    assert build_bareweb_args(BrowseRequest { url: "https://example.com/", timeout_ms: 100u64 }).is_err()
+    assert build_bareweb_args(BrowseRequest { url: "https://example.com/", timeout_ms: 999_999u64 }).is_err()
+}
+
+test "bareweb dry-run preview redacts Fill values and secrets and honors CircuitBreaker" {
+    provide { std.sys.Host } {
+        let p_sk = "sk_"
+        let secret_val = "${p_sk}test_never_leak_777"
+        let req = BrowseRequest {
+            url: "https://docs.example.com/search",
+            tier: .AutoEscalate,
+            profile: .Privacy,
+            dump: .Agent,
+            actions: [.Fill("q_input", secret_val.clone()), .Submit("q_form")],
+            headers: [("X-Note", "Bearer ${secret_val} ops@example.com")],
+            dry_run: true,
+        }
+        let res = execute_browse(req)
+        assert res.ok
+        assert res.dry_run
+        assert res.selected_tier == .Tier1Bareweb
+        assert res.status_code == 200u16
+        assert res.output.contains("\"value\":\"[REDACTED]\"")
+        assert res.output.contains("[REDACTED_EMAIL]")
+        assert !res.output.contains("never_leak_777")
+        assert !res.output.contains("ops@example.com")
+
+        // Auth-blocked request escalates AutoEscalate tier cleanly and stays fail-closed
+        let auth_req = BrowseRequest {
+            url: "https://docs.example.com/dashboard",
+            tier: .AutoEscalate,
+            headers: [("Authorization", "Bearer ${secret_val}")],
+            dry_run: true,
+        }
+        let auth_res = execute_browse(auth_req)
+        assert !auth_res.ok
+        assert auth_res.selected_tier == .Tier2Chromium
+        assert !auth_res.error.contains("never_leak_777")
+        assert !auth_res.output.contains("never_leak_777")
+
+        // SPA hashbang auto-escalates to Tier2Chromium
+        let spa_res = execute_browse(BrowseRequest {
+            url: "https://app.example.com/#!/workspace",
+            tier: .AutoEscalate,
+            dry_run: true,
+        })
+        assert spa_res.ok
+        assert spa_res.selected_tier == .Tier2Chromium
+
+        // Circuit breaker blocks open host
+        let cb = new_circuit_breaker(1u64, 30_000i64)
+        record_failure(mut cb, "docs.example.com", 10_000i64)
+        let blocked = execute_browse_with_breaker(mut cb, req, 12_000i64)
+        assert !blocked.ok
+        assert blocked.status_code == 503u16
+        assert blocked.error.contains("circuit breaker open")
+
+        // Doctor runs safely without crashing and JSON encodes cleanly
+        let doc = web_bridge_doctor()
+        assert doc.bareweb_ok == !doc.bareweb_path.is_empty()
+        assert doc.webcrawl_ok == !doc.webcrawl_path.is_empty()
+        let doc_json = std.json.encode(doc)
+        assert doc_json.contains("bareweb_ok") && doc_json.contains("webcrawl_ok")
+
+        // Live-mode Tier2Chromium request reports clean escalation without spawning
+        let t2_live = execute_browse(BrowseRequest {
+            url: "https://docs.example.com/spa",
+            tier: .Tier2Chromium,
+            dry_run: false,
+        })
+        assert !t2_live.ok && t2_live.selected_tier == .Tier2Chromium
+        assert t2_live.error.contains("Tier-2 Chromium")
+
+        // If bareweb is absent on host, AutoEscalate live mode escalates to Tier2Chromium
+        if !doc.bareweb_ok {
+            let missing_live = execute_browse(BrowseRequest {
+                url: "https://docs.example.com/page",
+                tier: .AutoEscalate,
+                dry_run: false,
+            })
+            assert !missing_live.ok && missing_live.selected_tier == .Tier2Chromium
+        }
+    }
+}
+
+test "webcrawl modes, argv construction, DoS caps, allowed_hosts, and CircuitBreaker" {
+    provide { std.sys.Host } {
+        let scrape = CrawlRequest {
+            mode: .Scrape,
+            seed_url: "https://docs.blood-lang.org/tour",
+            max_depth: 0u32,
+            max_pages: 1u32,
+            concurrency: 2u32,
+            timeout_ms: 10_000u64,
+            respect_robots: true,
+            same_origin_only: true,
+            allowed_hosts: ["docs.blood-lang.org", "blood-lang.org"],
+            dry_run: true,
+        }
+        let .Ok(av) = build_webcrawl_args(scrape) else { assert false; return }
+        assert av[0u64] == "scrape"
+        assert av[av.len() - 3u64] == "--public-tls-only"
+        assert av[av.len() - 2u64] == "--"
+        assert av[av.len() - 1u64] == "https://docs.blood-lang.org/tour"
+
+        let map_res = execute_webcrawl(CrawlRequest { mode: .Map, seed_url: "https://docs.blood-lang.org/", dry_run: true })
+        assert map_res.ok && map_res.mode == .Map && map_res.seed_host == "docs.blood-lang.org"
+        assert map_res.output.contains("\"mode\":\"map\"")
+
+        let crawl_res = execute_webcrawl(CrawlRequest { mode: .Crawl, seed_url: "https://docs.blood-lang.org/", dry_run: true })
+        assert crawl_res.ok && crawl_res.mode == .Crawl
+        assert crawl_res.argv_preview[0u64] == "crawl"
+
+        // Hard DoS caps enforced fail-closed
+        assert build_webcrawl_args(CrawlRequest { seed_url: "https://example.com/", max_depth: 11u32 }).is_err()
+        assert build_webcrawl_args(CrawlRequest { seed_url: "https://example.com/", max_pages: 0u32 }).is_err()
+        assert build_webcrawl_args(CrawlRequest { seed_url: "https://example.com/", max_pages: 501u32 }).is_err()
+        assert build_webcrawl_args(CrawlRequest { seed_url: "https://example.com/", concurrency: 0u32 }).is_err()
+        assert build_webcrawl_args(CrawlRequest { seed_url: "https://example.com/", concurrency: 17u32 }).is_err()
+        assert build_webcrawl_args(CrawlRequest { seed_url: "https://example.com/", timeout_ms: 499u64 }).is_err()
+        assert build_webcrawl_args(CrawlRequest { seed_url: "https://example.com/", timeout_ms: 120_001u64 }).is_err()
+
+        // Private/metadata/auth allowed_hosts rejected
+        let bad_hosts: [str] = [
+            "localhost",
+            "169.254.169.254",
+            "10.0.0.1",
+            "127.0.0.1",
+            "metadata.google.internal",
+            "checkout.stripe.com",
+            "bad/path.example.com",
+            "singlelabel",
+        ]
+        for h in bad_hosts {
+            let r = build_webcrawl_args(CrawlRequest {
+                seed_url: "https://example.com/",
+                allowed_hosts: [h.clone()],
+            })
+            assert r.is_err()
+        }
+
+        // Circuit breaker blocks open host on webcrawl
+        let cb = new_circuit_breaker(1u64, 30_000i64)
+        record_failure(mut cb, "docs.blood-lang.org", 5_000i64)
+        let blocked = execute_webcrawl_with_breaker(mut cb, scrape, 6_000i64)
+        assert !blocked.ok
+        assert blocked.error.contains("circuit breaker open")
+    }
+}
+
+test "attack: blocks leading-dash refs/paths, screenshot traversal, CRLF headers, and shell metachars in URLs" {
+    // Leading-dash and invalid ref IDs rejected
+    assert build_bareweb_args(BrowseRequest { url: "https://example.com/", actions: [.Click("--exec")] }).is_err()
+    assert build_bareweb_args(BrowseRequest { url: "https://example.com/", actions: [.Submit("-bad")] }).is_err()
+    assert build_bareweb_args(BrowseRequest { url: "https://example.com/", actions: [.Fill("id;rm", "x")] }).is_err()
+    assert build_bareweb_args(BrowseRequest { url: "https://example.com/", actions: [.Fill("", "x")] }).is_err()
+
+    // Screenshot path traversal, leading dash, backslash, control bytes rejected
+    let bad_shots: [str] = [
+        "../etc/passwd",
+        "/tmp/../etc/shadow",
+        "-o/tmp/evil.png",
+        "/tmp/bad\\shot.png",
+        "/tmp/bad\nshot.png",
+    ]
+    for p in bad_shots {
+        assert build_bareweb_args(BrowseRequest { url: "https://example.com/", screenshot_path: p.clone() }).is_err()
+    }
+
+    // Header CRLF injection rejected
+    assert build_bareweb_args(BrowseRequest {
+        url: "https://example.com/",
+        headers: [("X-Custom", "ok\r\nEvil: 1")],
+    }).is_err()
+
+    // Shell metachars in URLs rejected fail-closed
+    let shell_urls: [str] = [
+        "https://example.com/$(whoami)",
+        "https://example.com/;id",
+        "https://example.com/|cat",
+        "https://example.com/`id`",
+        "https://example.com/'evil'",
+        "https://example.com/<script>",
+    ]
+    for u in shell_urls {
+        assert evaluate_public_tls_fence(u, [], false).outcome == .BlockedUnsafeUrl
+        assert build_bareweb_args(BrowseRequest { url: u.clone() }).is_err()
+        assert build_webcrawl_args(CrawlRequest { seed_url: u.clone() }).is_err()
+    }
+}
+
+test "attack: public TLS fence blocks percent-encoded paths/queries, sensitive subdomains, and auth headers" {
+    // Percent-encoded sensitive path & query bypasses must fail closed
+    assert evaluate_public_tls_fence("https://docs.example.com/%6cogin", [], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://docs.example.com/o%61uth/callback", [], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://docs.example.com/%61dmin/users", [], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://docs.example.com/page?%74oken=abc", [], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://docs.example.com/page?%63ode=xyz", [], false).outcome == .BlockedAuthOrPrivate
+
+    // Sensitive subdomains & payment/identity provider families must fail closed
+    assert evaluate_public_tls_fence("https://dashboard.stripe.com/payments", [], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://tenant.auth0.com/docs", [], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://corp.okta.com/home", [], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://auth.example.com/docs", [], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://billing.example.com/plans", [], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://sso.example.com/status", [], false).outcome == .BlockedAuthOrPrivate
+
+    // Broadened sensitive headers (Set-Cookie, X-Auth-User, X-Goog-Api-Key) must fail closed
+    assert evaluate_public_tls_fence("https://docs.example.com/", [("Set-Cookie", "sid=1")], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://docs.example.com/", [("X-Auth-User", "root")], false).outcome == .BlockedAuthOrPrivate
+    assert evaluate_public_tls_fence("https://docs.example.com/", [("X-Goog-Api-Key", "abc")], false).outcome == .BlockedAuthOrPrivate
+}
+
+test "attack: bareweb Fill action rejects CRLF newline injection" {
+    let lf_req = BrowseRequest {
+        url: "https://docs.example.com/search",
+        actions: [.Fill("q", "hello\n--evil-flag")],
+    }
+    assert build_bareweb_args(lf_req).is_err()
+
+    let cr_req = BrowseRequest {
+        url: "https://docs.example.com/search",
+        actions: [.Fill("q", "hello\rworld")],
+    }
+    assert build_bareweb_args(cr_req).is_err()
+}
+
+test "fenced Tier-1 bareweb pipeline: HTML preparation, offline args, multi-batch, and escalation" {
+    provide { std.sys.Host } {
+        // 1. HTML preparation injects <base href> and strips remote <img src> for screenshots
+        let raw_html = "<html><head><title>Docs</title></head><body><img src=\"https://tracker.evil.example/px.gif\"><img src=\"data:image/png;base64,AA==\"></body></html>"
+        let dump_html = prepare_fenced_browse_html(raw_html, "https://docs.blood-lang.org/guide/", false)
+        assert dump_html.contains("<base href=\"https://docs.blood-lang.org/guide/\">")
+        assert dump_html.contains("tracker.evil.example")
+
+        let shot_html = prepare_fenced_browse_html(raw_html, "https://docs.blood-lang.org/guide/", true)
+        assert shot_html.contains("<base href=\"https://docs.blood-lang.org/guide/\">")
+        assert shot_html.contains("data-fenced-src=\"https://tracker.evil.example/px.gif\"")
+        assert !shot_html.contains(" src=\"https://tracker.evil.example/px.gif\"")
+        assert shot_html.contains("src=\"data:image/png;base64,AA==\"")
+
+        // 2. Offline fenced bareweb args force --no-js and --no-css on validated file:// snapshot
+        let req = BrowseRequest {
+            url: "https://docs.blood-lang.org/guide/",
+            profile: .Privacy,
+            dump: .Markdown,
+            viewport_w: 1280u32,
+            viewport_h: 800u32,
+            timeout_ms: 5_000u64,
+        }
+        let .Ok(fenced_args) = build_fenced_bareweb_args("file:///tmp/bk-t1-snap-0123456789abcdef.html", req) else {
+            assert false
+            return
+        }
+        let has_no_js = false
+        let has_no_css = false
+        for a in fenced_args {
+            if a == "--no-js" { has_no_js = true }
+            if a == "--no-css" { has_no_css = true }
+        }
+        assert has_no_js && has_no_css
+        assert fenced_args[fenced_args.len() - 1u64] == "file:///tmp/bk-t1-snap-0123456789abcdef.html"
+        assert !fenced_args.contains(req.url)
+
+        // Screenshot fenced args also enforce --no-js --no-css
+        let shot_req = BrowseRequest {
+            url: "https://docs.blood-lang.org/guide/",
+            screenshot_path: "spine-fenced-shot.png",
+        }
+        let .Ok(shot_args) = build_fenced_bareweb_args("file:///tmp/bk-t1-snap-0123456789abcdef.html", shot_req) else {
+            assert false
+            return
+        }
+        let shot_no_js = false
+        let shot_no_css = false
+        for a in shot_args {
+            if a == "--no-js" { shot_no_js = true }
+            if a == "--no-css" { shot_no_css = true }
+        }
+        assert shot_no_js && shot_no_css
+        assert shot_args.contains("--screenshot") && shot_args.contains(shot_req.screenshot_path)
+
+        // 3. Dry-run advertises fenced_pipeline=true
+        let dry = execute_browse(req)
+        assert dry.ok && dry.dry_run && dry.fenced_pipeline
+        assert dry.output.contains("\"fenced_pipeline\":true")
+
+        // 4. Live interactive actions fail closed / escalate to Tier-2 instead of bypassing fence
+        let act_auto = execute_browse(BrowseRequest {
+            url: "https://docs.blood-lang.org/search",
+            tier: .AutoEscalate,
+            actions: [.Click("submit_btn")],
+            dry_run: false,
+        })
+        assert !act_auto.ok && act_auto.selected_tier == .Tier2Chromium && act_auto.fenced_pipeline
+        assert act_auto.error.contains("Tier-2 Chromium")
+
+        let act_t1 = execute_browse(BrowseRequest {
+            url: "https://docs.blood-lang.org/search",
+            tier: .Tier1Bareweb,
+            actions: [.Fill("q", "spine")],
+            dry_run: false,
+        })
+        assert !act_t1.ok && act_t1.selected_tier == .Tier1Bareweb
+
+        // 5. Fenced multi-URL batch dry-run validates every URL and bounds
+        let multi_ok = execute_browse_multi_fenced(
+            ["https://docs.blood-lang.org/tour", "https://example.org/docs"],
+            req,
+            4u32,
+        )
+        assert multi_ok.ok && multi_ok.dry_run && multi_ok.fenced_pipeline
+        assert multi_ok.output.contains("\"batch_size\":2")
+
+        // Empty batch and out-of-bounds jobs fail closed
+        assert !execute_browse_multi_fenced([], req, 2u32).ok
+        assert !execute_browse_multi_fenced(["https://example.org/"], req, 0u32).ok
+        assert !execute_browse_multi_fenced(["https://example.org/"], req, 65u32).ok
+    }
+}
+
+test "attack: fenced Tier-1 pipeline rejects remote/traversal snapshot URLs, bloodkit auth/pay surfaces, and mixed unsafe batches" {
+    provide { std.sys.Host } {
+        let req = BrowseRequest { url: "https://docs.blood-lang.org/guide/" }
+
+        // Direct remote http(s):// or traversal file:// snapshot URLs MUST be rejected by build_fenced_bareweb_args
+        assert build_fenced_bareweb_args("https://example.org/", req).is_err()
+        assert build_fenced_bareweb_args("http://127.0.0.1/", req).is_err()
+        assert build_fenced_bareweb_args("file:///etc/passwd", req).is_err()
+        assert build_fenced_bareweb_args("file:///tmp/../etc/passwd", req).is_err()
+        assert build_fenced_bareweb_args("javascript:alert(1)", req).is_err()
+
+        // Extra bloodkit.browser Tier-1 auth/payment surfaces blocked fail-closed by evaluate_public_tls_fence
+        let extra_blocked: [str] = [
+            "https://example.org/dashboard",
+            "https://example.org/settings/profile",
+            "https://example.org/vault/items",
+            "https://example.org/invoices/2026",
+            "https://example.org/internal/metrics",
+            "https://example.org/signup",
+        ]
+        for u in extra_blocked {
+            assert evaluate_public_tls_fence(u, [], false).outcome == .BlockedAuthOrPrivate
+        }
+
+        // Mixed multi-URL batch containing ONE private/auth URL fails closed for entire batch
+        let mixed_ssrf = execute_browse_multi_fenced(
+            ["https://docs.blood-lang.org/tour", "https://169.254.169.254/latest/meta-data/"],
+            req,
+            2u32,
+        )
+        assert !mixed_ssrf.ok
+
+        let mixed_auth = execute_browse_multi_fenced(
+            ["https://docs.blood-lang.org/tour", "https://example.org/vault/keys"],
+            BrowseRequest { url: "https://docs.blood-lang.org/tour", tier: .AutoEscalate },
+            2u32,
+        )
+        assert !mixed_auth.ok && mixed_auth.selected_tier == .Tier2Chromium
+    }
+}
+
+test "perf: 10000 calls to public TLS fence + bareweb args + webcrawl args" {
+    provide { std.sys.Host } {
+        let browse_req = BrowseRequest {
+            url: "https://docs.blood-lang.org/guide/getting-started",
+            profile: .Privacy,
+            dump: .Markdown,
+            actions: [.Click("nav_next")],
+            headers: [("Accept", "text/html")],
+        }
+        let crawl_req = CrawlRequest {
+            mode: .Crawl,
+            seed_url: "https://docs.blood-lang.org/guide",
+            max_depth: 2u32,
+            max_pages: 50u32,
+            concurrency: 4u32,
+            allowed_hosts: ["docs.blood-lang.org"],
+        }
+        let iters = 10_000u64
+        let t0 = std.sys.Clock.now()
+        let i: u64 = 0u64
+        let ok_cnt: u64 = 0u64
+        while i < iters {
+            let f = evaluate_public_tls_fence(browse_req.url, browse_req.headers.view_of(), false)
+            let b = build_bareweb_args(browse_req)
+            let c = build_webcrawl_args(crawl_req)
+            if f.outcome == .AllowPublic && b.is_ok() && c.is_ok() {
+                ok_cnt += 1u64
+            }
+            i += 1u64
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert ok_cnt == iters
+        let ns_per_op = elapsed_ns / iters
+        let elapsed_ms = elapsed_ns / 1_000_000u64
+        std.sys.Stdio.eprintln("BENCH_WEB_BRIDGE iters=${iters} total_ms=${elapsed_ms} ns_per_triple=${ns_per_op}")
+    }
+}
+
+test "Tier-1 retains fragment, padded host and encoded URL protections" {
+    for url in ["https://example.org/#access_token=x", "https://example.org/?a=b#%63ode=x",
+                "https://example.org/%76ault", "https://example.org/?%70assword=x"] {
+        assert evaluate_public_tls_fence(url, [], false).outcome == .BlockedAuthOrPrivate
+    }
+    assert evaluate_public_tls_fence("https://docs.01.example.org/", [], false).outcome == .BlockedUnsafeUrl
+    assert evaluate_public_tls_fence("https://example.org/help%20page", [], false).outcome == .AllowPublic
+}
+
+test "Tier-1 respects HTTPS only and never follows an unchecked redirect" {
+    let cfg = wb_to_bk_bareweb_config(BrowseRequest { url: "https://example.org/" })
+    assert cfg.max_redirects == 0u64
+    assert !cfg.allow_loopback && cfg.no_css && cfg.js is .ForceOff
+}
+
+test "fenced batch cannot silently downgrade the tier or drop screenshot, header or action options" {
+    provide { std.sys.Host } {
+        let u = "https://example.org/"
+        let urls: [str] = [u.clone()]
+        let t2 = execute_browse_multi_fenced(urls, BrowseRequest { url: u.clone(), tier: .Tier2Chromium }, 1u32)
+        assert !t2.ok && t2.selected_tier == .Tier2Chromium
+        let spa = execute_browse_multi_fenced([u.clone(), "https://example.org/#!/docs"], BrowseRequest { url: u.clone() }, 1u32)
+        assert !spa.ok && spa.selected_tier == .Tier2Chromium
+        assert !execute_browse_multi_fenced(urls, BrowseRequest { url: u.clone(), screenshot_path: "/tmp/example.png" }, 1u32).ok
+        assert !execute_browse_multi_fenced(urls, BrowseRequest { url: u.clone(), headers: [("Accept", "text/html")] }, 1u32).ok
+        assert !execute_browse_multi_fenced(urls, BrowseRequest { url: u.clone(), actions: [.Click("open")] }, 1u32).ok
+        assert build_fenced_bareweb_args("file:///tmp/%2e%2e/example.html", BrowseRequest { url: u.clone() }).is_err()
+    }
+}
+
+test "fenced renderer success cannot turn HTTP errors or unknown batch status into 200" {
+    let req = BrowseRequest { url: "https://example.org/", dry_run: false }
+    let missing = bloodkit.browser.BarewebRunResult { ok: true, http_status: 404u16 }
+    let res = wb_finish_bk_run(req, move missing)
+    assert !res.ok && res.status_code == 404u16
+    let batch = bloodkit.browser.BarewebRunResult { ok: true }
+    assert wb_finish_bk_run(req, move batch).status_code == 0u16
+}
+
+test "dry_run browse and webcrawl with breaker do not wedge half_open state after cooldown" {
+    provide { std.sys.Host } {
+        let cb = new_circuit_breaker(1u64, 5_000i64)
+        record_failure(mut cb, "docs.example.com", 1_000i64)
+        let b_res = execute_browse_with_breaker(mut cb, BrowseRequest { url: "https://docs.example.com/guide", dry_run: true }, 7_000i64)
+        assert b_res.ok && b_res.dry_run
+        assert !cb.hosts[0u64].half_open_in_flight
+
+        let c_res = execute_webcrawl_with_breaker(mut cb, CrawlRequest { seed_url: "https://docs.example.com/guide", dry_run: true }, 7_000i64)
+        assert c_res.ok && c_res.dry_run
+        assert !cb.hosts[0u64].half_open_in_flight
+        assert can_attempt(mut cb, "docs.example.com", 7_001i64)
+    }
+}

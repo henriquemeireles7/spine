@@ -1,0 +1,797 @@
+namespace getzeny.jobs
+
+priv fn query_job_by_id(
+    mut db: bsqlite.Database,
+    project_id: str,
+    job_id: str,
+) -> Option<JobRecord> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(project_id),
+        getzeny.web_core.sql_text(job_id),
+    ]
+    let sql = "SELECT ${JOB_SELECT_COLS} FROM spine_jobs WHERE project_id = ? AND job_id = ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        if !rs.rows.is_empty() {
+            return .Some(decode_job_row(rs.rows[0u64]))
+        }
+    }
+    .None
+}
+
+priv fn query_job_by_idem(
+    mut db: bsqlite.Database,
+    project_id: str,
+    idem_key: str,
+) -> Option<JobRecord> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(project_id),
+        getzeny.web_core.sql_text(idem_key),
+    ]
+    let sql = "SELECT ${JOB_SELECT_COLS} FROM spine_jobs WHERE project_id = ? AND idempotency_key = ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        if !rs.rows.is_empty() {
+            return .Some(decode_job_row(rs.rows[0u64]))
+        }
+    }
+    .None
+}
+
+pub fn get_job(
+    mut db: bsqlite.Database,
+    project_id: str,
+    job_id: str,
+) -> Option<JobRecord> needs { std.sys.Fs } {
+    let tenant = match getzeny.web_core.require_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    query_job_by_id(mut db, tenant, job_id.trim())
+}
+
+priv const SQL_INSERT_JOB_IGNORE: str = "INSERT OR IGNORE INTO spine_jobs (project_id, job_id, queue, kind, payload_json, idempotency_key, state, priority, progress_pct, progress_msg, attempts, max_attempts, run_after_ms, lease_owner, lease_until_ms, result_json, last_error, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, '', 0, ?, ?, '', 0, '', '', ?, ?)"
+
+priv const SQL_INSERT_JOB_STRICT: str = "INSERT INTO spine_jobs (project_id, job_id, queue, kind, payload_json, idempotency_key, state, priority, progress_pct, progress_msg, attempts, max_attempts, run_after_ms, lease_owner, lease_until_ms, result_json, last_error, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, '', 0, ?, ?, '', 0, '', '', ?, ?)"
+
+priv fn query_random_hex(mut db: bsqlite.Database) -> str needs { std.sys.Fs } {
+    let qres = try db.query("SELECT lower(hex(randomblob(8)))")
+    if qres is .Ok(rs) {
+        if !rs.rows.is_empty() {
+            let h = getzeny.web_core.row_str(rs.rows[0u64], 0u64)
+            if !h.is_empty() {
+                return h
+            }
+        }
+    }
+    let fallback = db.last_insert_rowid().to_u64().wrapping_add(1u64)
+    format_prefixed_u64_hex("", fallback)
+}
+
+priv fn next_auto_job_id(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    kind: str,
+    now_ms: i64,
+) -> str needs { std.sys.Fs } {
+    let rand_hex = query_random_hex(mut db)
+    let tag = fast_tag_hex("${tenant}|${queue}|${kind}|${now_ms}|${rand_hex}")
+    "job_${rand_hex}_${tag}"
+}
+
+priv fn validate_enqueue(req: EnqueueRequest, now_ms: i64) -> Result<(str, str, str), str> {
+    let tenant = match getzeny.web_core.require_tenant(req.project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let queue = req.queue.trim()
+    if !is_safe_label(queue, 64u64) {
+        return .Err("Invalid queue name")
+    }
+    let kind = req.kind.trim()
+    if !is_safe_label(kind, 128u64) {
+        return .Err("Invalid job kind")
+    }
+    if now_ms < 0i64 {
+        return .Err("Timestamp must be non-negative")
+    }
+    .Ok((tenant, queue, kind))
+}
+
+priv fn normalize_max_attempts(raw: i64) -> i64 {
+    if raw <= 0i64 { return DEFAULT_MAX_ATTEMPTS }
+    if raw > MAX_ATTEMPTS_LIMIT { return MAX_ATTEMPTS_LIMIT }
+    raw
+}
+
+priv fn insert_job_row(mut db: bsqlite.Database, job: JobRecord, ignore_conflict: bool) -> Result<i64, str> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(job.project_id),
+        getzeny.web_core.sql_text(job.job_id),
+        getzeny.web_core.sql_text(job.queue),
+        getzeny.web_core.sql_text(job.kind),
+        getzeny.web_core.sql_text(job.payload_json),
+        getzeny.web_core.sql_text(job.idempotency_key),
+        getzeny.web_core.sql_int(job.priority),
+        getzeny.web_core.sql_int(job.max_attempts),
+        getzeny.web_core.sql_int(job.run_after_ms),
+        getzeny.web_core.sql_int(job.created_ms),
+        getzeny.web_core.sql_int(job.updated_ms),
+    ]
+    let sql = if ignore_conflict { SQL_INSERT_JOB_IGNORE } else { SQL_INSERT_JOB_STRICT }
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(n) => .Ok(n)
+        .Err(_) => .Err("Failed to insert job record")
+    }
+}
+
+priv fn resolve_enqueue_conflict(
+    mut db: bsqlite.Database,
+    move rec: JobRecord,
+    has_idem: bool,
+    is_auto_id: bool,
+) -> Result<JobRecord, str> needs { std.sys.Fs } {
+    if has_idem {
+        if query_job_by_idem(mut db, rec.project_id, rec.idempotency_key) is .Some(existing) {
+            return .Ok(existing)
+        }
+    }
+    if !is_auto_id {
+        return .Err("Failed to insert job record")
+    }
+    rec.job_id = next_auto_job_id(mut db, rec.project_id, rec.queue, rec.kind, rec.created_ms)
+    let retry_changed = insert_job_row(mut db, rec, has_idem)?
+    if retry_changed > 0i64 {
+        return .Ok(rec)
+    }
+    if has_idem {
+        if query_job_by_idem(mut db, rec.project_id, rec.idempotency_key) is .Some(existing) {
+            return .Ok(existing)
+        }
+    }
+    .Err("Failed to insert job record")
+}
+
+priv struct ValidatedEnqueue {
+    rec: JobRecord
+    has_idem: bool
+    is_auto_id: bool
+}
+
+priv fn build_validated_enqueue(
+    req: EnqueueRequest,
+    now_ms: i64,
+    seq_salt: u64,
+    batch_salt: str,
+) -> Result<ValidatedEnqueue, str> {
+    let checked = match validate_enqueue(req, now_ms) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let tenant = checked.0
+    let queue = checked.1
+    let kind = checked.2
+    let idem = req.idempotency_key.trim()
+    let raw_id = req.job_id.trim()
+    let is_auto_id = raw_id.is_empty()
+    let payload = if req.payload_json.trim().is_empty() { "{}" } else { req.payload_json.clone() }
+    let job_id = if is_auto_id {
+        make_auto_job_id_salted(tenant, queue, kind, now_ms, req.priority, payload, seq_salt, batch_salt)
+    } else if is_safe_label(raw_id, 128u64) {
+        raw_id
+    } else {
+        return .Err("Invalid job_id")
+    }
+    let run_after = if req.run_after_ms > 0i64 { req.run_after_ms } else { now_ms }
+    let rec = JobRecord {
+        project_id: tenant,
+        job_id: job_id,
+        queue: queue,
+        kind: kind,
+        payload_json: payload,
+        idempotency_key: idem.clone(),
+        state: "queued",
+        priority: req.priority,
+        progress_pct: 0i64,
+        progress_msg: "",
+        attempts: 0i64,
+        max_attempts: normalize_max_attempts(req.max_attempts),
+        run_after_ms: run_after,
+        lease_owner: "",
+        lease_until_ms: 0i64,
+        result_json: "",
+        last_error: "",
+        created_ms: now_ms,
+        updated_ms: now_ms,
+    }
+    .Ok(ValidatedEnqueue { rec: rec, has_idem: !idem.is_empty(), is_auto_id: is_auto_id })
+}
+
+priv fn enqueue_job_ex(
+    mut db: bsqlite.Database,
+    req: EnqueueRequest,
+    now_ms: i64,
+) -> Result<(JobRecord, bool), str> needs { std.sys.Fs } {
+    let last_rowid = db.last_insert_rowid().to_u64()
+    let item = build_validated_enqueue(req, now_ms, last_rowid, "")?
+    let changed = insert_job_row(mut db, item.rec, item.has_idem || item.is_auto_id)?
+    if changed == 0i64 {
+        let existing = resolve_enqueue_conflict(mut db, move item.rec, item.has_idem, item.is_auto_id)?
+        return .Ok((existing, false))
+    }
+    .Ok((item.rec, true))
+}
+
+pub fn enqueue_job(
+    mut db: bsqlite.Database,
+    req: EnqueueRequest,
+    now_ms: i64,
+) -> Result<JobRecord, str> needs { std.sys.Fs } {
+    let pair = enqueue_job_ex(mut db, req, now_ms)?
+    .Ok(pair.0)
+}
+
+priv fn expire_exhausted_leases(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_int(now_ms),
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(queue),
+        getzeny.web_core.sql_int(now_ms),
+    ]
+    let sql = "UPDATE spine_jobs SET state = 'dead', lease_owner = '', lease_until_ms = 0, last_error = 'lease expired after max_attempts', updated_ms = ? WHERE project_id = ? AND queue = ? AND state = 'running' AND lease_until_ms <= ? AND attempts >= max_attempts"
+    let _ = try db.exec_params(sql, params)
+}
+
+priv fn has_expired_running_lease(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(queue),
+        getzeny.web_core.sql_int(now_ms),
+    ]
+    let sql = "SELECT 1 FROM spine_jobs WHERE project_id = ? AND queue = ? AND state = 'running' AND lease_until_ms <= ? LIMIT 1"
+    match try db.query_params(sql, params) {
+        .Ok(rs) => !rs.rows.is_empty()
+        .Err(_) => false
+    }
+}
+
+/// Priority bands walked by the two-lane lookup before it falls back to the single
+/// filtered query (bounds the walk when every delayed job has its own priority).
+priv const QUEUED_LANE_MAX_BANDS: u64 = 16u64
+
+priv struct ClaimRow {
+    rowid: i64
+    rec: JobRecord
+}
+
+priv fn query_queued_claim_rows(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: Vec<bsqlite.OwnedVal>,
+    mut out: Vec<ClaimRow>,
+) -> bool needs { std.sys.Fs } {
+    match try db.query_params(sql, params) {
+        .Ok(rs) => {
+            for r in rs.rows {
+                out.push(ClaimRow { rowid: getzeny.web_core.row_i64(r, 19u64), rec: decode_job_row(r) })
+            }
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn query_queued_head_rows(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    below_priority: Option<i64>,
+    mut out: Vec<ClaimRow>,
+) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(queue),
+    ]
+    let band = if below_priority is .Some(p) {
+        params.push(getzeny.web_core.sql_int(p))
+        " AND priority < ?"
+    } else {
+        ""
+    }
+    let sql = "SELECT ${JOB_SELECT_COLS}, rowid FROM spine_jobs WHERE project_id = ? AND queue = ? AND state = 'queued'${band} ORDER BY priority DESC, run_after_ms ASC, created_ms ASC, job_id ASC LIMIT 1"
+    query_queued_claim_rows(mut db, sql, params, mut out)
+}
+
+priv fn query_due_band_rows(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    priority: i64,
+    now_ms: i64,
+    limit: u64,
+    mut out: Vec<ClaimRow>,
+) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(queue),
+        getzeny.web_core.sql_int(priority),
+        getzeny.web_core.sql_int(now_ms),
+        getzeny.web_core.sql_int(limit.to_i64()),
+    ]
+    let sql = "SELECT ${JOB_SELECT_COLS}, rowid FROM spine_jobs WHERE project_id = ? AND queue = ? AND state = 'queued' AND priority = ? AND run_after_ms <= ? ORDER BY run_after_ms ASC, created_ms ASC, job_id ASC LIMIT ?"
+    query_queued_claim_rows(mut db, sql, params, mut out)
+}
+
+priv fn query_due_filtered_rows(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    below_priority: Option<i64>,
+    now_ms: i64,
+    limit: u64,
+    mut out: Vec<ClaimRow>,
+) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(queue),
+        getzeny.web_core.sql_int(now_ms),
+    ]
+    let band = if below_priority is .Some(p) {
+        params.push(getzeny.web_core.sql_int(p))
+        " AND priority < ?"
+    } else {
+        ""
+    }
+    params.push(getzeny.web_core.sql_int(limit.to_i64()))
+    let sql = "SELECT ${JOB_SELECT_COLS}, rowid FROM spine_jobs WHERE project_id = ? AND queue = ? AND state = 'queued' AND run_after_ms <= ?${band} ORDER BY priority DESC, run_after_ms ASC, created_ms ASC, job_id ASC LIMIT ?"
+    query_queued_claim_rows(mut db, sql, params, mut out)
+}
+
+priv fn take_due_band_rows(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    move head: ClaimRow,
+    now_ms: i64,
+    limit: u64,
+    mut out: Vec<ClaimRow>,
+) -> bool needs { std.sys.Fs } {
+    if head.rec.run_after_ms > now_ms { return true }
+    let want = limit - out.len()
+    if want == 1u64 {
+        out.push(head)
+        return true
+    }
+    query_due_band_rows(mut db, tenant, queue, head.rec.priority, now_ms, want, mut out)
+}
+
+priv fn find_top_queued_lane_rows(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<ClaimRow> needs { std.sys.Fs } {
+    let out: Vec<ClaimRow> = []
+    let below: Option<i64> = .None
+    let bands: u64 = 0u64
+    while out.len() < limit {
+        if bands >= QUEUED_LANE_MAX_BANDS {
+            let ok = query_due_filtered_rows(mut db, tenant, queue, below, now_ms, limit - out.len(), mut out)
+            return if ok { out } else { [] }
+        }
+        let heads: Vec<ClaimRow> = []
+        if !query_queued_head_rows(mut db, tenant, queue, below, mut heads) { return [] }
+        let head = match try heads.pop() {
+            .Ok(j) => j
+            .Err(_) => return out
+        }
+        below = .Some(head.rec.priority)
+        if !take_due_band_rows(mut db, tenant, queue, move head, now_ms, limit, mut out) { return [] }
+        bands += 1u64
+    }
+    out
+}
+
+priv fn find_top_queued_lane(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<JobRecord> needs { std.sys.Fs } {
+    let rows = find_top_queued_lane_rows(mut db, tenant, queue, now_ms, limit)
+    let out = Vec.with_capacity<JobRecord>(rows.len())
+    for row in rows { out.push(row.rec.clone()) }
+    out
+}
+
+priv fn find_top_queued_job(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    now_ms: i64,
+) -> Option<JobRecord> needs { std.sys.Fs } {
+    let top = find_top_queued_lane(mut db, tenant, queue, now_ms, 1u64)
+    match try top.pop() {
+        .Ok(j) => .Some(j)
+        .Err(_) => .None
+    }
+}
+
+priv fn find_top_reclaimable_job(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    now_ms: i64,
+) -> Option<JobRecord> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(queue),
+        getzeny.web_core.sql_int(now_ms),
+    ]
+    let sql = "SELECT ${JOB_SELECT_COLS} FROM spine_jobs WHERE project_id = ? AND queue = ? AND state = 'running' AND lease_until_ms <= ? AND attempts < max_attempts ORDER BY priority DESC, run_after_ms ASC, created_ms ASC, job_id ASC LIMIT 1"
+    if (try db.query_params(sql, params)) is .Ok(rs) {
+        if !rs.rows.is_empty() {
+            return .Some(decode_job_row(rs.rows[0u64]))
+        }
+    }
+    .None
+}
+
+priv fn job_outranks(a: JobRecord, b: JobRecord) -> bool {
+    if a.priority != b.priority { return a.priority > b.priority }
+    if a.run_after_ms != b.run_after_ms { return a.run_after_ms < b.run_after_ms }
+    if a.created_ms != b.created_ms { return a.created_ms < b.created_ms }
+    a.job_id < b.job_id
+}
+
+priv fn mark_job_claimed_mem(move job: JobRecord, worker_id: str, lease_until: i64, now_ms: i64) -> JobRecord {
+    job.state = "running"
+    job.attempts = job.attempts + 1i64
+    job.lease_owner = worker_id.clone()
+    job.lease_until_ms = lease_until
+    job.updated_ms = now_ms
+    job
+}
+
+priv fn build_claim_update_params(
+    worker_id: str,
+    lease_until: i64,
+    now_ms: i64,
+    tenant: str,
+    job_id: str,
+    with_reclaim: bool,
+) -> Vec<bsqlite.OwnedVal> {
+    let up: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(worker_id),
+        getzeny.web_core.sql_int(lease_until),
+        getzeny.web_core.sql_int(now_ms),
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(job_id),
+        getzeny.web_core.sql_int(now_ms),
+    ]
+    if with_reclaim {
+        up.push(getzeny.web_core.sql_int(now_ms))
+    }
+    up
+}
+
+priv fn try_claim_queued_fast(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    worker_id: str,
+    lease_until: i64,
+    now_ms: i64,
+) -> Option<JobRecord> needs { std.sys.Fs } {
+    let attempt: u64 = 0u64
+    while attempt < 4u64 {
+        let cand = match find_top_queued_job(mut db, tenant, queue, now_ms) {
+            .Some(j) => j
+            .None => return .None
+        }
+        let up = build_claim_update_params(worker_id, lease_until, now_ms, tenant, cand.job_id, false)
+        let sql = "UPDATE spine_jobs SET state = 'running', attempts = attempts + 1, lease_owner = ?, lease_until_ms = ?, updated_ms = ? WHERE project_id = ? AND job_id = ? AND state = 'queued' AND run_after_ms <= ?"
+        let upd: Result<i64, bsqlite.Error> = try { .Ok(db.exec_params(sql, up)?) } catch { e => .Err(e) }
+        if upd is .Ok(n) && n == 1i64 {
+            return .Some(mark_job_claimed_mem(move cand, worker_id, lease_until, now_ms))
+        }
+        if upd is .Err(_) { return .None }
+        attempt += 1u64
+    }
+    claim_with_reclaim_tx(mut db, tenant, queue, worker_id, lease_until, now_ms)
+}
+
+priv fn claim_with_reclaim_tx(
+    mut db: bsqlite.Database,
+    tenant: str,
+    queue: str,
+    worker_id: str,
+    lease_until: i64,
+    now_ms: i64,
+) -> Option<JobRecord> needs { std.sys.Fs } {
+    let began = jobs_tx_enter(mut db)
+    expire_exhausted_leases(mut db, tenant, queue, now_ms)
+    let q_cand = find_top_queued_job(mut db, tenant, queue, now_ms)
+    let r_cand = find_top_reclaimable_job(mut db, tenant, queue, now_ms)
+    let picked: Option<JobRecord> = match (q_cand, r_cand) {
+        (.Some(a), .Some(b)) => if job_outranks(a, b) { .Some(a) } else { .Some(b) }
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+    let cand = match picked {
+        .Some(j) => j
+        .None => {
+            jobs_tx_leave(mut db, began, true)
+            return .None
+        }
+    }
+    let up = build_claim_update_params(worker_id, lease_until, now_ms, tenant, cand.job_id, true)
+    let sql = "UPDATE spine_jobs SET state = 'running', attempts = attempts + 1, lease_owner = ?, lease_until_ms = ?, updated_ms = ? WHERE project_id = ? AND job_id = ? AND ((state = 'queued' AND run_after_ms <= ?) OR (state = 'running' AND lease_until_ms <= ? AND attempts < max_attempts))"
+    let upd: Result<i64, bsqlite.Error> = try { .Ok(db.exec_params(sql, up)?) } catch { e => .Err(e) }
+    if upd is .Ok(n) && n == 1i64 {
+        jobs_tx_leave(mut db, began, true)
+        return .Some(mark_job_claimed_mem(move cand, worker_id, lease_until, now_ms))
+    }
+    jobs_tx_leave(mut db, began, false)
+    .None
+}
+
+pub fn claim_next_job(
+    mut db: bsqlite.Database,
+    project_id: str,
+    queue: str,
+    worker_id: str,
+    lease_ms: i64,
+    now_ms: i64,
+) -> Option<JobRecord> needs { std.sys.Fs } {
+    let tenant = match getzeny.web_core.require_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    let clean_q = queue.trim()
+    let clean_w = worker_id.trim()
+    if clean_q.is_empty() || clean_w.is_empty() || lease_ms <= 0i64 || now_ms < 0i64 {
+        return .None
+    }
+    if now_ms > 9_223_372_036_854_775_807i64 - lease_ms {
+        return .None
+    }
+    let lease_until = now_ms + lease_ms
+    if !has_expired_running_lease(mut db, tenant, clean_q, now_ms) {
+        return try_claim_queued_fast(mut db, tenant, clean_q, clean_w, lease_until, now_ms)
+    }
+    claim_with_reclaim_tx(mut db, tenant, clean_q, clean_w, lease_until, now_ms)
+}
+
+pub fn update_progress(
+    mut db: bsqlite.Database,
+    project_id: str,
+    job_id: str,
+    pct: i64,
+    msg: str,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let tenant = match getzeny.web_core.require_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let jid = job_id.trim()
+    if jid.is_empty() { return .Err("Missing job_id") }
+    let clamped = if pct < 0i64 { 0i64 } else if pct > 100i64 { 100i64 } else { pct }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_int(clamped),
+        getzeny.web_core.sql_text(msg),
+        getzeny.web_core.sql_int(now_ms),
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(jid),
+    ]
+    let sql = "UPDATE spine_jobs SET progress_pct = ?, progress_msg = ?, updated_ms = ? WHERE project_id = ? AND job_id = ?"
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    let changed = match res {
+        .Ok(n) => n
+        .Err(_) => return .Err("Failed to update job progress")
+    }
+    if changed != 1i64 {
+        return .Err("Job not found in tenant")
+    }
+    let w = std.json.Writer.with_capacity(msg.len() + 128u64)
+    w.begin_object()
+    w.field_str("project_id", tenant)
+    w.field_str("job_id", jid)
+    w.field_i64("progress_pct", clamped)
+    w.field_str("progress_msg", msg)
+    w.field_i64("updated_ms", now_ms)
+    w.end_object()
+    let data = w.finish()
+    let out = std.bytes.Bytes.with_capacity(data.len() + 32u64)
+    out.push_str("event: job.progress\ndata: ")
+    out.push_str(data)
+    out.push_str("\n\n")
+    let frame = try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+    .Ok(frame)
+}
+
+priv fn validate_worker_job_args(
+    project_id: str,
+    job_id: str,
+    worker_id: str,
+) -> Result<(str, str, str), str> {
+    let tenant = match getzeny.web_core.require_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let jid = job_id.trim()
+    let wid = worker_id.trim()
+    if jid.is_empty() || wid.is_empty() {
+        return .Err("Missing job_id or worker_id")
+    }
+    .Ok((tenant, jid, wid))
+}
+
+pub fn complete_job(
+    mut db: bsqlite.Database,
+    project_id: str,
+    job_id: str,
+    worker_id: str,
+    result_json: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let args = match validate_worker_job_args(project_id, job_id, worker_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(result_json),
+        getzeny.web_core.sql_int(now_ms),
+        getzeny.web_core.sql_text(args.0),
+        getzeny.web_core.sql_text(args.1),
+        getzeny.web_core.sql_text(args.2),
+        getzeny.web_core.sql_int(now_ms),
+    ]
+    let sql = "UPDATE spine_jobs SET state = 'done', progress_pct = 100, result_json = ?, lease_owner = '', lease_until_ms = 0, updated_ms = ? WHERE project_id = ? AND job_id = ? AND state = 'running' AND lease_owner = ? AND lease_until_ms > ?"
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(n) => .Ok(n > 0i64)
+        .Err(_) => .Err("Failed to complete job")
+    }
+}
+
+pub fn fail_job(
+    mut db: bsqlite.Database,
+    project_id: str,
+    job_id: str,
+    worker_id: str,
+    err_msg: str,
+    base_backoff_ms: i64,
+    now_ms: i64,
+) -> Result<JobRecord, str> needs { std.sys.Fs } {
+    let args = match validate_worker_job_args(project_id, job_id, worker_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let tenant = args.0
+    let jid = args.1
+    let wid = args.2
+    let began = jobs_tx_enter(mut db)
+    let cur = match query_job_by_id(mut db, tenant, jid) {
+        .Some(j) => j
+        .None => {
+            jobs_tx_leave(mut db, began, false)
+            return .Err("Job not found in tenant")
+        }
+    }
+    if cur.state != "running" || cur.lease_owner != wid || cur.lease_until_ms <= now_ms {
+        jobs_tx_leave(mut db, began, false)
+        return .Err("Job is not leased by worker or lease expired")
+    }
+    let is_dead = cur.attempts >= cur.max_attempts
+    let next_state = if is_dead { "dead" } else { "queued" }
+    let backoff = compute_backoff_ms(base_backoff_ms, cur.attempts)
+    let next_run = if is_dead {
+        cur.run_after_ms
+    } else if now_ms > 9_223_372_036_854_775_807i64 - backoff {
+        9_223_372_036_854_775_807i64
+    } else {
+        now_ms + backoff
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(next_state),
+        getzeny.web_core.sql_int(next_run),
+        getzeny.web_core.sql_text(err_msg),
+        getzeny.web_core.sql_int(now_ms),
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(jid),
+        getzeny.web_core.sql_text(wid),
+        getzeny.web_core.sql_int(now_ms),
+    ]
+    let sql = "UPDATE spine_jobs SET state = ?, run_after_ms = ?, lease_owner = '', lease_until_ms = 0, last_error = ?, updated_ms = ? WHERE project_id = ? AND job_id = ? AND state = 'running' AND lease_owner = ? AND lease_until_ms > ?"
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(n) => {
+            if n == 0i64 {
+                jobs_tx_leave(mut db, began, false)
+                return .Err("Job is not leased by worker or lease expired")
+            }
+        }
+        .Err(_) => {
+            jobs_tx_leave(mut db, began, false)
+            return .Err("Failed to record job failure")
+        }
+    }
+    let updated = match query_job_by_id(mut db, tenant, jid) {
+        .Some(j) => j
+        .None => {
+            jobs_tx_leave(mut db, began, false)
+            return .Err("Job disappeared after failure update")
+        }
+    }
+    jobs_tx_leave(mut db, began, true)
+    .Ok(updated)
+}
+
+pub fn queue_stats(
+    mut db: bsqlite.Database,
+    project_id: str,
+    queue: str,
+) -> QueueStats needs { std.sys.Fs } {
+    let stats = QueueStats {
+        project_id: project_id.trim(),
+        queue: queue.trim(),
+        queued: 0i64,
+        running: 0i64,
+        done: 0i64,
+        dead: 0i64,
+    }
+    let tenant = match getzeny.web_core.require_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return stats
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(stats.queue),
+    ]
+    let sql = "SELECT state, COUNT(*) FROM spine_jobs WHERE project_id = ? AND queue = ? GROUP BY state"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        for row in rs.rows {
+            let st = getzeny.web_core.row_str(row, 0u64)
+            let cnt = getzeny.web_core.row_i64(row, 1u64)
+            if st == "queued" { stats.queued = cnt }
+            else if st == "running" { stats.running = cnt }
+            else if st == "done" { stats.done = cnt }
+            else if st == "dead" { stats.dead = cnt }
+        }
+    }
+    stats
+}

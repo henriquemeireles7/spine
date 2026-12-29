@@ -1,0 +1,203 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Core Entry Points, Schema Setup, Validation & bsqlite Helpers
+// ---------------------------------------------------------------------------
+
+pub fn package_name() -> str {
+    "getzeny.payments"
+}
+
+pub fn is_test_mode_only(mode: str) -> bool {
+    mode == "test"
+}
+
+pub fn open_ledger_memory() -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_memory_db()?
+    let res = try db.exec(PAYMENTS_ALL_DDL)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+pub fn open_ledger_file(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    db.set_busy_timeout(std.time.millis(5000i64))
+    let res = try enable_wal(mut db)
+    if res is .Ok(_) {
+        res = try init_payments_schema(mut db)
+    }
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = db.query("PRAGMA journal_mode")?
+    let already_wal = !cur.rows.is_empty() && row_str(cur.rows[0u64], 0u64).lower() == "wal"
+    if !already_wal {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+    }
+    let _ = try db.exec("PRAGMA synchronous=NORMAL")
+}
+
+// Single-exec compact DDL (core + entitlements + dunning v3) ordered by increasing bytes/stmt
+// (Smith's Rule) to minimize bsqlite O(N^2) sqlite_master re-parsing during fresh DB initialization.
+priv const PAYMENTS_ALL_DDL: str = "CREATE TABLE IF NOT EXISTS pay_dunning_queue(project_id TEXT NOT NULL,dunning_id TEXT NOT NULL,subscription_id TEXT NOT NULL,customer_ref TEXT NOT NULL DEFAULT '',source_event_id TEXT NOT NULL,attempt_no INTEGER NOT NULL DEFAULT 1,scheduled_at INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'pending',last_error TEXT NOT NULL DEFAULT '',updated_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,dunning_id));CREATE INDEX IF NOT EXISTS idx_pay_dunning_due ON pay_dunning_queue(project_id,status,scheduled_at);CREATE INDEX IF NOT EXISTS idx_pay_dunning_sub ON pay_dunning_queue(project_id,subscription_id,status);CREATE INDEX IF NOT EXISTS idx_pay_dunning_cust ON pay_dunning_queue(project_id,customer_ref,status);CREATE TABLE IF NOT EXISTS pay_account_plans(project_id TEXT NOT NULL,account_id TEXT NOT NULL,plan_code TEXT NOT NULL,status TEXT NOT NULL,period_start_s INTEGER NOT NULL,period_end_s INTEGER NOT NULL,updated_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,account_id));CREATE INDEX IF NOT EXISTS idx_pay_account_plans_status ON pay_account_plans(project_id,status);CREATE TABLE IF NOT EXISTS pay_usage_ledger(project_id TEXT NOT NULL,idempotency_key TEXT NOT NULL,account_id TEXT NOT NULL,meter_key TEXT NOT NULL,units INTEGER NOT NULL,period_start_s INTEGER NOT NULL,recorded_at INTEGER NOT NULL,PRIMARY KEY(project_id,idempotency_key));CREATE INDEX IF NOT EXISTS idx_pay_usage_ledger_acct ON pay_usage_ledger(project_id,account_id,meter_key,period_start_s);CREATE TABLE IF NOT EXISTS pay_affiliate_splits(project_id TEXT NOT NULL,split_id TEXT NOT NULL,charge_id TEXT NOT NULL,affiliate_code TEXT NOT NULL DEFAULT '',ad_key TEXT NOT NULL DEFAULT '',currency TEXT NOT NULL DEFAULT 'USD',gross_cents INTEGER NOT NULL,tax_cents INTEGER NOT NULL,stripe_fee_cents INTEGER NOT NULL,net_cents INTEGER NOT NULL,creator_bps INTEGER NOT NULL,creator_cents INTEGER NOT NULL,platform_cents INTEGER NOT NULL,disputed INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,split_id),UNIQUE(project_id,charge_id));CREATE INDEX IF NOT EXISTS idx_pay_splits_aff ON pay_affiliate_splits(project_id,affiliate_code);CREATE INDEX IF NOT EXISTS idx_pay_splits_disputed ON pay_affiliate_splits(project_id,disputed,charge_id);CREATE INDEX IF NOT EXISTS idx_pay_splits_ad ON pay_affiliate_splits(project_id,ad_key);CREATE TABLE IF NOT EXISTS pay_dunning_cases(project_id TEXT NOT NULL,account_id TEXT NOT NULL,invoice_id TEXT NOT NULL,stage TEXT NOT NULL,amount_cents INTEGER NOT NULL,currency TEXT NOT NULL,started_at_s INTEGER NOT NULL,stage_entered_at_s INTEGER NOT NULL,last_checked_at_s INTEGER NOT NULL,next_check_s INTEGER NOT NULL,updated_at_s INTEGER NOT NULL,PRIMARY KEY(project_id,invoice_id));CREATE INDEX IF NOT EXISTS idx_pay_dunning_cases_acct ON pay_dunning_cases(project_id,account_id,stage);CREATE TABLE IF NOT EXISTS pay_subscriptions(project_id TEXT NOT NULL,subscription_id TEXT NOT NULL,customer_ref TEXT NOT NULL DEFAULT '',plan_code TEXT NOT NULL DEFAULT '',state TEXT NOT NULL,last_event_created INTEGER NOT NULL DEFAULT 0,last_event_id TEXT NOT NULL DEFAULT '',settled_charge_id TEXT NOT NULL DEFAULT '',cancel_at_period_end INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,subscription_id));CREATE INDEX IF NOT EXISTS idx_pay_subs_customer ON pay_subscriptions(project_id,customer_ref);CREATE TABLE IF NOT EXISTS pay_events(project_id TEXT NOT NULL,event_id TEXT NOT NULL,event_type TEXT NOT NULL,event_created INTEGER NOT NULL,subscription_id TEXT NOT NULL DEFAULT '',charge_id TEXT NOT NULL DEFAULT '',customer_ref TEXT NOT NULL DEFAULT '',status_after TEXT NOT NULL DEFAULT '',applied INTEGER NOT NULL DEFAULT 0,reason TEXT NOT NULL DEFAULT '',payload_hash TEXT NOT NULL DEFAULT '',processed_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,event_id));CREATE INDEX IF NOT EXISTS idx_pay_events_sub ON pay_events(project_id,subscription_id,event_created DESC);CREATE INDEX IF NOT EXISTS idx_pay_events_vamp ON pay_events(project_id,applied,event_type,charge_id);CREATE TABLE IF NOT EXISTS pay_plan_entitlements(project_id TEXT NOT NULL,plan_code TEXT NOT NULL,feature_key TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,monthly_quota INTEGER NOT NULL DEFAULT -1,updated_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,plan_code,feature_key));CREATE TABLE IF NOT EXISTS pay_usage_periods(project_id TEXT NOT NULL,account_id TEXT NOT NULL,meter_key TEXT NOT NULL,period_start_s INTEGER NOT NULL,period_end_s INTEGER NOT NULL,units_used INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,account_id,meter_key,period_start_s));CREATE TABLE IF NOT EXISTS pay_refunds(project_id TEXT NOT NULL,refund_id TEXT NOT NULL,charge_id TEXT NOT NULL,subscription_id TEXT NOT NULL DEFAULT '',gross_cents INTEGER NOT NULL,refund_cents INTEGER NOT NULL,reason TEXT NOT NULL DEFAULT '',approval_hash TEXT NOT NULL,auto_heal_allowed INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'approved',created_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,refund_id),UNIQUE(project_id,charge_id));"
+
+priv const PAYMENTS_SCHEMA_CHECK_SQL: str = "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('pay_events','idx_pay_events_sub','idx_pay_events_vamp','pay_subscriptions','idx_pay_subs_customer','pay_dunning_queue','idx_pay_dunning_due','idx_pay_dunning_sub','idx_pay_dunning_cust','pay_refunds','pay_affiliate_splits','idx_pay_splits_aff','idx_pay_splits_disputed','idx_pay_splits_ad','pay_plan_entitlements','pay_account_plans','idx_pay_account_plans_status','pay_usage_ledger','idx_pay_usage_ledger_acct','pay_usage_periods','pay_dunning_cases','idx_pay_dunning_cases_acct')"
+priv const PAYMENTS_SCHEMA_OBJECT_COUNT: i64 = 22i64
+
+pub fn init_payments_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chk = db.query(PAYMENTS_SCHEMA_CHECK_SQL)?
+    if !chk.rows.is_empty() && bloodkit.sqlite.row_i64(chk.rows[0u64], 0u64) == PAYMENTS_SCHEMA_OBJECT_COUNT {
+        return
+    }
+    let _ = db.exec(PAYMENTS_ALL_DDL)?
+}
+
+priv const MAX_SAFE_MONEY_CENTS: i64 = 900_000_000_000_000i64
+
+priv fn is_safe_key(s: str, max_len: u64) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > max_len {
+        return false
+    }
+    let i: u64 = 0u64
+    let has_non_space = false
+    while i < n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        if b > 32u8 {
+            has_non_space = true
+        }
+        i += 1u64
+    }
+    has_non_space
+}
+
+priv fn is_safe_money_cents(cents: i64) -> bool {
+    cents > 0i64 && cents <= MAX_SAFE_MONEY_CENTS
+}
+
+// ---------------------------------------------------------------------------
+// Shared Low-Level Helpers (Crypto, Validation, bsqlite)
+// ---------------------------------------------------------------------------
+
+pub fn sha256_hex_str(text: str) -> str {
+    clot.lib.authcrypto.hash_token_sha256(text)
+}
+
+pub fn hmac_sha256_hex(secret: str, message: str) -> str {
+    clot.lib.authcrypto.hmac_sha256_hex(secret, message)
+}
+
+pub fn is_valid_project_id(project_id: str) -> bool {
+    let n = project_id.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = project_id.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_valid_currency(code: str) -> bool {
+    if code.len() != 3u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let b = code.byte(i)
+        if b < 65u8 || b > 90u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sql_text(s: str) -> bsqlite.OwnedVal {
+    getzeny.web_core.sql_text(s)
+}
+
+priv fn sql_int(v: i64) -> bsqlite.OwnedVal {
+    getzeny.web_core.sql_int(v)
+}
+
+priv fn sql_bool(v: bool) -> bsqlite.OwnedVal {
+    getzeny.web_core.sql_bool(v)
+}
+
+priv fn row_str(row: bsqlite.OutRow, idx: u64) -> str {
+    getzeny.web_core.row_str(row, idx)
+}
+
+priv fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
+    getzeny.web_core.row_i64(row, idx)
+}
+
+priv fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool {
+    getzeny.web_core.row_bool(row, idx)
+}
+
+priv fn begin_tx(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    if db.is_in_transaction() {
+        return false
+    }
+    try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn end_tx(mut db: bsqlite.Database, began: bool, keep: bool) needs { std.sys.Fs } {
+    if !began || !db.is_in_transaction() {
+        return
+    }
+    let sql = if keep { "COMMIT" } else { "ROLLBACK" }
+    let ok: bool = try {
+        let _ = db.exec(sql)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok && db.is_in_transaction() {
+        let _ = try db.exec("ROLLBACK")
+    }
+}
+
+priv fn finish_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let cur = move st
+    loop {
+        match move bsqlite.Statement.finish(move cur, mut db) {
+            .Closed => { return }
+            .Failed(_) => { return }
+            .WrongOwner(still) => {
+                match move bsqlite.Statement.release_closed(move still) {
+                    .None => { return }
+                    .Some(live) => { cur = move live }
+                }
+            }
+        }
+    }
+}

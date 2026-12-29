@@ -1,0 +1,292 @@
+namespace getzeny.connectors
+
+// ---------------------------------------------------------------------------
+// Per-Host Circuit Breaker Registry (delegates state machine to bloodkit.resilience)
+// ---------------------------------------------------------------------------
+
+pub const MAX_CIRCUIT_HOSTS: u64 = 1_024u64
+priv const U32_MAX_U64: u64 = 4_294_967_295u64
+priv const U64_MAX: u64 = 18_446_744_073_709_551_615u64
+
+@derive(std.Json, Eq, Show)
+pub struct HostCircuit {
+    pub host: str
+    pub state: str = "closed"
+    pub consecutive_failures: u64 = 0u64
+    pub opened_at_ms: i64 = 0i64
+    pub half_open_in_flight: bool = false
+}
+
+/// `hosts` stays the source of truth; `index` is a host -> slot cache kept in sync by
+/// `ensure_host_index`. Lookups self-heal (linear fallback + rebuild) if `hosts` was
+/// edited directly, so a stale cache can never hide or duplicate a host.
+@derive(std.Json, Eq, Show)
+pub struct CircuitBreaker {
+    pub failure_threshold: u64 = 5u64
+    pub cooldown_ms: i64 = 30_000i64
+    pub hosts: Vec<HostCircuit> = []
+    pub index: Map<str, u64> = Map.new()
+    pub evict_cursor: u64 = 0u64
+}
+
+/// Creates a per-host circuit breaker with safe minimums (threshold >= 1, cooldown >= 0).
+pub fn new_circuit_breaker(failure_threshold: u64, cooldown_ms: i64) -> CircuitBreaker {
+    let thresh = if failure_threshold == 0u64 { 1u64 } else { failure_threshold }
+    let cool = if cooldown_ms < 0i64 { 0i64 } else { cooldown_ms }
+    CircuitBreaker {
+        failure_threshold: thresh,
+        cooldown_ms: cool,
+        hosts: [],
+        index: Map.new(),
+        evict_cursor: 0u64,
+    }
+}
+
+priv fn is_normalized_host(host: str) -> bool {
+    let bs: [u8] = host
+    let n = bs.len
+    if n == 0u64 { return true }
+    if bs[0u64] <= 32u8 || bs[n - 1u64] <= 32u8 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        // Non-ASCII bytes take the slow path so trim()/lower() keep full Unicode semantics.
+        if (b >= 65u8 && b <= 90u8) || b >= 128u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn find_host_index_linear(cb: CircuitBreaker, host_key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < cb.hosts.len() {
+        if cb.hosts[i].host == host_key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_host_index(cb: CircuitBreaker, host_key: str) -> Option<u64> {
+    if cb.index.lookup(host_key) is .Some(idx) {
+        if idx < cb.hosts.len() && cb.hosts[idx].host == host_key {
+            return .Some(idx)
+        }
+        return find_host_index_linear(cb, host_key)
+    }
+    if cb.index.len() == cb.hosts.len() {
+        return .None
+    }
+    find_host_index_linear(cb, host_key)
+}
+
+priv fn rebuild_host_index(mut cb: CircuitBreaker) {
+    cb.index = Map.new()
+    let i: u64 = 0u64
+    while i < cb.hosts.len() {
+        cb.index.insert(cb.hosts[i].host.clone(), i)
+        i += 1u64
+    }
+}
+
+/// Picks the slot to recycle: the first `"closed"` host at or after the rotating cursor,
+/// so open/half_open circuits are never forgotten while any closed host exists. Falls
+/// back to the cursor slot when every host is tripped. In-place reuse avoids O(n) shift.
+priv fn pick_evict_slot(cb: CircuitBreaker) -> u64 {
+    let n = cb.hosts.len()
+    let start = if n == 0u64 { 0u64 } else { cb.evict_cursor % n }
+    let step: u64 = 0u64
+    while step < n {
+        let idx = (start + step) % n
+        if cb.hosts[idx].state == "closed" {
+            return idx
+        }
+        step += 1u64
+    }
+    start
+}
+
+priv fn ensure_host_index(mut cb: CircuitBreaker, host_key: str) -> u64 {
+    if cb.index.len() != cb.hosts.len() {
+        rebuild_host_index(mut cb)
+    }
+    if cb.index.lookup(host_key) is .Some(idx) {
+        if idx < cb.hosts.len() && cb.hosts[idx].host == host_key {
+            return idx
+        }
+        rebuild_host_index(mut cb)
+        if cb.index.lookup(host_key) is .Some(fresh) {
+            return fresh
+        }
+    }
+    if cb.hosts.len() >= MAX_CIRCUIT_HOSTS {
+        let victim = pick_evict_slot(cb)
+        let old_host = cb.hosts[victim].host.clone()
+        let _ = cb.index.remove(old_host)
+        cb.hosts[victim] = HostCircuit { host: host_key.clone() }
+        cb.index.insert(host_key.clone(), victim)
+        cb.evict_cursor = (victim + 1u64) % cb.hosts.len()
+        return victim
+    }
+    let idx = cb.hosts.len()
+    cb.hosts.push(HostCircuit { host: host_key.clone() })
+    cb.index.insert(host_key.clone(), idx)
+    idx
+}
+
+/// Hydrates a stack-only `bloodkit.resilience.CircuitBreaker` from a serialized `HostCircuit`
+/// so all state transitions, cooldown overflow checks, and half-open probe gating live in one place.
+priv fn hydrate_host_breaker(
+    entry: HostCircuit,
+    failure_threshold: u64,
+    cooldown_ms: i64,
+) -> bloodkit.resilience.CircuitBreaker {
+    let thresh = if failure_threshold == 0u64 { 1u64 } else { failure_threshold }
+    let cool = if cooldown_ms < 0i64 { 0i64 } else { cooldown_ms }
+    if entry.state == "closed" {
+        let rem = if thresh > entry.consecutive_failures { thresh - entry.consecutive_failures } else { 1u64 }
+        let rem_u32 = if rem > U32_MAX_U64 { U32_MAX_U64.to_u32() } else { rem.to_u32() }
+        let b = bloodkit.resilience.CircuitBreaker.new(rem_u32, 1i64, 1u32)
+        b.recovery_ms = cool
+        return b
+    }
+    let b = bloodkit.resilience.CircuitBreaker.new(1u32, 1i64, 1u32)
+    b.record_failure(entry.opened_at_ms)
+    if entry.state == "open" {
+        b.recovery_ms = cool
+        return b
+    }
+    b.recovery_ms = 0i64
+    let _ = b.allow_request(entry.opened_at_ms)
+    b.recovery_ms = cool
+    b.half_open_max_probes = if entry.state == "half_open" && !entry.half_open_in_flight { 2u32 } else { 1u32 }
+    b
+}
+
+priv fn circuit_state_key(cb: CircuitBreaker, key: str, now_ms: i64) -> str {
+    if find_host_index(cb, key) is .Some(idx) {
+        let entry = cb.hosts[idx]
+        if entry.state == "closed" { return "closed" }
+        if entry.state == "open" {
+            let b = hydrate_host_breaker(entry, cb.failure_threshold, cb.cooldown_ms)
+            return if b.allow_request(now_ms) && b.state() == .HalfOpen { "half_open" } else { "open" }
+        }
+        if entry.state == "half_open" { return "half_open" }
+        return entry.state.clone()
+    }
+    "closed"
+}
+
+/// Returns the effective circuit state (`"closed"`, `"open"`, or `"half_open"`) for `host` at `now_ms`.
+pub fn circuit_state(cb: CircuitBreaker, host: str, now_ms: i64) -> str {
+    if is_normalized_host(host) {
+        return circuit_state_key(cb, host, now_ms)
+    }
+    let key = host.trim().lower()
+    circuit_state_key(cb, key, now_ms)
+}
+
+priv fn would_allow_key(cb: CircuitBreaker, key: str, now_ms: i64) -> bool {
+    if key.is_empty() { return false }
+    match find_host_index(cb, key) {
+        .Some(idx) => {
+            let b = hydrate_host_breaker(cb.hosts[idx], cb.failure_threshold, cb.cooldown_ms)
+            b.allow_request(now_ms)
+        }
+        .None => true
+    }
+}
+
+/// Read-only check of whether a request to `host` is allowed at `now_ms`, without mutating
+/// circuit state or claiming a `"half_open"` probe slot (safe for `dry_run` checks).
+pub fn would_allow(cb: CircuitBreaker, host: str, now_ms: i64) -> bool {
+    if is_normalized_host(host) {
+        return would_allow_key(cb, host, now_ms)
+    }
+    let key = host.trim().lower()
+    would_allow_key(cb, key, now_ms)
+}
+
+priv fn can_attempt_key(mut cb: CircuitBreaker, key: str, now_ms: i64) -> bool {
+    if key.is_empty() { return false }
+    let idx = match find_host_index(cb, key) {
+        .Some(i) => i
+        .None => return true
+    }
+    let b = hydrate_host_breaker(cb.hosts[idx], cb.failure_threshold, cb.cooldown_ms)
+    if !b.allow_request(now_ms) {
+        return false
+    }
+    if b.state() == .HalfOpen {
+        cb.hosts[idx].state = "half_open"
+        cb.hosts[idx].half_open_in_flight = true
+    }
+    true
+}
+
+/// Checks whether a request to `host` is allowed at `now_ms`, transitioning an expired
+/// `"open"` circuit into `"half_open"` for a single probe request.
+pub fn can_attempt(mut cb: CircuitBreaker, host: str, now_ms: i64) -> bool {
+    if is_normalized_host(host) {
+        return can_attempt_key(mut cb, host, now_ms)
+    }
+    let key = host.trim().lower()
+    can_attempt_key(mut cb, key, now_ms)
+}
+
+priv fn record_success_key(mut cb: CircuitBreaker, key: str) {
+    if key.is_empty() { return }
+    let idx = ensure_host_index(mut cb, key)
+    let b = hydrate_host_breaker(cb.hosts[idx], cb.failure_threshold, cb.cooldown_ms)
+    if b.state() == .Open {
+        b.recovery_ms = 0i64
+        let _ = b.allow_request(cb.hosts[idx].opened_at_ms)
+    }
+    b.record_success()
+    if b.state() == .Closed {
+        cb.hosts[idx].state = "closed"
+        cb.hosts[idx].consecutive_failures = 0u64
+        cb.hosts[idx].opened_at_ms = 0i64
+        cb.hosts[idx].half_open_in_flight = false
+    }
+}
+
+/// Records a successful outbound call for `host`, closing the circuit and resetting failures.
+pub fn record_success(mut cb: CircuitBreaker, host: str) {
+    if is_normalized_host(host) {
+        record_success_key(mut cb, host)
+        return
+    }
+    let key = host.trim().lower()
+    record_success_key(mut cb, key)
+}
+
+priv fn record_failure_key(mut cb: CircuitBreaker, key: str, now_ms: i64) {
+    if key.is_empty() { return }
+    let idx = ensure_host_index(mut cb, key)
+    let was_open = cb.hosts[idx].state == "open"
+    let b = hydrate_host_breaker(cb.hosts[idx], cb.failure_threshold, cb.cooldown_ms)
+    b.record_failure(now_ms)
+    if cb.hosts[idx].consecutive_failures < U64_MAX {
+        cb.hosts[idx].consecutive_failures += 1u64
+    }
+    cb.hosts[idx].half_open_in_flight = false
+    if b.state() == .Open {
+        cb.hosts[idx].state = "open"
+        if !was_open || now_ms > cb.hosts[idx].opened_at_ms {
+            cb.hosts[idx].opened_at_ms = now_ms
+        }
+    }
+}
+
+/// Records a failed outbound call for `host`, opening the circuit when the failure threshold
+/// is reached or immediately re-opening a failed `"half_open"` probe.
+pub fn record_failure(mut cb: CircuitBreaker, host: str, now_ms: i64) {
+    if is_normalized_host(host) {
+        record_failure_key(mut cb, host, now_ms)
+        return
+    }
+    let key = host.trim().lower()
+    record_failure_key(mut cb, key, now_ms)
+}

@@ -1,0 +1,308 @@
+namespace getzeny.storage
+
+// ---------------------------------------------------------------------------
+// Pure-Blood AWS S3 / Cloudflare R2 SigV4 Presigned URL Generator
+// ---------------------------------------------------------------------------
+
+pub const MIN_PRESIGN_EXPIRES_S: i64 = 1i64
+pub const MAX_PRESIGN_EXPIRES_S: i64 = 604_800i64
+
+@derive(std.Json, Eq, Show)
+pub struct S3Config {
+    pub endpoint: str
+    pub r#region: str
+    pub bucket: str
+    pub access_key_id: str
+    pub secret_access_key: str
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_aws_unreserved(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+priv fn push_pct_encoded(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_aws_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+}
+
+priv fn push_pct_encoded_key(mut out: std.bytes.Bytes, key: str) {
+    let i: u64 = 0u64
+    let n = key.len()
+    while i < n {
+        let b = key.byte(i)
+        if b == 47u8 || is_aws_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+        i += 1u64
+    }
+}
+
+priv fn parse_https_host(endpoint: str) -> Result<str, str> {
+    let trimmed = endpoint.trim()
+    if !trimmed.starts_with("https://") {
+        return .Err("S3 endpoint must use https://")
+    }
+    let end = if trimmed.ends_with("/") { trimmed.len() - 1u64 } else { trimmed.len() }
+    if end <= 8u64 || (end - 8u64) > 255u64 {
+        return .Err("invalid S3 endpoint host")
+    }
+    let has_upper = false
+    let prev_dot = false
+    for i in 8u64..end {
+        let b = trimmed.byte(i)
+        let ok = is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 58u8
+        if !ok || (b == 46u8 && prev_dot) {
+            return .Err("invalid S3 endpoint host")
+        }
+        prev_dot = b == 46u8
+        if b >= 65u8 && b <= 90u8 { has_upper = true }
+    }
+    if !has_upper {
+        return .Ok(trimmed[8u64..end].clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(end - 8u64)
+    for i in 8u64..end {
+        let b = trimmed.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    let host = try { std.bytes.Bytes.into_str(move out)? } catch { _ => return .Err("invalid S3 endpoint host") }
+    .Ok(host)
+}
+
+priv fn validate_s3_region(aws_region: str) -> Result<str, str> {
+    let r = aws_region.trim()
+    if r.is_empty() || r.len() > 64u64 {
+        return .Err("invalid S3 region")
+    }
+    for i in 0u64..r.len() {
+        let b = r.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || is_ascii_digit(b) || b == 45u8
+        if !ok {
+            return .Err("invalid character in S3 region")
+        }
+    }
+    .Ok(r)
+}
+
+priv fn validate_s3_bucket(bucket: str) -> Result<str, str> {
+    let b = bucket.trim()
+    if b.len() < 3u64 || b.len() > 63u64 || b.contains("..") {
+        return .Err("invalid S3 bucket name")
+    }
+    let first = b.byte(0u64)
+    let last = b.byte(b.len() - 1u64)
+    let first_ok = (first >= 97u8 && first <= 122u8) || is_ascii_digit(first)
+    let last_ok = (last >= 97u8 && last <= 122u8) || is_ascii_digit(last)
+    if !first_ok || !last_ok {
+        return .Err("S3 bucket must start and end with lowercase letter or digit")
+    }
+    for i in 0u64..b.len() {
+        let ch = b.byte(i)
+        let ok = (ch >= 97u8 && ch <= 122u8) || is_ascii_digit(ch) || ch == 45u8 || ch == 46u8
+        if !ok {
+            return .Err("invalid character in S3 bucket name")
+        }
+    }
+    .Ok(b)
+}
+
+priv fn is_dot_seg(s: str, start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 0u64 { return true }
+    if len == 1u64 && s.byte(start) == 46u8 { return true }
+    len == 2u64 && s.byte(start) == 46u8 && s.byte(start + 1u64) == 46u8
+}
+
+priv fn validate_s3_object_key(object_key: str) -> Result<(), str> {
+    let n = object_key.len()
+    if n == 0u64 || n > 1024u64 {
+        return .Err("invalid S3 object_key length")
+    }
+    if object_key.byte(0u64) == 47u8 || object_key.byte(n - 1u64) == 47u8 {
+        return .Err("unsafe S3 object_key")
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = object_key.byte(i)
+        if b < 32u8 || b == 127u8 || b == 92u8 {
+            return .Err("unsafe S3 object_key")
+        }
+        if b == 47u8 {
+            if is_dot_seg(object_key, seg_start, i) {
+                return .Err("S3 object_key contains unsafe path segment")
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if is_dot_seg(object_key, seg_start, n) {
+        return .Err("S3 object_key contains unsafe path segment")
+    }
+    .Ok(())
+}
+
+priv fn parse_two_digits(s: str, at: u64) -> Option<u64> {
+    let a = s.byte(at)
+    let b = s.byte(at + 1u64)
+    if !is_ascii_digit(a) || !is_ascii_digit(b) { return .None }
+    .Some(((a - 48u8).to_u64() * 10u64) + (b - 48u8).to_u64())
+}
+
+priv fn validate_amz_date(amz_date: str) -> Result<str, str> {
+    if amz_date.len() != 16u64 || amz_date.byte(8u64) != 84u8 || amz_date.byte(15u64) != 90u8 {
+        return .Err("amz_date must match YYYYMMDDTHHMMSSZ")
+    }
+    for i in 0u64..8u64 {
+        if !is_ascii_digit(amz_date.byte(i)) { return .Err("invalid date in amz_date") }
+    }
+    for j in 9u64..15u64 {
+        if !is_ascii_digit(amz_date.byte(j)) { return .Err("invalid time in amz_date") }
+    }
+    let mon = match parse_two_digits(amz_date, 4u64) { .Some(v) => v, .None => 0u64 }
+    let day = match parse_two_digits(amz_date, 6u64) { .Some(v) => v, .None => 0u64 }
+    let hr = match parse_two_digits(amz_date, 9u64) { .Some(v) => v, .None => 99u64 }
+    let min = match parse_two_digits(amz_date, 11u64) { .Some(v) => v, .None => 99u64 }
+    let sec = match parse_two_digits(amz_date, 13u64) { .Some(v) => v, .None => 99u64 }
+    if mon < 1u64 || mon > 12u64 || day < 1u64 || day > 31u64 || hr > 23u64 || min > 59u64 || sec > 59u64 {
+        return .Err("amz_date calendar field out of range")
+    }
+    .Ok(amz_date[0u64..8u64].clone())
+}
+
+pub fn derive_sigv4_signing_key(
+    secret_access_key: str,
+    date_stamp: str,
+    aws_region: str,
+    service: str,
+) -> [u8; 32] {
+    let k_secret = std.bytes.Bytes.with_capacity(4u64 + secret_access_key.len())
+    k_secret.push_str("AWS4")
+    k_secret.push_str(secret_access_key)
+    let ds_b: [u8] = date_stamp
+    let reg_b: [u8] = aws_region
+    let svc_b: [u8] = service
+    let req_b: [u8] = "aws4_request"
+    let k_date = clot.lib.authcrypto.hmac_sha256_bytes(k_secret.view_of(), ds_b)
+    let k_region = clot.lib.authcrypto.hmac_sha256_bytes(k_date, reg_b)
+    let k_service = clot.lib.authcrypto.hmac_sha256_bytes(k_region, svc_b)
+    clot.lib.authcrypto.hmac_sha256_bytes(k_service, req_b)
+}
+
+priv fn push_pos_i64_ascii(mut out: std.bytes.Bytes, val: i64) {
+    let digits: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur = val
+    if cur == 0i64 {
+        out.push_byte(48u8)
+        return
+    }
+    while cur > 0i64 {
+        digits[len] = (48i64 + (cur % 10i64)).to_u8()
+        cur = cur / 10i64
+        len += 1u64
+    }
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+pub fn presign_s3_url(
+    cfg: S3Config,
+    method: str,
+    object_key: str,
+    expires_s: i64,
+    amz_date: str,
+) -> Result<str, str> {
+    if method != "GET" && method != "PUT" {
+        return .Err("S3 presign method must be GET or PUT")
+    }
+    if expires_s < MIN_PRESIGN_EXPIRES_S || expires_s > MAX_PRESIGN_EXPIRES_S {
+        return .Err("S3 presign expires_s must be in 1..=604800")
+    }
+    let host = parse_https_host(cfg.endpoint)?
+    let aws_region = validate_s3_region(cfg.r#region)?
+    let bucket = validate_s3_bucket(cfg.bucket)?
+    validate_s3_object_key(object_key)?
+    let date_stamp = validate_amz_date(amz_date)?
+    let ak = cfg.access_key_id.trim()
+    let sk = cfg.secret_access_key
+    if ak.is_empty() || ak.len() > 128u64 || has_control_or_nul(ak) {
+        return .Err("invalid S3 access_key_id")
+    }
+    if sk.is_empty() || sk.len() > 256u64 || has_control_or_nul(sk) {
+        return .Err("invalid S3 secret_access_key")
+    }
+
+    let uri_buf = std.bytes.Bytes.with_capacity(bucket.len() + object_key.len() + 16u64)
+    uri_buf.push_byte(47u8)
+    uri_buf.push_str(bucket)
+    uri_buf.push_byte(47u8)
+    push_pct_encoded_key(mut uri_buf, object_key)
+
+    let qry_buf = std.bytes.Bytes.with_capacity(ak.len() + aws_region.len() + 160u64)
+    qry_buf.push_str("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=")
+    push_pct_encoded(mut qry_buf, ak)
+    qry_buf.push_str("%2F")
+    qry_buf.push_str(date_stamp)
+    qry_buf.push_str("%2F")
+    qry_buf.push_str(aws_region)
+    qry_buf.push_str("%2Fs3%2Faws4_request&X-Amz-Date=")
+    qry_buf.push_str(amz_date)
+    qry_buf.push_str("&X-Amz-Expires=")
+    push_pos_i64_ascii(mut qry_buf, expires_s)
+    qry_buf.push_str("&X-Amz-SignedHeaders=host")
+
+    let work = std.bytes.Bytes.with_capacity(host.len() + uri_buf.len() + qry_buf.len() + 96u64)
+    work.push_str(method)
+    work.push_byte(10u8)
+    work.push_bytes(uri_buf.view_of())
+    work.push_byte(10u8)
+    work.push_bytes(qry_buf.view_of())
+    work.push_str("\nhost:")
+    work.push_str(host)
+    work.push_str("\n\nhost\nUNSIGNED-PAYLOAD")
+
+    let req_hash = std.enc.hex_32(std.crypto.sha256(work.view_of()))
+    work.clear()
+    work.push_str("AWS4-HMAC-SHA256\n")
+    work.push_str(amz_date)
+    work.push_byte(10u8)
+    work.push_str(date_stamp)
+    work.push_byte(47u8)
+    work.push_str(aws_region)
+    work.push_str("/s3/aws4_request\n")
+    work.push_str(req_hash)
+
+    let signing_key = derive_sigv4_signing_key(sk, date_stamp, aws_region, "s3")
+    let sig = std.enc.hex_32(std.crypto.hmac_sha256(signing_key, work.view_of()))
+
+    work.clear()
+    work.push_str("https://")
+    work.push_str(host)
+    work.push_bytes(uri_buf.view_of())
+    work.push_byte(63u8)
+    work.push_bytes(qry_buf.view_of())
+    work.push_str("&X-Amz-Signature=")
+    work.push_str(sig)
+    let out_url = try { std.bytes.Bytes.into_str(move work)? } catch { _ => return .Err("failed to assemble presigned URL") }
+    .Ok(out_url)
+}

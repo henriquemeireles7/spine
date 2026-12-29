@@ -1,0 +1,166 @@
+namespace getzeny.web_core
+
+test "is_write_method classifies mutating vs safe HTTP methods and sse_wake_on_write defaults false" {
+    assert !PolledServerConfig {}.sse_wake_on_write
+    assert !default_server_config("127.0.0.1", 0u16).sse_wake_on_write
+    assert is_write_method("POST")
+    assert is_write_method("PUT")
+    assert is_write_method("PATCH")
+    assert is_write_method("DELETE")
+    assert !is_write_method("GET")
+    assert !is_write_method("HEAD")
+    assert !is_write_method("OPTIONS")
+}
+
+priv fn wake_init_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE wake_state(id INTEGER PRIMARY KEY, val TEXT NOT NULL, sent_ns INTEGER NOT NULL, wake_ns INTEGER NOT NULL, client_fd INTEGER NOT NULL)")?
+    let _ = db.exec("INSERT INTO wake_state(id, val, sent_ns, wake_ns, client_fd) VALUES (1, 'init', 0, 0, -1)")?
+}
+
+priv fn wake_handler(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    if req.path == "/events" {
+        return sse_stream_response("board", 0u64)
+    }
+    if req.path == "/mutate" {
+        let _ = try db.exec_params("UPDATE wake_state SET val = ?1 WHERE id = 1", [sql_text(req.method)])
+        return json_response(200u16, "{\"ok\":true,\"method\":\"${req.method}\"}")
+    }
+    if req.path == "/read" {
+        return json_response(200u16, "{\"ok\":true,\"read\":true}")
+    }
+    if req.path == "/denied" {
+        return error_response(403u16, "forbidden")
+    }
+    error_response(404u16, "not found")
+}
+
+priv fn wake_send_followup(mut db: bsqlite.Database, port: u16, method: str, path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+    let conn: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => .None }
+    match move conn {
+        .Some(cfd) => {
+            let wire = "${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let t0 = std.sys.Clock.now().to_i64()
+            try { std.sys.Net.send(cfd, std.bytes.of_str(wire).view_of())? } catch { std.sys.IoError { .. } => () }
+            let raw = std.os.into_raw(move cfd)
+            let _ = try db.exec_params("UPDATE wake_state SET sent_ns = ?1, client_fd = ?2 WHERE id = 1", [sql_int(t0), sql_int(raw.to_i64())])
+        }
+        .None => ()
+    }
+}
+
+priv fn wake_pull(mut db: bsqlite.Database, s: SseStream, port: u16, method: str, path: str) -> SseTick needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    if s.cursor == 0u64 {
+        wake_send_followup(mut db, port, method, path)
+        return SseTick { frames: "", cursor: 1u64, done: false }
+    }
+    let now_ns = std.sys.Clock.now().to_i64()
+    let _ = try db.exec_params("UPDATE wake_state SET wake_ns = ?1 WHERE id = 1", [sql_int(now_ns)])
+    let val = try {
+        let rs = db.query("SELECT val FROM wake_state WHERE id = 1")?
+        if rs.rows.is_empty() { "" } else { row_str(rs.rows[0u64], 0u64) }
+    } catch {
+        _ => ""
+    }
+    SseTick {
+        frames: format_sse_frame("board", "{\"val\":\"${val}\"}"),
+        cursor: s.cursor + 1u64,
+        done: true,
+    }
+}
+
+priv fn run_sse_wake_probe(
+    root: str,
+    tag: str,
+    wake_on_write: bool,
+    sse_tick_ms: i64,
+    method: str,
+    path: str,
+) -> (i64, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll } fails { std.sys.IoError, bsqlite.Error } {
+    let db = open_wal_db(std.path.join(root, "${tag}.db"))?
+    defer bsqlite.Database.close(move db)
+    wake_init_db(mut db)?
+
+    let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+    let listener = bound.0
+    let port = bound.1
+    defer std.sys.Net.close_quiet(move listener)
+    let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+    let c_sse = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move c_sse)
+    std.sys.Net.send(c_sse, std.bytes.of_str("GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").view_of())?
+
+    let cfg = PolledServerConfig {
+        host: "127.0.0.1",
+        port: port,
+        read_timeout_ms: 2_000i64,
+        idle_max_ms: 2_000i64,
+        max_requests: 2u64,
+        sse_tick_ms: sse_tick_ms,
+        sse_wake_on_write: wake_on_write,
+        security: default_security_policy(),
+    }
+    let served = serve_polled_streaming_db(
+        listener,
+        mut db,
+        cfg,
+        { mut hdb, req => wake_handler(mut hdb, req) },
+        { mut hdb, s => wake_pull(mut hdb, s, port, method, path) },
+    )
+    assert served == .Ok(2u64)
+
+    let rs = db.query("SELECT sent_ns, wake_ns, client_fd FROM wake_state WHERE id = 1")?
+    let sent_ns = row_i64(rs.rows[0u64], 0u64)
+    let wake_ns = row_i64(rs.rows[0u64], 1u64)
+    let cfd_raw = row_i64(rs.rows[0u64], 2u64).to_i32()
+    assert sent_ns > 0i64 && wake_ns >= sent_ns && cfd_raw >= 0i32
+
+    let c_req = std.os.from_raw(cfd_raw)
+    defer std.sys.Net.close_quiet(move c_req)
+    let req_resp = v3_text(v3_recv_all(c_req)?)
+    let sse_resp = v3_text(v3_recv_all(c_sse)?)
+    (wake_ns - sent_ns, req_resp, sse_resp)
+}
+
+test "polled server: sse_wake_on_write wakes open SSE on same pass for POST (<50ms) but not GET" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-sse-wake")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Poll.Live } {
+            // 1. POST with sse_wake_on_write=true wakes SSE immediately (< 50 ms even with 500 ms tick).
+            let post_res = run_sse_wake_probe(root, "post-wake", true, 500i64, "POST", "/mutate")?
+            let post_ms = post_res.0 / 1_000_000i64
+            assert post_ms < 50i64
+            assert post_res.1.starts_with("HTTP/1.1 200 OK\r\n")
+            assert post_res.2.contains("event: board\ndata: {\"val\":\"POST\"}\n\n")
+
+            // 2. PUT also wakes SSE immediately (< 50 ms).
+            let put_res = run_sse_wake_probe(root, "put-wake", true, 500i64, "PUT", "/mutate")?
+            let put_ms = put_res.0 / 1_000_000i64
+            assert put_ms < 50i64
+            assert put_res.2.contains("event: board\ndata: {\"val\":\"PUT\"}\n\n")
+
+            // 3. GET with sse_wake_on_write=true does NOT prematurely wake the SSE stream.
+            let get_res = run_sse_wake_probe(root, "get-nowake", true, 500i64, "GET", "/read")?
+            let get_ms = get_res.0 / 1_000_000i64
+            assert get_ms >= 400i64
+            assert get_res.1.starts_with("HTTP/1.1 200 OK\r\n")
+            assert get_res.2.contains("event: board\ndata: {\"val\":\"init\"}\n\n")
+
+            // 4. POST with sse_wake_on_write=false (default) waits for the normal tick interval.
+            let off_res = run_sse_wake_probe(root, "post-nowake", false, 500i64, "POST", "/mutate")?
+            let off_ms = off_res.0 / 1_000_000i64
+            assert off_ms >= 400i64
+            assert off_res.2.contains("event: board\ndata: {\"val\":\"POST\"}\n\n")
+
+            // 5. Security (R2): rejected POST (403) does NOT wake live SSE streams (blocks amplification DoS).
+            let deny_res = run_sse_wake_probe(root, "post-denied", true, 500i64, "POST", "/denied")?
+            let deny_ms = deny_res.0 / 1_000_000i64
+            assert deny_ms >= 400i64
+            assert deny_res.1.starts_with("HTTP/1.1 403 Forbidden\r\n")
+            assert deny_res.2.contains("event: board\ndata: {\"val\":\"init\"}\n\n")
+        }
+    }
+}

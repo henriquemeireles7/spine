@@ -1,0 +1,787 @@
+namespace getzeny.web_core
+
+// cl-c510 conformance & lifecycle tests for async request parking, extra pollable fds,
+// PolledContext, active-conn cap + oldest-idle eviction, write timeout, 431/413/417/100-continue,
+// client disconnect while parked, 504 park timeout, and keep-alive reuse after parked completion.
+
+priv fn park_read_until(fd: std.os.Fd, needle: str, timeout_ms: i64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let deadline = now_ms() + timeout_ms
+    while now_ms() < deadline {
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, 4096u64)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(0u64) => break
+            .Ok(_) => {
+                let s = std.text.from_utf8_lossy(buf.view_of())
+                if s.contains(needle) {
+                    let _bk = try std.sys.Net.set_nonblocking(fd, false)
+                    return s
+                }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock { std.time.sleep(std.time.millis(2i64)) } else { break }
+            }
+        }
+    }
+    let _bk = try std.sys.Net.set_nonblocking(fd, false)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn make_socket_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+    let l = bound.0
+    defer std.sys.Net.close_quiet(move l)
+    let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: bound.1 }
+    let a = std.sys.Net.connect(addr, .None)?
+    let b = try {
+        std.sys.Net.accept(l)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move a)
+            fail e
+        }
+    }
+    let _nba = try std.sys.Net.set_nonblocking(a, true)
+    let _nbb = try std.sys.Net.set_nonblocking(b, true)
+    (move a, move b)
+}
+
+priv fn park_db_set(mut db: bsqlite.Database, key: str, val: i64) needs { std.sys.Fs } {
+    let _ = try db.exec_params("INSERT OR REPLACE INTO pkv(k, v) VALUES (?1, ?2)", [sql_text(key), sql_int(val)])
+}
+
+priv fn park_db_get(mut db: bsqlite.Database, key: str) -> i64 needs { std.sys.Fs } {
+    let rs = try { db.query_params("SELECT v FROM pkv WHERE k = ?1", [sql_text(key)])? } catch { _ => return 0i64 }
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+priv fn init_pkv(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE pkv(k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
+}
+
+test "cl-c510: HandlerOutcome Reply and Park with complete_parked from on_tick and unknown token safety" {
+    provide { std.sys.Host } {
+        let fds_before = open_fd_count()
+        {
+            let dir = std.r#test.TempDir.with_prefix("wc-c510-basic")?
+            let root = dir.path()
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = open_wal_db(std.path.join(root, "basic.db"))?
+            defer bsqlite.Database.close(move db)
+            init_pkv(mut db)?
+
+            let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+            let listener = bound.0
+            let port = bound.1
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+            let c_fast = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_fast)
+            std.sys.Net.send(c_fast, std.bytes.of_str("GET /fast HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            let c_slow = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_slow)
+            std.sys.Net.send(c_slow, std.bytes.of_str("GET /slow HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: 1_500i64,
+                idle_max_ms: 1_500i64,
+                max_requests: 2u64,
+                tick_interval_ms: 10i64,
+                security: default_security_policy(),
+            }
+            let served = provide { std.sys.Poll.Live } {
+                serve_polled_async_listener_db(
+                    listener,
+                    mut db,
+                    cfg,
+                    { mut hdb, req, mut ctx =>
+                        if req.path == "/slow" {
+                            let tok = ctx.alloc_park_token()
+                            park_db_set(mut hdb, "tok", tok.to_i64())
+                            return outcome_park(tok)
+                        }
+                        outcome_reply(json_response(200u16, "{\"fast\":true}"))
+                    },
+                    { mut hdb, _evs, mut ctx =>
+                        let tok_i = park_db_get(mut hdb, "tok")
+                        if tok_i > 0i64 && ctx.is_parked(tok_i.to_u64()) {
+                            let ok1 = ctx.complete_parked(tok_i.to_u64(), json_response(200u16, "{\"parked\":\"completed\"}"))
+                            let ok2 = complete_parked(mut ctx, tok_i.to_u64(), json_response(200u16, "{\"dup\":true}"))
+                            let ok3 = ctx.complete_parked(999_999u64, json_response(200u16, "{\"ghost\":true}"))
+                            park_db_set(mut hdb, "ok1", if ok1 { 1i64 } else { 0i64 })
+                            park_db_set(mut hdb, "ok2", if ok2 { 1i64 } else { 0i64 })
+                            park_db_set(mut hdb, "ok3", if ok3 { 1i64 } else { 0i64 })
+                        }
+                    },
+                    { _hdb, _s => sse_tick_done() },
+                )
+            }
+            assert served == .Ok(2u64)
+            assert park_db_get(mut db, "ok1") == 1i64
+            assert park_db_get(mut db, "ok2") == 0i64
+            assert park_db_get(mut db, "ok3") == 0i64
+
+            let fast_resp = v3_text(v3_recv_all(c_fast)?)
+            assert fast_resp.starts_with("HTTP/1.1 200 OK\r\n") && fast_resp.contains("{\"fast\":true}")
+            let slow_resp = v3_text(v3_recv_all(c_slow)?)
+            assert slow_resp.starts_with("HTTP/1.1 200 OK\r\n") && slow_resp.contains("{\"parked\":\"completed\"}")
+        }
+        assert open_fd_count() == fds_before
+    }
+}
+
+test "cl-c510: extra pollable socket fd wakes Poller immediately and completes parked request" {
+    provide { std.sys.Host } {
+        let fds_before = open_fd_count()
+        {
+            let dir = std.r#test.TempDir.with_prefix("wc-c510-extfd")?
+            let root = dir.path()
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = open_wal_db(std.path.join(root, "ext.db"))?
+            defer bsqlite.Database.close(move db)
+            init_pkv(mut db)?
+
+            let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+            let listener = bound.0
+            let port = bound.1
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+            // Upstream socket pair: `up_rx` is registered as an extra fd in Poller; `up_tx` writes to it.
+            let pair = make_socket_pair()?
+            let up_rx = pair.0
+            let up_tx = pair.1
+            defer std.sys.Net.close_quiet(move up_rx)
+            defer std.sys.Net.close_quiet(move up_tx)
+            let up_rx_raw = up_rx.borrow().raw_fd()
+            let up_tx_raw = up_tx.borrow().raw_fd()
+
+            let c_proxy = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_proxy)
+            std.sys.Net.send(c_proxy, std.bytes.of_str("GET /proxy HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            let c_hz = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_hz)
+            std.sys.Net.send(c_hz, std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            // tick_interval_ms = 0: proves the extra fd itself wakes the Poller without polling timer!
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: 2_000i64,
+                idle_max_ms: 2_000i64,
+                park_timeout_ms: 3_000i64,
+                max_requests: 2u64,
+                tick_interval_ms: 0i64,
+                security: default_security_policy(),
+            }
+            let served = provide { std.sys.Poll.Live } {
+                serve_polled_async_listener_db(
+                    listener,
+                    mut db,
+                    cfg,
+                    { mut hdb, req, mut ctx =>
+                        if req.path == "/proxy" {
+                            let tok = ctx.alloc_park_token()
+                            let reg_ok = ctx.register_extra_fd(up_rx_raw, tok, .Write)
+                            let mod_ok = ctx.modify_extra_fd(up_rx_raw, .Read)
+                            let dup_ok = ctx.register_extra_fd(up_rx_raw, tok, .Read)
+                            park_db_set(mut hdb, "reg_ok", if reg_ok && mod_ok && !dup_ok { 1i64 } else { 0i64 })
+                            // Trigger upstream payload after /healthz or immediately from peer end.
+                            send_raw_str(up_tx_raw, "{\"upstream\":\"freewill_ok\"}")
+                            return outcome_park(tok)
+                        }
+                        outcome_reply(json_response(200u16, "{\"hz\":true}"))
+                    },
+                    { mut hdb, evs, mut ctx =>
+                        for ev in evs {
+                            if ev.raw_fd == up_rx_raw && ev.readable {
+                                let fd = std.os.from_raw(ev.raw_fd)
+                                let buf = std.bytes.Bytes.with_capacity(256u64)
+                                let _n = try std.sys.Net.recv_upto(fd, mut buf, 256u64)
+                                let _k = std.os.into_raw(move fd)
+                                let unreg = ctx.unregister_extra_fd(ev.raw_fd)
+                                park_db_set(mut hdb, "unreg_ok", if unreg && ctx.extra_fd_count() == 0u64 { 1i64 } else { 0i64 })
+                                let payload = std.text.from_utf8_lossy(buf.view_of())
+                                let _ok = ctx.complete_parked(ev.tag, json_response(200u16, payload))
+                            }
+                        }
+                    },
+                    { _hdb, _s => sse_tick_done() },
+                )
+            }
+            assert served == .Ok(2u64)
+            assert park_db_get(mut db, "reg_ok") == 1i64
+            assert park_db_get(mut db, "unreg_ok") == 1i64
+            let hz_resp = v3_text(v3_recv_all(c_hz)?)
+            assert hz_resp.starts_with("HTTP/1.1 200 OK\r\n") && hz_resp.contains("{\"hz\":true}")
+            let px_resp = v3_text(v3_recv_all(c_proxy)?)
+            assert px_resp.starts_with("HTTP/1.1 200 OK\r\n") && px_resp.contains("{\"upstream\":\"freewill_ok\"}")
+        }
+        assert open_fd_count() == fds_before
+    }
+}
+
+test "cl-c510: client disconnect while parked cleans fd reports disconnect and complete_parked returns false" {
+    provide { std.sys.Host } {
+        let fds_before = open_fd_count()
+        {
+            let dir = std.r#test.TempDir.with_prefix("wc-c510-disc")?
+            let root = dir.path()
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = open_wal_db(std.path.join(root, "disc.db"))?
+            defer bsqlite.Database.close(move db)
+            init_pkv(mut db)?
+
+            let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+            let listener = bound.0
+            let port = bound.1
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+            let c_drop = std.sys.Net.connect(addr, .None)?
+            let drop_raw = std.os.into_raw(move c_drop)
+            send_raw_str(drop_raw, "GET /wait HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: 2_000i64,
+                idle_max_ms: 2_000i64,
+                park_timeout_ms: 5_000i64,
+                tick_interval_ms: 10i64,
+                security: default_security_policy(),
+            }
+            let served = provide { std.sys.Poll.Live } {
+                serve_polled_async_listener_db(
+                    listener,
+                    mut db,
+                    cfg,
+                    { mut hdb, req, mut ctx =>
+                        if req.path == "/wait" {
+                            let tok = ctx.alloc_park_token()
+                            park_db_set(mut hdb, "tok", tok.to_i64())
+                            return outcome_park(tok)
+                        }
+                        outcome_reply(json_response(200u16, "{}"))
+                    },
+                    { mut hdb, _evs, mut ctx =>
+                        let closed_client = park_db_get(mut hdb, "closed_client")
+                        let tok_i = park_db_get(mut hdb, "tok")
+                        if tok_i > 0i64 && closed_client == 0i64 {
+                            // Peer disconnects while parked!
+                            std.sys.Net.close_quiet(std.os.from_raw(drop_raw))
+                            park_db_set(mut hdb, "closed_client", 1i64)
+                            return
+                        }
+                        let disc = ctx.take_disconnected_parked()
+                        if !disc.is_empty() && tok_i > 0i64 {
+                            let late_ok = ctx.complete_parked(tok_i.to_u64(), json_response(200u16, "{\"late\":true}"))
+                            park_db_set(mut hdb, "saw_disc", if disc[0u64] == tok_i.to_u64() { 1i64 } else { 0i64 })
+                            park_db_set(mut hdb, "late_ok", if late_ok { 1i64 } else { 0i64 })
+                            park_db_set(mut hdb, "pk_rem", ctx.parked_count().to_i64())
+                            ctx.request_stop()
+                        }
+                    },
+                    { _hdb, _s => sse_tick_done() },
+                )
+            }
+            assert served == .Ok(0u64)
+            assert park_db_get(mut db, "saw_disc") == 1i64
+            assert park_db_get(mut db, "late_ok") == 0i64
+            assert park_db_get(mut db, "pk_rem") == 0i64
+        }
+        assert open_fd_count() == fds_before
+    }
+}
+
+test "cl-c510: parked timeout sends 504 Gateway Timeout and max_parked cap rejects excess with 503" {
+    provide { std.sys.Host } {
+        let fds_before = open_fd_count()
+        {
+            let dir = std.r#test.TempDir.with_prefix("wc-c510-504")?
+            let root = dir.path()
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = open_wal_db(std.path.join(root, "t504.db"))?
+            defer bsqlite.Database.close(move db)
+            init_pkv(mut db)?
+
+            let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+            let listener = bound.0
+            let port = bound.1
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+            let c1 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c1)
+            std.sys.Net.send(c1, std.bytes.of_str("GET /stall1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            let c2 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c2)
+            std.sys.Net.send(c2, std.bytes.of_str("GET /stall2 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: 2_000i64,
+                idle_max_ms: 2_000i64,
+                park_timeout_ms: 2_000i64,
+                max_parked: 1u64,
+                max_requests: 2u64,
+                security: default_security_policy(),
+            }
+            let served = provide { std.sys.Poll.Live } {
+                serve_polled_async_listener_db(
+                    listener,
+                    mut db,
+                    cfg,
+                    { _hdb, _req, mut ctx =>
+                        let tok = ctx.alloc_park_token()
+                        ctx.set_next_park_timeout_ms(120i64)
+                        outcome_park(tok)
+                    },
+                    { _hdb, _evs, mut _ctx => () },
+                    { _hdb, _s => sse_tick_done() },
+                )
+            }
+            assert served == .Ok(2u64)
+            let r1 = v3_text(v3_recv_all(c1)?)
+            let r2 = v3_text(v3_recv_all(c2)?)
+            let got_504 = r1.starts_with("HTTP/1.1 504 Gateway Timeout\r\n") || r2.starts_with("HTTP/1.1 504 Gateway Timeout\r\n")
+            let got_503 = r1.starts_with("HTTP/1.1 503 Service Unavailable\r\n") || r2.starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+            assert got_504 && got_503
+        }
+        assert open_fd_count() == fds_before
+    }
+}
+
+test "cl-c510: keep-alive connection is reused cleanly after a parked response completes" {
+    provide { std.sys.Host } {
+        let fds_before = open_fd_count()
+        {
+            let dir = std.r#test.TempDir.with_prefix("wc-c510-ka")?
+            let root = dir.path()
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = open_wal_db(std.path.join(root, "ka.db"))?
+            defer bsqlite.Database.close(move db)
+            init_pkv(mut db)?
+
+            let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+            let listener = bound.0
+            let port = bound.1
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+            let c = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c)
+            let _nb = std.sys.Net.set_nonblocking(c, true)?
+            let c_raw = c.borrow().raw_fd()
+            std.sys.Net.send(c, std.bytes.of_str("GET /first-parked HTTP/1.1\r\nHost: t\r\n\r\n").view_of())?
+
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: 2_000i64,
+                idle_max_ms: 2_000i64,
+                keep_alive: true,
+                keep_alive_max: 10u64,
+                max_requests: 2u64,
+                tick_interval_ms: 10i64,
+                security: default_security_policy(),
+            }
+            let served = provide { std.sys.Poll.Live } {
+                serve_polled_async_listener_db(
+                    listener,
+                    mut db,
+                    cfg,
+                    { mut hdb, req, mut ctx =>
+                        if req.path == "/first-parked" {
+                            let tok = ctx.alloc_park_token()
+                            park_db_set(mut hdb, "ka_tok", tok.to_i64())
+                            return outcome_park(tok)
+                        }
+                        outcome_reply(json_response(200u16, "{\"second\":\"${req.path}\"}"))
+                    },
+                    { mut hdb, _evs, mut ctx =>
+                        let tok_i = park_db_get(mut hdb, "ka_tok")
+                        if tok_i > 0i64 && ctx.is_parked(tok_i.to_u64()) {
+                            let ok = ctx.complete_parked(tok_i.to_u64(), json_response(200u16, "{\"first\":\"parked_ka\"}"))
+                            if ok {
+                                // Send second HTTP/1.1 request on the SAME keep-alive TCP socket!
+                                send_raw_str(c_raw, "GET /second-same-conn HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                            }
+                        }
+                    },
+                    { _hdb, _s => sse_tick_done() },
+                )
+            }
+            assert served == .Ok(2u64)
+            let _bk = std.sys.Net.set_nonblocking(c, false)?
+            let wire = v3_text(v3_recv_all(c)?)
+            assert wire.contains("Connection: keep-alive\r\n")
+            assert wire.contains("{\"first\":\"parked_ka\"}")
+            assert wire.contains("{\"second\":\"/second-same-conn\"}")
+        }
+        assert open_fd_count() == fds_before
+    }
+}
+
+test "cl-c510: active-conn cap evicts oldest idle and never evicts a live parked request" {
+    provide { std.sys.Host } {
+        let fds_before = open_fd_count()
+        {
+            let dir = std.r#test.TempDir.with_prefix("wc-c510-evict")?
+            let root = dir.path()
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = open_wal_db(std.path.join(root, "evict.db"))?
+            defer bsqlite.Database.close(move db)
+            init_pkv(mut db)?
+
+            let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+            let listener = bound.0
+            let port = bound.1
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+            // max_conns = 2: 1 idle conn + 1 live parked conn, then a 3rd conn arrives.
+            // Must evict c_idle (EOF) and keep c_park alive!
+            let c_idle = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_idle)
+
+            let c_park = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_park)
+            std.sys.Net.send(c_park, std.bytes.of_str("GET /park HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            let c_ok = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_ok)
+            std.sys.Net.send(c_ok, std.bytes.of_str("GET /ok HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: 1_500i64,
+                idle_max_ms: 2_000i64,
+                idle_cap: 2u64,
+                max_conns: 2u64,
+                max_requests: 2u64,
+                tick_interval_ms: 10i64,
+                security: default_security_policy(),
+            }
+            let served = provide { std.sys.Poll.Live } {
+                serve_polled_async_listener_db(
+                    listener,
+                    mut db,
+                    cfg,
+                    { mut hdb, req, mut ctx =>
+                        if req.path == "/park" {
+                            let tok = ctx.alloc_park_token()
+                            park_db_set(mut hdb, "pk", tok.to_i64())
+                            return outcome_park(tok)
+                        }
+                        let pk = park_db_get(mut hdb, "pk")
+                        if pk > 0i64 {
+                            let _ = ctx.complete_parked(pk.to_u64(), json_response(200u16, "{\"park_survived\":true}"))
+                        }
+                        outcome_reply(json_response(200u16, "{\"ok\":true}"))
+                    },
+                    { mut hdb, _evs, mut ctx =>
+                        let pk = park_db_get(mut hdb, "pk")
+                        if pk > 0i64 && ctx.is_parked(pk.to_u64()) {
+                            let _ = ctx.complete_parked(pk.to_u64(), json_response(200u16, "{\"park_survived\":true}"))
+                        }
+                    },
+                    { _hdb, _s => sse_tick_done() },
+                )
+            }
+            assert served == .Ok(2u64)
+            assert v3_recv_all(c_idle)?.is_empty()
+            let pk_resp = v3_text(v3_recv_all(c_park)?)
+            assert pk_resp.starts_with("HTTP/1.1 200 OK\r\n") && pk_resp.contains("{\"park_survived\":true}")
+            let ok_resp = v3_text(v3_recv_all(c_ok)?)
+            assert ok_resp.starts_with("HTTP/1.1 200 OK\r\n") && ok_resp.contains("{\"ok\":true}")
+        }
+        assert open_fd_count() == fds_before
+    }
+}
+
+test "cl-c510: write_timeout_ms evicts stalled writer without blocking concurrent /healthz" {
+    provide { std.sys.Host } {
+        let fds_before = open_fd_count()
+        {
+            let dir = std.r#test.TempDir.with_prefix("wc-c510-wto")?
+            let root = dir.path()
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = open_wal_db(std.path.join(root, "wto.db"))?
+            defer bsqlite.Database.close(move db)
+            init_pkv(mut db)?
+
+            let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+            let listener = bound.0
+            let port = bound.1
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+            // Stalled reader asks for 12 MB response and never reads, filling socket send buffer.
+            let c_stalled = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_stalled)
+            std.sys.Net.send(c_stalled, std.bytes.of_str("GET /huge HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            let c_hz = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_hz)
+            std.sys.Net.send(c_hz, std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: 2_000i64,
+                idle_max_ms: 2_000i64,
+                write_timeout_ms: 250i64,
+                tick_interval_ms: 20i64,
+                security: default_security_policy(),
+            }
+            // Prebuild a 12 MB payload using doubling chunks so debug-mode test runtime
+            // does not eat into the write_timeout_ms budget before /healthz runs.
+            let huge = std.bytes.Bytes.with_capacity(12u64 * 1_048_576u64)
+            let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+            for _ in 0u64..65_536u64 { chunk.push_byte('x') }
+            let chunk_vec = chunk.into_vec()
+            for _ in 0u64..192u64 { huge.push_bytes(chunk_vec.view_of()) }
+            let huge_vec = huge.into_vec()
+
+            let t0 = now_ms()
+            let served = provide { std.sys.Poll.Live } {
+                serve_polled_async_listener_db(
+                    listener,
+                    mut db,
+                    cfg,
+                    { mut hdb, req, mut _ctx =>
+                        if req.path == "/huge" {
+                            return outcome_reply(HttpResponse { content_type: "application/octet-stream", body_bytes: huge_vec.clone() })
+                        }
+                        park_db_set(mut hdb, "hz_ms", now_ms() - t0)
+                        outcome_reply(json_response(200u16, "{\"hz\":true}"))
+                    },
+                    { mut hdb, _evs, mut ctx =>
+                        // Stop once both requests were served and the stalled writer timed out and dropped!
+                        if ctx.active_conn_count() == 0u64 && now_ms() - t0 >= 200i64 {
+                            park_db_set(mut hdb, "evict_ms", now_ms() - t0)
+                            ctx.request_stop()
+                        }
+                    },
+                    { _hdb, _s => sse_tick_done() },
+                )
+            }
+            assert served == .Ok(2u64)
+            let hz_ms = park_db_get(mut db, "hz_ms")
+            let evict_ms = park_db_get(mut db, "evict_ms")
+            assert hz_ms >= 0i64 && hz_ms < evict_ms && hz_ms < 200i64
+            let hz_resp = v3_text(v3_recv_all(c_hz)?)
+            assert hz_resp.starts_with("HTTP/1.1 200 OK\r\n") && hz_resp.contains("{\"hz\":true}")
+        }
+        assert open_fd_count() == fds_before
+    }
+}
+
+priv fn probe_expect_and_bounds(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+    // 1. Expect: 100-continue -> server sends 100 Continue, client sends body, gets 200 OK.
+    let c100 = try { std.sys.Net.connect(addr, .None)? } catch { _ => return false }
+    let body = "{\"msg\":\"continue_ok\"}"
+    let _ = try std.sys.Net.send(c100, std.bytes.of_str("POST /echo HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nSec-Fetch-Site: same-origin\r\nExpect: 100-continue\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n").view_of())
+    let interim = park_read_until(c100, "100 Continue\r\n\r\n", 1_000i64)
+    let _ = try std.sys.Net.send(c100, std.bytes.of_str(body).view_of())
+    let r200 = try { v3_text(v3_recv_all(c100)?) } catch { _ => "" }
+    std.sys.Net.close_quiet(move c100)
+
+    // 2. Unsupported Expect -> 417 Expectation Failed (never 100 Continue).
+    let c417 = try { std.sys.Net.connect(addr, .None)? } catch { _ => return false }
+    let _ = try std.sys.Net.send(c417, std.bytes.of_str("POST /echo HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nExpect: custom-token\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").view_of())
+    let r417 = try { v3_text(v3_recv_all(c417)?) } catch { _ => "" }
+    std.sys.Net.close_quiet(move c417)
+
+    // 3. Expect: 100-continue with forbidden Origin -> 403 Forbidden immediately (never 100 Continue).
+    let c403 = try { std.sys.Net.connect(addr, .None)? } catch { _ => return false }
+    let _ = try std.sys.Net.send(c403, std.bytes.of_str("POST /echo HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: https://evil.example\r\nExpect: 100-continue\r\nContent-Length: 10\r\nConnection: close\r\n\r\n").view_of())
+    let r403 = try { v3_text(v3_recv_all(c403)?) } catch { _ => "" }
+    std.sys.Net.close_quiet(move c403)
+
+    // 4. Expect: 100-continue with oversized Content-Length -> 413 Payload Too Large (never 100 Continue).
+    let c413 = try { std.sys.Net.connect(addr, .None)? } catch { _ => return false }
+    let _ = try std.sys.Net.send(c413, std.bytes.of_str("POST /echo HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nExpect: 100-continue\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n").view_of())
+    let r413 = try { v3_text(v3_recv_all(c413)?) } catch { _ => "" }
+    std.sys.Net.close_quiet(move c413)
+
+    // 5. Oversized headers -> 431 Request Header Fields Too Large.
+    let c431 = try { std.sys.Net.connect(addr, .None)? } catch { _ => return false }
+    let big = std.bytes.Bytes.with_capacity(MAX_HTTP_HEADER_BYTES + 128u64)
+    big.push_bytes("GET /echo HTTP/1.1\r\nX-Pad: ")
+    let i = 0u64
+    while i < MAX_HTTP_HEADER_BYTES + 32u64 { big.push_byte('a'); i += 1u64 }
+    let _nb = try std.sys.Net.set_nonblocking(c431, true)
+    let _w = try std.sys.Net.send(c431, big.view_of())
+    let _bk = try std.sys.Net.set_nonblocking(c431, false)
+    let r431 = try { v3_text(v3_recv_all(c431)?) } catch { _ => "" }
+    std.sys.Net.close_quiet(move c431)
+
+    interim.starts_with("HTTP/1.1 100 Continue\r\n\r\n")
+        && r200.starts_with("HTTP/1.1 200 OK\r\n") && r200.contains("continue_ok")
+        && r417.starts_with("HTTP/1.1 417 Expectation Failed\r\n") && !r417.contains("100 Continue")
+        && r403.starts_with("HTTP/1.1 403 Forbidden\r\n") && !r403.contains("100 Continue")
+        && r413.starts_with("HTTP/1.1 413 Payload Too Large\r\n") && !r413.contains("100 Continue")
+        && r431.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n")
+}
+
+test "cl-c510: Expect 100-continue, 417, 403 pre-body guard, 413, and 431 conformance" {
+    provide { std.sys.Host } {
+        let fds_before = open_fd_count()
+        {
+            let dir = std.r#test.TempDir.with_prefix("wc-c510-http")?
+            let root = dir.path()
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = open_wal_db(std.path.join(root, "http.db"))?
+            defer bsqlite.Database.close(move db)
+
+            let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+            let listener = bound.0
+            let port = bound.1
+            defer std.sys.Net.close_quiet(move listener)
+
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: 2_000i64,
+                idle_max_ms: 2_000i64,
+                max_body_bytes: 512u64,
+                max_requests: 5u64,
+                same_origin_mutations: true,
+                security: default_security_policy(),
+            }
+            let (served, ok) = provide { std.tasks.PoolTasks } {
+                scope {
+                    let t = fork { probe_expect_and_bounds(port) }
+                    let served = provide { std.sys.Poll.Live } {
+                        serve_polled_async_listener_db(
+                            listener,
+                            mut db,
+                            cfg,
+                            { _hdb, req, mut _ctx => outcome_reply(json_response(200u16, req.body)) },
+                            { _hdb, _evs, mut _ctx => () },
+                            { _hdb, _s => sse_tick_done() },
+                        )
+                    }
+                    let ok = std.tasks.Task.join_ok(move t)
+                    (served, ok)
+                }
+            }
+            assert served == .Ok(5u64)
+            assert ok
+        }
+        assert open_fd_count() == fds_before
+    }
+}
+
+test "cl-c510: bounded max_tick_events caps extra-fd work per tick and wake_sse wakes live stream" {
+    provide { std.sys.Host } {
+        let fds_before = open_fd_count()
+        {
+            let dir = std.r#test.TempDir.with_prefix("wc-c510-bound")?
+            let root = dir.path()
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = open_wal_db(std.path.join(root, "bound.db"))?
+            defer bsqlite.Database.close(move db)
+            init_pkv(mut db)?
+
+            let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+            let listener = bound.0
+            let port = bound.1
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+            let p1 = make_socket_pair()?
+            let p1a = p1.0
+            let p1b = p1.1
+            defer std.sys.Net.close_quiet(move p1a)
+            defer std.sys.Net.close_quiet(move p1b)
+            let p2 = make_socket_pair()?
+            let p2a = p2.0
+            let p2b = p2.1
+            defer std.sys.Net.close_quiet(move p2a)
+            defer std.sys.Net.close_quiet(move p2b)
+            let p3 = make_socket_pair()?
+            let p3a = p3.0
+            let p3b = p3.1
+            defer std.sys.Net.close_quiet(move p3a)
+            defer std.sys.Net.close_quiet(move p3b)
+            let rx1 = p1a.borrow().raw_fd()
+            let rx2 = p2a.borrow().raw_fd()
+            let rx3 = p3a.borrow().raw_fd()
+            send_raw_str(p1b.borrow().raw_fd(), "1")
+            send_raw_str(p2b.borrow().raw_fd(), "2")
+            send_raw_str(p3b.borrow().raw_fd(), "3")
+
+            let c_sse = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_sse)
+            std.sys.Net.send(c_sse, std.bytes.of_str("GET /sse HTTP/1.1\r\nHost: t\r\n\r\n").view_of())?
+
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: 2_000i64,
+                idle_max_ms: 2_000i64,
+                sse_tick_ms: 1_000i64,
+                max_requests: 1u64,
+                max_tick_events: 2u64,
+                tick_interval_ms: 10i64,
+                security: default_security_policy(),
+            }
+            let t0 = now_ms()
+            let served = provide { std.sys.Poll.Live } {
+                serve_polled_async_listener_db(
+                    listener,
+                    mut db,
+                    cfg,
+                    { _hdb, req, mut ctx =>
+                        if req.path == "/sse" {
+                            let _ = ctx.register_extra_fd(rx1, 1u64, .Read)
+                            let _ = ctx.register_extra_fd(rx2, 2u64, .Read)
+                            let _ = ctx.register_extra_fd(rx3, 3u64, .Read)
+                            return outcome_reply(sse_stream_response("wake-test", 0u64))
+                        }
+                        outcome_reply(json_response(200u16, "{}"))
+                    },
+                    { mut hdb, evs, mut ctx =>
+                        if evs.len() > 2u64 { park_db_set(mut hdb, "over_cap", 1i64) }
+                        let total = park_db_get(mut hdb, "seen_evs") + evs.len().to_i64()
+                        park_db_set(mut hdb, "seen_evs", total)
+                        for ev in evs {
+                            let _ = ctx.unregister_extra_fd(ev.raw_fd)
+                        }
+                        if total >= 3i64 {
+                            ctx.wake_sse()
+                        }
+                    },
+                    { mut hdb, s =>
+                        if s.cursor == 0u64 {
+                            return SseTick { frames: "", cursor: 1u64, done: false }
+                        }
+                        park_db_set(mut hdb, "sse_wake_ms", now_ms() - t0)
+                        SseTick { frames: format_sse_frame("ready", "{\"ok\":true}"), cursor: 2u64, done: true }
+                    },
+                )
+            }
+            assert served == .Ok(1u64)
+            assert park_db_get(mut db, "over_cap") == 0i64
+            assert park_db_get(mut db, "seen_evs") == 3i64
+            assert park_db_get(mut db, "sse_wake_ms") < 300i64
+            let sse_wire = v3_text(v3_recv_all(c_sse)?)
+            assert sse_wire.contains("event: ready\ndata: {\"ok\":true}\n\n")
+        }
+        assert open_fd_count() == fds_before
+    }
+}

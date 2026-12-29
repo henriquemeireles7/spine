@@ -1,0 +1,695 @@
+namespace getzeny.jobs
+
+test "jobs idempotent enqueue and priority ordering" {
+    assert package_name() == "getzeny.jobs"
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 10_000i64
+        let low = match enqueue_job(mut db, EnqueueRequest {
+            project_id: "eddy",
+            queue: "renders",
+            kind: "export.mp4",
+            payload_json: "{\"clip\":1}",
+            idempotency_key: "clip-1",
+            priority: 1i64,
+        }, now) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        // Duplicate idempotency_key returns existing job without creating a second row.
+        let dup = match enqueue_job(mut db, EnqueueRequest {
+            project_id: "eddy",
+            queue: "renders",
+            kind: "export.mp4",
+            payload_json: "{\"clip\":999}",
+            idempotency_key: "clip-1",
+            priority: 99i64,
+        }, now + 50i64) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert dup.job_id == low.job_id
+        assert dup.priority == 1i64
+
+        // Higher priority job should be claimed first.
+        let high = match enqueue_job(mut db, EnqueueRequest {
+            project_id: "eddy",
+            queue: "renders",
+            kind: "export.mp4",
+            payload_json: "{\"clip\":2}",
+            idempotency_key: "clip-2",
+            priority: 10i64,
+        }, now + 10i64) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        // Future job should not be claimed yet.
+        assert enqueue_job(mut db, EnqueueRequest {
+            project_id: "eddy",
+            queue: "renders",
+            kind: "export.mp4",
+            priority: 100i64,
+            run_after_ms: now + 5_000i64,
+        }, now).is_ok()
+
+        let c1 = claim_next_job(mut db, "eddy", "renders", "worker-a", 1_000i64, now + 20i64)
+        assert c1 is .Some(j1) && j1.job_id == high.job_id && j1.attempts == 1i64 && j1.state == "running"
+
+        let c2 = claim_next_job(mut db, "eddy", "renders", "worker-a", 1_000i64, now + 20i64)
+        assert c2 is .Some(j2) && j2.job_id == low.job_id
+
+        // Third job is still in the future so claim returns None.
+        assert claim_next_job(mut db, "eddy", "renders", "worker-a", 1_000i64, now + 20i64).is_none()
+
+        let st = queue_stats(mut db, "eddy", "renders")
+        assert st.queued == 1i64 && st.running == 2i64 && st.done == 0i64 && st.dead == 0i64
+    }
+}
+
+test "jobs lease expiration crash recovery reclaim and stale worker fencing" {
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 20_000i64
+        let job = match enqueue_job(mut db, EnqueueRequest {
+            project_id: "eddy",
+            queue: "media",
+            kind: "transcribe",
+            max_attempts: 3i64,
+        }, now) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+
+        // Worker-1 claims with 500ms lease and crashes.
+        let first = claim_next_job(mut db, "eddy", "media", "worker-1", 500i64, now)
+        assert first is .Some(f) && f.job_id == job.job_id && f.lease_owner == "worker-1" && f.attempts == 1i64
+
+        // Before lease expires, worker-2 cannot steal it.
+        assert claim_next_job(mut db, "eddy", "media", "worker-2", 500i64, now + 499i64).is_none()
+
+        // After lease expires at now + 500, worker-2 reclaims it.
+        let reclaimed = claim_next_job(mut db, "eddy", "media", "worker-2", 1_000i64, now + 500i64)
+        assert reclaimed is .Some(r) && r.job_id == job.job_id && r.lease_owner == "worker-2" && r.attempts == 2i64
+
+        // Stale worker-1 cannot complete or fail the job.
+        assert complete_job(mut db, "eddy", job.job_id, "worker-1", "{\"ok\":true}", now + 600i64) == .Ok(false)
+        assert fail_job(mut db, "eddy", job.job_id, "worker-1", "stale", 100i64, now + 600i64).is_err()
+
+        // Current lease holder worker-2 completes the job cleanly.
+        assert complete_job(mut db, "eddy", job.job_id, "worker-2", "{\"words\":42}", now + 600i64) == .Ok(true)
+        let done_job = get_job(mut db, "eddy", job.job_id)
+        assert done_job is .Some(dj) && dj.state == "done" && dj.progress_pct == 100i64 && dj.result_json == "{\"words\":42}"
+
+        // Crashed job whose lease expires at max_attempts transitions straight to dead.
+        let one_shot = match enqueue_job(mut db, EnqueueRequest {
+            project_id: "eddy",
+            queue: "media",
+            kind: "once",
+            max_attempts: 1i64,
+        }, now + 700i64) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert claim_next_job(mut db, "eddy", "media", "worker-1", 100i64, now + 700i64).is_some()
+        assert claim_next_job(mut db, "eddy", "media", "worker-2", 100i64, now + 900i64).is_none()
+        let dead_one = get_job(mut db, "eddy", one_shot.job_id)
+        assert dead_one is .Some(dj2) && dj2.state == "dead" && dj2.attempts == 1i64
+    }
+}
+
+test "jobs exponential backoff retries cap at 1h and transition to dead letter queue" {
+    assert compute_backoff_ms(1_000i64, 1i64) == 1_000i64
+    assert compute_backoff_ms(1_000i64, 2i64) == 2_000i64
+    assert compute_backoff_ms(1_000i64, 3i64) == 4_000i64
+    assert compute_backoff_ms(1_000i64, 15i64) == MAX_BACKOFF_MS
+
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 50_000i64
+        let job = match enqueue_job(mut db, EnqueueRequest {
+            project_id: "eddy",
+            queue: "webhooks",
+            kind: "deliver",
+            max_attempts: 3i64,
+        }, now) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+
+        // Attempt 1 fails -> backoff = 1000ms (queued for 51_000)
+        assert claim_next_job(mut db, "eddy", "webhooks", "w1", 5_000i64, now).is_some()
+        let f1 = match fail_job(mut db, "eddy", job.job_id, "w1", "502 bad gateway", 1_000i64, now) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert f1.state == "queued" && f1.run_after_ms == now + 1_000i64 && f1.attempts == 1i64
+        assert claim_next_job(mut db, "eddy", "webhooks", "w1", 5_000i64, now + 999i64).is_none()
+
+        // Attempt 2 fails -> backoff = 2000ms (queued for 53_000)
+        assert claim_next_job(mut db, "eddy", "webhooks", "w1", 5_000i64, now + 1_000i64).is_some()
+        let f2 = match fail_job(mut db, "eddy", job.job_id, "w1", "503 unavailable", 1_000i64, now + 1_000i64) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert f2.state == "queued" && f2.run_after_ms == now + 3_000i64 && f2.attempts == 2i64
+
+        // Attempt 3 fails -> reaches max_attempts=3 -> transitions to dead
+        assert claim_next_job(mut db, "eddy", "webhooks", "w1", 5_000i64, now + 3_000i64).is_some()
+        let f3 = match fail_job(mut db, "eddy", job.job_id, "w1", "timeout", 1_000i64, now + 3_000i64) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert f3.state == "dead" && f3.attempts == 3i64 && f3.last_error == "timeout"
+        assert claim_next_job(mut db, "eddy", "webhooks", "w1", 5_000i64, now + 99_000i64).is_none()
+
+        let st = queue_stats(mut db, "eddy", "webhooks")
+        assert st.dead == 1i64 && st.queued == 0i64 && st.running == 0i64
+    }
+}
+
+test "jobs schedule tick deduplication sse progress frame and cross-tenant isolation" {
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let sched = upsert_schedule(mut db, ScheduleRequest {
+            project_id: "eddy",
+            schedule_id: "daily-digest",
+            queue: "cron",
+            kind: "digest.send",
+            payload_json: "{\"window\":\"24h\"}",
+            interval_ms: 60_000i64,
+            next_run_ms: 120_000i64,
+            enabled: true,
+        })
+        assert sched.is_ok()
+
+        // Disabled schedule does not fire when ticked.
+        assert upsert_schedule(mut db, ScheduleRequest {
+            project_id: "eddy",
+            schedule_id: "paused-job",
+            queue: "cron",
+            kind: "digest.send",
+            interval_ms: 60_000i64,
+            next_run_ms: 100_000i64,
+            enabled: false,
+        }).is_ok()
+
+        // Not due before 120_000
+        assert tick_schedules(mut db, "eddy", 119_999i64).is_empty()
+
+        // First tick at 120_000 enqueues slot 2 with deterministic idempotency key.
+        let batch1 = tick_schedules(mut db, "eddy", 120_000i64)
+        assert batch1.len() == 1u64
+        assert batch1[0u64].idempotency_key == "sched:daily-digest:2"
+
+        // Immediate double-tick produces zero duplicate jobs.
+        assert tick_schedules(mut db, "eddy", 120_000i64).is_empty()
+        assert tick_schedules(mut db, "eddy", 179_999i64).is_empty()
+
+        // Even if schedule is forcibly reset to same slot, idempotency key prevents duplicate row.
+        assert upsert_schedule(mut db, ScheduleRequest {
+            project_id: "eddy",
+            schedule_id: "daily-digest",
+            queue: "cron",
+            kind: "digest.send",
+            payload_json: "{\"window\":\"24h\"}",
+            interval_ms: 60_000i64,
+            next_run_ms: 120_000i64,
+            enabled: true,
+        }).is_ok()
+        assert tick_schedules(mut db, "eddy", 120_000i64).is_empty()
+        let cron_st = queue_stats(mut db, "eddy", "cron")
+        assert cron_st.queued == 1i64
+
+        // Next interval slot (180_000 -> slot 3) fires cleanly.
+        let batch2 = tick_schedules(mut db, "eddy", 180_000i64)
+        assert batch2.len() == 1u64
+        assert batch2[0u64].idempotency_key == "sched:daily-digest:3"
+
+        // SSE progress frame formatting and clamping
+        let jid = batch1[0u64].job_id
+        let sse = match update_progress(mut db, "eddy", jid, 135i64, "rendering frames", 121_000i64) {
+            .Ok(f) => f
+            .Err(_) => { assert false; return }
+        }
+        assert sse.starts_with("event: job.progress\ndata: ")
+        assert sse.ends_with("\n\n")
+        assert sse.contains("\"progress_pct\":100")
+        assert sse.contains("\"progress_msg\":\"rendering frames\"")
+        let sse_zero = match update_progress(mut db, "eddy", jid, -25i64, "queued", 121_500i64) {
+            .Ok(f) => f
+            .Err(_) => { assert false; return }
+        }
+        assert sse_zero.contains("\"progress_pct\":0")
+
+        // Cross-tenant isolation: stucky cannot see, claim, progress, or tick eddy's jobs.
+        assert get_job(mut db, "stucky", jid).is_none()
+        assert claim_next_job(mut db, "stucky", "cron", "w-other", 1_000i64, 180_000i64).is_none()
+        assert update_progress(mut db, "stucky", jid, 50i64, "hijack", 180_000i64).is_err()
+        assert queue_stats(mut db, "stucky", "cron").queued == 0i64
+    }
+}
+
+test "hardening: jobs guards against timestamp and lease overflow in claim, fail, and schedules" {
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+        let max_i64 = 9_223_372_036_854_775_807i64
+        let job = match enqueue_job(mut db, EnqueueRequest {
+            project_id: "eddy",
+            queue: "q1",
+            kind: "work",
+            max_attempts: 3i64,
+        }, 100i64) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        // Negative now_ms or overflowing now_ms + lease_ms rejected safely
+        assert claim_next_job(mut db, "eddy", "q1", "w1", 5_000i64, -1i64).is_none()
+        assert claim_next_job(mut db, "eddy", "q1", "w1", 5_000i64, max_i64 - 100i64).is_none()
+
+        // Valid claim then fail near i64::MAX saturates safely (non-expired lease)
+        assert claim_next_job(mut db, "eddy", "q1", "w1", 5_000i64, max_i64 - 5_000i64).is_some()
+        let f = fail_job(mut db, "eddy", job.job_id, "w1", "err", 10_000i64, max_i64 - 500i64)
+        assert f is .Ok(fj) && fj.run_after_ms == max_i64
+
+        // Schedule near i64::MAX advances without overflow
+        assert upsert_schedule(mut db, ScheduleRequest {
+            project_id: "eddy",
+            schedule_id: "near-max",
+            queue: "q1",
+            kind: "tick",
+            interval_ms: 1_000_000i64,
+            next_run_ms: max_i64 - 500_000i64,
+            enabled: true,
+        }).is_ok()
+        let spawned = tick_schedules(mut db, "eddy", max_i64 - 10i64)
+        assert spawned.len() == 1u64
+    }
+}
+
+test "jobs burst same-ms auto-id uniqueness and batch enqueue idempotency" {
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 1_700_000_000_000i64
+        // 1. Single enqueue_job burst with identical same-ms inputs produces unique auto IDs
+        let single_ids: Vec<str> = []
+        let i = 0i64
+        while i < 40i64 {
+            let rec = match enqueue_job(mut db, EnqueueRequest {
+                project_id: "eddy",
+                queue: "burst",
+                kind: "render.tile",
+                payload_json: "{\"same\":true}",
+                priority: 5i64,
+            }, now) {
+                .Ok(j) => j
+                .Err(_) => { assert false; return }
+            }
+            for prev in single_ids {
+                assert prev != rec.job_id
+            }
+            single_ids.push(rec.job_id)
+            i += 1i64
+        }
+        assert queue_stats(mut db, "eddy", "burst").queued == 40i64
+
+        // 2. enqueue_jobs_batch handles identical same-ms auto IDs + idempotency dedup
+        let seed_idem = match enqueue_job(mut db, EnqueueRequest {
+            project_id: "eddy",
+            queue: "batchq",
+            kind: "export",
+            idempotency_key: "existing-key",
+            priority: 2i64,
+        }, now) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+
+        let batch_reqs: Vec<EnqueueRequest> = []
+        // Duplicate against DB row
+        batch_reqs.push(EnqueueRequest {
+            project_id: "eddy",
+            queue: "batchq",
+            kind: "export",
+            idempotency_key: "existing-key",
+            priority: 99i64,
+        })
+        // Two items sharing an intra-batch idempotency key
+        batch_reqs.push(EnqueueRequest {
+            project_id: "eddy",
+            queue: "batchq",
+            kind: "export",
+            idempotency_key: "intra-key",
+            priority: 7i64,
+        })
+        batch_reqs.push(EnqueueRequest {
+            project_id: "eddy",
+            queue: "batchq",
+            kind: "export",
+            idempotency_key: "intra-key",
+            priority: 88i64,
+        })
+        // 50 identical same-ms auto-ID items
+        let k = 0i64
+        while k < 50i64 {
+            batch_reqs.push(EnqueueRequest {
+                project_id: "eddy",
+                queue: "batchq",
+                kind: "export",
+                payload_json: "{\"same\":true}",
+                priority: 3i64,
+            })
+            k += 1i64
+        }
+
+        let res = match enqueue_jobs_batch(mut db, batch_reqs, now) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert res.len() == 53u64
+        assert res[0u64].job_id == seed_idem.job_id
+        assert res[0u64].priority == 2i64
+        assert res[1u64].job_id == res[2u64].job_id
+        assert res[1u64].priority == 7i64
+        // 1 seed + 1 intra-key + 50 auto = 52 total unique rows
+        assert queue_stats(mut db, "eddy", "batchq").queued == 52i64
+
+        // 3. Invalid batch rolls back atomically (zero partial rows)
+        let bad_reqs: Vec<EnqueueRequest> = [
+            EnqueueRequest { project_id: "eddy", queue: "atomicq", kind: "ok", job_id: "explicit_1" },
+            EnqueueRequest { project_id: "eddy", queue: "atomicq", kind: "ok", job_id: "explicit_1" },
+        ]
+        assert enqueue_jobs_batch(mut db, bad_reqs, now).is_err()
+        assert queue_stats(mut db, "eddy", "atomicq").queued == 0i64
+        assert enqueue_jobs_batch(mut db, [], now) == .Ok([])
+        assert enqueue_jobs_batch(mut db, [], -1i64).is_err()
+    }
+}
+
+test "jobs claim_jobs_batch dropped-worker reclaim and strict backlog ordering" {
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 100_000i64
+        // Enqueue 4 jobs that worker-dead will claim and abandon
+        let dead_reqs: Vec<EnqueueRequest> = [
+            EnqueueRequest { project_id: "eddy", job_id: "exp_high", queue: "q", kind: "k", priority: 20i64, max_attempts: 3i64 },
+            EnqueueRequest { project_id: "eddy", job_id: "exp_mid", queue: "q", kind: "k", priority: 10i64, max_attempts: 3i64 },
+            EnqueueRequest { project_id: "eddy", job_id: "exp_exhausted", queue: "q", kind: "k", priority: 50i64, max_attempts: 1i64 },
+            EnqueueRequest { project_id: "eddy", job_id: "live_running", queue: "q", kind: "k", priority: 40i64, max_attempts: 3i64 },
+        ]
+        assert enqueue_jobs_batch(mut db, dead_reqs, now).is_ok()
+
+        // Claim first 3 with short 500ms lease, 4th with long 50_000ms lease
+        let c_short = match claim_jobs_batch(mut db, "eddy", "q", "worker-dead", 500i64, 3i64, now) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert c_short.len() == 3u64
+        assert c_short[0u64].job_id == "exp_exhausted"
+        assert c_short[1u64].job_id == "live_running"
+        assert c_short[2u64].job_id == "exp_high"
+        // Give live_running a fresh long lease via worker-dead before advancing clock; instead claim exp_mid with long lease
+        let c_long = match claim_jobs_batch(mut db, "eddy", "q", "worker-alive", 50_000i64, 1i64, now) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert c_long.len() == 1u64 && c_long[0u64].job_id == "exp_mid"
+
+        // Add queued jobs with priorities interleaving expired jobs + a future job
+        let queued_reqs: Vec<EnqueueRequest> = [
+            EnqueueRequest { project_id: "eddy", job_id: "q_p30", queue: "q", kind: "k", priority: 30i64, run_after_ms: now + 100i64 },
+            EnqueueRequest { project_id: "eddy", job_id: "q_p20_late", queue: "q", kind: "k", priority: 20i64, run_after_ms: now + 200i64 },
+            EnqueueRequest { project_id: "eddy", job_id: "q_p1", queue: "q", kind: "k", priority: 1i64, run_after_ms: now + 100i64 },
+            EnqueueRequest { project_id: "eddy", job_id: "q_future", queue: "q", kind: "k", priority: 99i64, run_after_ms: now + 99_000i64 },
+        ]
+        assert enqueue_jobs_batch(mut db, queued_reqs, now + 100i64).is_ok()
+
+        // At now + 1_000: exp_exhausted becomes dead; live_running (p40, expired) and exp_high (p20, run_after=now)
+        // are reclaimed alongside q_p30 (p30) and q_p20_late (p20, run_after=now+200) in strict priority/run_after order.
+        let batch = match claim_jobs_batch(mut db, "eddy", "q", "worker-new", 5_000i64, 4i64, now + 1_000i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert batch.len() == 4u64
+        assert batch[0u64].job_id == "live_running" && batch[0u64].attempts == 2i64 && batch[0u64].lease_owner == "worker-new"
+        assert batch[1u64].job_id == "q_p30" && batch[1u64].attempts == 1i64
+        assert batch[2u64].job_id == "exp_high" && batch[2u64].attempts == 2i64
+        assert batch[3u64].job_id == "q_p20_late" && batch[3u64].attempts == 1i64
+
+        // exp_exhausted transitioned to dead; exp_mid still held by worker-alive
+        let dead_rec = get_job(mut db, "eddy", "exp_exhausted")
+        assert dead_rec is .Some(d) && d.state == "dead"
+        let alive_rec = get_job(mut db, "eddy", "exp_mid")
+        assert alive_rec is .Some(a) && a.state == "running" && a.lease_owner == "worker-alive"
+
+        // Cross-tenant isolation and argument guards
+        assert claim_jobs_batch(mut db, "stucky", "q", "w", 1_000i64, 10i64, now + 1_000i64) == .Ok([])
+        assert claim_jobs_batch(mut db, "eddy", "q", "w", 1_000i64, 0i64, now + 1_000i64) == .Ok([])
+        assert claim_jobs_batch(mut db, "eddy", "q", "w", 0i64, 5i64, now + 1_000i64).is_err()
+        assert claim_jobs_batch(mut db, "eddy", "q", "w", 1_000i64, 5i64, -1i64).is_err()
+    }
+}
+
+test "jobs lease-expiry fencing rejects complete_job and fail_job after lease expires" {
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 30_000i64
+        let job = match enqueue_job(mut db, EnqueueRequest {
+            project_id: "eddy",
+            queue: "fence",
+            kind: "work",
+            max_attempts: 3i64,
+        }, now) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert claim_next_job(mut db, "eddy", "fence", "worker-a", 500i64, now).is_some()
+
+        // Exactly at and past lease_until_ms (30_500), even the same worker_id is fenced out.
+        assert complete_job(mut db, "eddy", job.job_id, "worker-a", "{\"ok\":true}", now + 500i64) == .Ok(false)
+        assert complete_job(mut db, "eddy", job.job_id, "worker-a", "{\"ok\":true}", now + 900i64) == .Ok(false)
+        assert fail_job(mut db, "eddy", job.job_id, "worker-a", "late fail", 100i64, now + 500i64).is_err()
+        assert fail_job(mut db, "eddy", job.job_id, "worker-a", "late fail", 100i64, now + 900i64).is_err()
+
+        let still = get_job(mut db, "eddy", job.job_id)
+        assert still is .Some(j) && j.state == "running" && j.lease_owner == "worker-a"
+
+        // Before expiry (now + 499), completion succeeds cleanly.
+        assert complete_job(mut db, "eddy", job.job_id, "worker-a", "{\"ok\":true}", now + 499i64) == .Ok(true)
+    }
+}
+
+test "jobs schedule interval=1 at i64::MAX saturates without overflow and failed enqueue does not advance schedule" {
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+        let max_i64 = 9_223_372_036_854_775_807i64
+
+        assert upsert_schedule(mut db, ScheduleRequest {
+            project_id: "eddy",
+            schedule_id: "max-gap",
+            queue: "cron",
+            kind: "ping",
+            interval_ms: 1i64,
+            next_run_ms: 0i64,
+            enabled: true,
+        }).is_ok()
+        let spawned = tick_schedules(mut db, "eddy", max_i64)
+        assert spawned.len() == 1u64
+        let rs = db.query("SELECT next_run_ms FROM spine_schedules WHERE project_id = 'eddy' AND schedule_id = 'max-gap'")?
+        assert getzeny.web_core.row_i64(rs.rows[0u64], 0u64) == max_i64
+
+        // Corrupt schedule queue directly in DB so enqueue_job_ex fails -> next_run_ms MUST NOT advance.
+        let _ = db.exec("INSERT INTO spine_schedules (project_id, schedule_id, queue, kind, payload_json, interval_ms, next_run_ms, enabled, last_run_ms) VALUES ('eddy', 'bad-sched', 'bad queue!', 'ping', '{}', 60000, 1000, 1, 0)")?
+        let bad_spawned = tick_schedules(mut db, "eddy", 5_000i64)
+        assert bad_spawned.is_empty()
+        let rs2 = db.query("SELECT next_run_ms FROM spine_schedules WHERE project_id = 'eddy' AND schedule_id = 'bad-sched'")?
+        assert getzeny.web_core.row_i64(rs2.rows[0u64], 0u64) == 1_000i64
+    }
+}
+
+// Reference: the pre-lane single query whose exact order the two-lane lookup must reproduce.
+priv fn ref_top_queued_ids(mut db: bsqlite.Database, now_ms: i64, limit: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text("eddy"),
+        getzeny.web_core.sql_text("lanes"),
+        getzeny.web_core.sql_int(now_ms),
+        getzeny.web_core.sql_int(limit),
+    ]
+    let rs = db.query_params("SELECT job_id FROM spine_jobs WHERE project_id = ? AND queue = ? AND state = 'queued' AND run_after_ms <= ? ORDER BY priority DESC, run_after_ms ASC, created_ms ASC, job_id ASC LIMIT ?", params)?
+    let out: Vec<str> = []
+    for r in rs.rows {
+        out.push(getzeny.web_core.row_str(r, 0u64))
+    }
+    out
+}
+
+priv fn job_ids_of(jobs: Vec<JobRecord>) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in jobs {
+        out.push(j.job_id.clone())
+    }
+    out
+}
+
+// Seeds `lanes` with `delayed_bands` all-delayed high bands above 10 mixed due/delayed bands,
+// near-future bands (7..9) that are wholly delayed at `now` and half due at now + 30, plus
+// duplicate run_after/created ties so job_id is the deciding key.
+priv fn seed_lane_jobs(mut db: bsqlite.Database, delayed_bands: i64, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let x: u64 = 0x2545_F491_4F6C_DD1Du64
+    let i: i64 = 0i64
+    while i < 240i64 {
+        x = x.wrapping_mul(6_364_136_223_846_793_005u64).wrapping_add(1_442_695_040_888_963_407u64)
+        let r = (x >> 33u64).to_i64()
+        let high = i % 4i64 == 0i64 && delayed_bands > 0i64
+        let prio = if high { 100i64 + (r % delayed_bands) } else { r % 10i64 }
+        let run_after = if high { now_ms + 50_000i64 + (r % 7i64) } else if prio >= 7i64 { now_ms + 1i64 + (r % 60i64) } else if r % 3i64 == 0i64 { now_ms + 10i64 + (r % 400i64) } else { now_ms - (r % 5i64) * 100i64 }
+        let created = 1_000i64 + (r % 4i64)
+        let params: Vec<bsqlite.OwnedVal> = [
+            getzeny.web_core.sql_text("j_${(r % 997i64)}_${i}"),
+            getzeny.web_core.sql_int(prio),
+            getzeny.web_core.sql_int(run_after),
+            getzeny.web_core.sql_int(created),
+        ]
+        let _ = db.exec_params("INSERT INTO spine_jobs (project_id, job_id, queue, kind, state, priority, run_after_ms, created_ms, updated_ms) VALUES ('eddy', ?, 'lanes', 'k', 'queued', ?, ?, ?, 0)", params)?
+        i += 1i64
+    }
+}
+
+priv fn assert_lane_parity_and_claim_order(delayed_bands: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_jobs_memory()?
+    defer bsqlite.Database.close(move db)
+    let now = 1_000_000i64
+    seed_lane_jobs(mut db, delayed_bands, now)?
+    for lim in [1i64, 2i64, 3i64, 7i64, 50i64, 500i64] {
+        for t in [now - 1_000i64, now, now + 30i64, now + 200i64, now + 60_000i64] {
+            let got = job_ids_of(find_top_queued_lane(mut db, "eddy", "lanes", t, lim.to_u64()))
+            assert got == ref_top_queued_ids(mut db, t, lim)?
+        }
+    }
+    // Batch claims follow the reference order, then single claims drain the rest in order.
+    let batch_ref = ref_top_queued_ids(mut db, now, 5i64)?
+    let batch = match claim_jobs_batch(mut db, "eddy", "lanes", "w-batch", 1_000i64, 5i64, now) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert batch_ref.len() == 5u64 && job_ids_of(batch) == batch_ref
+    let claimed: u64 = 0u64
+    let t = now + 500i64
+    loop {
+        let want = ref_top_queued_ids(mut db, t, 1i64)?
+        match claim_next_job(mut db, "eddy", "lanes", "w-one", 100_000i64, t) {
+            .Some(j) => {
+                assert want.len() == 1u64 && want[0u64] == j.job_id
+                claimed += 1u64
+            }
+            .None => {
+                assert want.is_empty()
+                break
+            }
+        }
+    }
+    assert claimed > 100u64
+}
+
+test "jobs two-lane queued lookup matches the single-query claim order across bands" {
+    provide { std.sys.Host } {
+        // 0 bands: immediate lane only; 3: band walk; 24: walk past the 16-band cap into the fallback.
+        assert_lane_parity_and_claim_order(0i64)?
+        assert_lane_parity_and_claim_order(3i64)?
+        assert_lane_parity_and_claim_order(24i64)?
+    }
+}
+
+test "jobs dropped worker reclaim still outranks queued jobs behind delayed bands" {
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+        let now = 50_000i64
+        let reqs: Vec<EnqueueRequest> = [
+            EnqueueRequest { project_id: "eddy", job_id: "abandoned", queue: "q", kind: "k", priority: 5i64 },
+            EnqueueRequest { project_id: "eddy", job_id: "delayed_top", queue: "q", kind: "k", priority: 90i64, run_after_ms: now + 90_000i64 },
+            EnqueueRequest { project_id: "eddy", job_id: "due_low", queue: "q", kind: "k", priority: 1i64 },
+            EnqueueRequest { project_id: "eddy", job_id: "due_mid", queue: "q", kind: "k", priority: 7i64, run_after_ms: now + 10i64 },
+        ]
+        assert enqueue_jobs_batch(mut db, reqs, now).is_ok()
+        // due_mid is not due yet, so the worker claims abandoned (p5) and dies mid-job: its lease lapses.
+        let first = claim_next_job(mut db, "eddy", "q", "w-dead", 100i64, now)
+        assert first is .Some(f) && f.job_id == "abandoned"
+        let t = now + 1_000i64
+        let c1 = claim_next_job(mut db, "eddy", "q", "w-new", 5_000i64, t)
+        assert c1 is .Some(a) && a.job_id == "due_mid"
+        let c2 = claim_next_job(mut db, "eddy", "q", "w-new", 5_000i64, t)
+        assert c2 is .Some(b) && b.job_id == "abandoned" && b.attempts == 2i64 && b.lease_owner == "w-new"
+        let c3 = claim_next_job(mut db, "eddy", "q", "w-new", 5_000i64, t)
+        assert c3 is .Some(c) && c.job_id == "due_low"
+        assert claim_next_job(mut db, "eddy", "q", "w-new", 5_000i64, t).is_none()
+        let d = get_job(mut db, "eddy", "delayed_top")
+        assert d is .Some(dj) && dj.state == "queued"
+    }
+}
+
+test "jobs legacy schema upgrade adds non-partial indexes idempotently and keeps idempotency" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        // Pre-upgrade schema: only the partial idem/lease indexes.
+        let _ = db.exec("CREATE TABLE spine_jobs (project_id TEXT NOT NULL, job_id TEXT NOT NULL, queue TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', idempotency_key TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'queued', priority INTEGER NOT NULL DEFAULT 0, progress_pct INTEGER NOT NULL DEFAULT 0, progress_msg TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, run_after_ms INTEGER NOT NULL DEFAULT 0, lease_owner TEXT NOT NULL DEFAULT '', lease_until_ms INTEGER NOT NULL DEFAULT 0, result_json TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, job_id)); CREATE INDEX idx_spine_jobs_due ON spine_jobs(project_id, queue, state, priority DESC, run_after_ms ASC, created_ms ASC, job_id ASC); CREATE INDEX idx_spine_jobs_lease ON spine_jobs(project_id, queue, state, lease_until_ms ASC) WHERE state = 'running'; CREATE UNIQUE INDEX idx_spine_jobs_idem ON spine_jobs(project_id, idempotency_key) WHERE idempotency_key != ''")?
+        let _ = db.exec("INSERT INTO spine_jobs (project_id, job_id, queue, kind, idempotency_key, created_ms, updated_ms) VALUES ('eddy', 'legacy_1', 'q', 'k', 'idem-legacy', 10, 10)")?
+        init_jobs_schema(mut db)?
+        init_jobs_schema(mut db)?
+        let idx = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_spine_jobs_idem_lookup', 'idx_spine_jobs_lease_all')")?
+        assert getzeny.web_core.row_i64(idx.rows[0u64], 0u64) == 2i64
+        let dup = enqueue_job(mut db, EnqueueRequest { project_id: "eddy", queue: "q", kind: "k", idempotency_key: "idem-legacy", priority: 9i64 }, 20i64)
+        assert dup is .Ok(j) && j.job_id == "legacy_1" && j.priority == 0i64
+        let rows = db.query("SELECT COUNT(*) FROM spine_jobs")?
+        assert getzeny.web_core.row_i64(rows.rows[0u64], 0u64) == 1i64
+        let c = claim_next_job(mut db, "eddy", "q", "w", 1_000i64, 20i64)
+        assert c is .Some(cj) && cj.job_id == "legacy_1"
+    }
+}
+
+test "init_jobs_schema fresh warm fast-path and partial-index recovery parity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spine-jobs-warm-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(std.test.TempDir.path(tmp), "jobs_warm.db")
+        let db = bloodkit.sqlite.open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        init_jobs_schema(mut db)?
+        let before_rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('spine_jobs','idx_spine_jobs_due','idx_spine_jobs_lease','idx_spine_jobs_idem','idx_spine_jobs_idem_lookup','idx_spine_jobs_lease_all','spine_schedules','idx_spine_schedules_due')")?
+        assert getzeny.web_core.row_i64(before_rs.rows[0u64], 0u64) == 8i64
+
+        assert enqueue_job(mut db, EnqueueRequest { project_id: "eddy", job_id: "warm_1", queue: "q", kind: "k" }, 100i64).is_ok()
+
+        // Warm re-init hits read-only fast path without disturbing rows or schema
+        init_jobs_schema(mut db)?
+        init_jobs_schema(mut db)?
+        let warm_rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('spine_jobs','idx_spine_jobs_due','idx_spine_jobs_lease','idx_spine_jobs_idem','idx_spine_jobs_idem_lookup','idx_spine_jobs_lease_all','spine_schedules','idx_spine_schedules_due')")?
+        assert getzeny.web_core.row_i64(warm_rs.rows[0u64], 0u64) == 8i64
+
+        // Dropping one index triggers DDL recreation on next init_jobs_schema
+        let _ = db.exec("DROP INDEX idx_spine_schedules_due")?
+        let partial = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_spine_schedules_due'")?
+        assert getzeny.web_core.row_i64(partial.rows[0u64], 0u64) == 0i64
+        init_jobs_schema(mut db)?
+        let restored = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_spine_schedules_due'")?
+        assert getzeny.web_core.row_i64(restored.rows[0u64], 0u64) == 1i64
+        assert get_job(mut db, "eddy", "warm_1") is .Some(_)
+    }
+}

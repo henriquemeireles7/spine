@@ -1,0 +1,29 @@
+Workspace {
+    members: [
+        "packages/guard",
+        "packages/contract",
+        "packages/observe",
+        "packages/cli",
+        "packages/mcp-kit",
+        "packages/macos-shell",
+        "packages/web-core",
+        "packages/payments",
+        "packages/media",
+        "packages/otel",
+        "packages/support",
+        "packages/ui",
+        "packages/flows",
+        "packages/storage",
+        "packages/connectors",
+        "packages/notify",
+        "packages/auth",
+        "packages/jobs",
+        "starter-app"
+    ]
+    toolchain: "0.0.23"
+    grants: [
+        Grant { via: ["bloodkit.otel_sink", "bloodkit.vault"], caps: [.Fs, .Random] }
+        Grant { via: ["bloodkit.http", "tls"], caps: [.Fs] }
+        Grant { via: ["bloodkit.http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,318 @@
+namespace starter_app
+
+// Bug-back proofs from the v0.3 QA pass:
+// 1. member routes declared in the contract were callable anonymously (upload, share, jobs, checkout, errors);
+// 2. the magic-link reply echoed the raw sign-in token (anyone could sign in as any address);
+// 3. the traceparent wrapper dropped binary bodies, so a byte range splitting a UTF-8 character came back empty.
+
+test "attack: anonymous callers cannot reach member routes declared in the contract" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        let probes: Vec<(str, str, str)> = [
+            ("POST", "/api/storage/put", "{\"filename\":\"x.txt\",\"content\":\"x\"}"),
+            ("POST", "/api/storage/share", "{\"object_id\":\"obj_x\"}"),
+            ("POST", "/api/jobs", "{\"kind\":\"pwn\"}"),
+            ("POST", "/api/jobs/progress", "{\"job_id\":\"job_x\",\"progress_pct\":1}"),
+            ("GET", "/api/jobs/stats", ""),
+            ("GET", "/api/errors", ""),
+            ("POST", "/api/flows/transition", "{\"instance_id\":\"x\"}"),
+            ("POST", "/api/checkout", "{\"amount_cents\":100}"),
+        ]
+        for p in probes {
+            let r = handle_request(mut db, cfg, make_req(p.0, p.1, "", p.2))
+            assert r.status == 401u16
+        }
+        let forged = getzeny.web_core.HttpRequest { method: "POST", path: "/api/jobs", query: "", auth_header: "Bearer v1.starter-app.usr_x.9999999999.deadbeef", body: "{\"kind\":\"pwn\"}" }
+        assert handle_request(mut db, cfg, forged).status == 401u16
+        let ok = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/jobs", "", "{\"kind\":\"ok.job\"}"))
+        assert ok.status == 201u16
+
+        // Public routes stay public; routes missing from the contract never reach a handler.
+        assert handle_request(mut db, cfg, make_req("GET", "/healthz", "", "")).status == 200u16
+        assert handle_request(mut db, cfg, make_req("GET", "/api/openapi.json", "", "")).status == 200u16
+        assert handle_request(mut db, cfg, make_req("POST", "/api/support", "", "{\"category\":\"bug\",\"severity\":\"low\",\"summary\":\"hi\"}")).status == 201u16
+        assert handle_request(mut db, cfg, make_req("DELETE", "/api/jobs", "", "")).status == 404u16
+        assert handle_request(mut db, cfg, make_req("GET", "/api/storage/put", "", "")).status == 404u16
+
+        // Boot-compiled gates behave the same as the per-request fallback.
+        let booted = default_starter_config()
+        booted.route_gates = getzeny.contract.compile_route_gates(starter_contract_spec())
+        assert handle_request(mut db, booted, make_req("POST", "/api/storage/put", "", "{}")).status == 401u16
+        assert handle_request(mut db, booted, make_req("GET", "/healthz", "", "")).status == 200u16
+    }
+}
+
+test "attack: magic-link reply never carries the raw sign-in token by default" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        let r = handle_request(mut db, cfg, make_req("POST", "/api/auth/magic-link", "", "{\"email\":\"victim@example.com\"}"))
+        assert r.status == 201u16
+        assert !r.body.contains("raw_token")
+        let rows = db.query("SELECT subject FROM notify_outbox WHERE to_email_norm = 'victim@example.com'")?
+        assert rows.rows.len() == 1u64
+    }
+}
+
+test "binary byte ranges survive the traceparent wrapper" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-range")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "range.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.storage_dir = std.path.join(root, "blobs")
+        // "ÿÿÿÿ" is 8 UTF-8 bytes; bytes 0-2 split the second character, so the slice is not valid text.
+        let put = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/storage/put", "", "{\"filename\":\"u.txt\",\"content\":\"ÿÿÿÿ\"}"))
+        assert put.status == 201u16
+        let oid = extract_json_str_field(put.body, "object_id")
+        let sh = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/storage/share", "", "{\"object_id\":\"${oid}\"}"))
+        let tok = extract_json_str_field(sh.body, "token")
+        let range_req = getzeny.web_core.HttpRequest {
+            method: "GET",
+            path: "/api/storage/open",
+            query: "t=${tok}",
+            headers: [getzeny.web_core.HttpHeader { name: "range", value: "bytes=0-2" }],
+        }
+        let part = handle_request(mut db, cfg, range_req)
+        assert part.status == 206u16
+        assert part.extra_headers.contains("traceparent: 00-")
+        assert getzeny.web_core.response_body_len(part) == 3u64
+        assert part.body_bytes.len() == 3u64
+        assert part.body_bytes[0u64] == 195u8 && part.body_bytes[1u64] == 191u8 && part.body_bytes[2u64] == 195u8
+    }
+}
+
+test "attack: a scanner probing random paths adds no error row and one metrics route" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        let obs = new_starter_observability()
+        for i in 0u64..40u64 {
+            let (r, _l) = handle_request_observed(mut db, mut obs, cfg, make_req("GET", "/wp-admin/probe-${i}.php", "", ""))
+            assert r.status == 404u16
+        }
+        let rows = db.query("SELECT COUNT(*) FROM observe_errors")?
+        assert getzeny.web_core.row_i64(rows.rows[0u64], 0u64) == 0i64
+        assert obs.metrics.routes.len() == 1u64
+        let (_h, line) = handle_request_observed(mut db, mut obs, cfg, make_req("GET", "/healthz", "", ""))
+        assert line.contains("\"action\":\"GET /healthz\"")
+        assert obs.metrics.routes.len() == 2u64
+    }
+}
+
+test "attack: HTTP flow transition binds actor_id to authenticated session, ignoring spoofed body actor_id" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-flow-spoof")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "spoof.db")
+        let db = open_starter_db(db_path.clone())?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.db_path = db_path
+
+        let req = make_member_req(
+            cfg,
+            "POST",
+            "/api/flows/transition",
+            "",
+            "{\"instance_id\":\"spoof-1\",\"actor_id\":\"usr_spoofed_founder\",\"idempotency_key\":\"idem-spoof\"}",
+        )
+        let resp = handle_request(mut db, cfg, req)
+        assert resp.status == 200u16
+        assert resp.body.contains("\"actor_id\":\"usr_test_member\"")
+        assert !resp.body.contains("usr_spoofed_founder")
+    }
+}
+
+test "storage answers caller mistakes with 4xx and its own faults with a tracked 500" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-storage-faults")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "faults.db"))?
+        defer bsqlite.Database.close(move db)
+        let obs = new_starter_observability()
+        let cfg = default_starter_config()
+        cfg.storage_dir = std.path.join(root, "blobs")
+
+        // Caller mistakes: no error row.
+        let (bad_ct, _a) = handle_request_observed(mut db, mut obs, cfg, make_member_req(cfg, "POST", "/api/storage/put", "", "{\"filename\":\"a.bin\",\"content_type\":\"application/x-msdownload\",\"content\":\"x\"}"))
+        assert bad_ct.status == 400u16
+        let (unknown, _b) = handle_request_observed(mut db, mut obs, cfg, make_member_req(cfg, "POST", "/api/storage/share", "", "{\"object_id\":\"obj_missing\"}"))
+        assert unknown.status == 404u16
+        let errs0 = db.query("SELECT COUNT(*) FROM observe_errors")?
+        assert getzeny.web_core.row_i64(errs0.rows[0u64], 0u64) == 0i64
+
+        // Our disk lost the blob behind a valid share link: 500, tracked.
+        let put = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/storage/put", "", "{\"filename\":\"k.txt\",\"content\":\"keep\"}"))
+        assert put.status == 201u16
+        let oid = extract_json_str_field(put.body, "object_id")
+        let sh = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/storage/share", "", "{\"object_id\":\"${oid}\"}"))
+        let tok = extract_json_str_field(sh.body, "token")
+        let rows = db.query_params("SELECT rel_path FROM storage_objects WHERE object_id = ?", [getzeny.web_core.sql_text(oid)])?
+        let rel = getzeny.web_core.row_str(rows.rows[0u64], 0u64)
+        std.sys.Fs.remove(std.path.join(cfg.storage_dir, rel))?
+        let (lost, _c) = handle_request_observed(mut db, mut obs, cfg, make_req("GET", "/api/storage/open", "t=${tok}", ""))
+        assert lost.status == 500u16
+
+        // The storage root is a file, not a folder: the upload fails on our side, 500.
+        let blocker = std.path.join(root, "not-a-dir")
+        std.sys.write_text(blocker, "x")?
+        cfg.storage_dir = std.path.join(blocker, "blobs")
+        let (disk, _d) = handle_request_observed(mut db, mut obs, cfg, make_member_req(cfg, "POST", "/api/storage/put", "", "{\"filename\":\"b.txt\",\"content\":\"b\"}"))
+        assert disk.status == 500u16
+        let errs = db.query("SELECT COALESCE(SUM(count), 0) FROM observe_errors WHERE code = 'HTTP_500'")?
+        assert getzeny.web_core.row_i64(errs.rows[0u64], 0u64) == 2i64
+    }
+}
+
+test "attack: public magic-link blocks victim workspace self-enrollment, caps session TTL, and rolls back on notify error" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.dev_echo_tokens = true
+
+        // 1. Victim creates workspace ws_victim.
+        let ws_res = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/workspaces", "", "{\"slug\":\"victim-ws\",\"name\":\"Victim WS\"}"))
+        assert ws_res.status == 201u16
+        let ws_victim = extract_json_str_field(ws_res.body, "workspace_id")
+        assert ws_victim.starts_with("ws_")
+
+        // 2. Unauthenticated attacker tries to self-enroll into ws_victim via POST /api/auth/magic-link -> rejected 403.
+        let attack = handle_request(
+            mut db,
+            cfg,
+            make_req("POST", "/api/auth/magic-link", "", "{\"email\":\"attacker@evil.example\",\"workspace_id\":\"${ws_victim}\"}"),
+        )
+        assert attack.status == 403u16
+        let mem_cnt = db.query_params(
+            "SELECT COUNT(*) FROM auth_memberships WHERE project_id = ? AND workspace_id = ?",
+            [getzeny.web_core.sql_text(cfg.project_id), getzeny.web_core.sql_text(ws_victim)],
+        )?
+        assert getzeny.web_core.row_i64(mem_cnt.rows[0u64], 0u64) == 1i64
+
+        // 3. Session TTL above 30-day cap is rejected on /api/auth/redeem (400) without consuming token.
+        let ml = handle_request(mut db, cfg, make_req("POST", "/api/auth/magic-link", "", "{\"email\":\"user@example.com\"}"))
+        assert ml.status == 201u16
+        let raw_tok = extract_json_str_field(ml.body, "raw_token")
+        let bad_ttl = handle_request(
+            mut db,
+            cfg,
+            make_req("POST", "/api/auth/redeem", "", "{\"token\":\"${raw_tok}\",\"session_ttl_s\":99999999}"),
+        )
+        assert bad_ttl.status == 400u16
+        let ok_ttl = handle_request(
+            mut db,
+            cfg,
+            make_req("POST", "/api/auth/redeem", "", "{\"token\":\"${raw_tok}\",\"session_ttl_s\":3600}"),
+        )
+        assert ok_ttl.status == 200u16
+
+        // 4. If notify outbox fails, route_magic_link returns 502 and rolls back auth_magic_links!
+        let before_cnt = getzeny.web_core.row_i64(db.query("SELECT COUNT(*) FROM auth_magic_links")?.rows[0u64], 0u64)
+        let _ = db.exec("DROP TABLE notify_outbox")?
+        let failed = handle_request(mut db, cfg, make_req("POST", "/api/auth/magic-link", "", "{\"email\":\"fail@example.com\"}"))
+        assert failed.status == 502u16
+        let after_cnt = getzeny.web_core.row_i64(db.query("SELECT COUNT(*) FROM auth_magic_links")?.rows[0u64], 0u64)
+        assert after_cnt == before_cnt
+    }
+}
+
+test "attack: workflow transition blocks RBAC actor_role escalation and Four-Stops money_approved bypass" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-flow-rbac")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "rbac.db")
+        let db = open_starter_db(db_path.clone())?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.db_path = db_path
+
+        // 1. Authenticated member cannot self-assert "owner" or "finance" or "admin" in actor_role body field.
+        let esc_owner = make_member_req(
+            cfg,
+            "POST",
+            "/api/flows/transition",
+            "",
+            "{\"blueprint_id\":\"collaboration\",\"instance_id\":\"esc-1\",\"action\":\"lock\",\"actor_role\":\"owner\"}",
+        )
+        let r1 = handle_request(mut db, cfg, esc_owner)
+        assert r1.status == 403u16
+        assert r1.body.contains("ROLE_ESCALATION_DENIED")
+
+        let esc_fin = make_member_req(
+            cfg,
+            "POST",
+            "/api/flows/transition",
+            "",
+            "{\"blueprint_id\":\"order\",\"instance_id\":\"esc-2\",\"actor_role\":\"finance\"}",
+        )
+        let r2 = handle_request(mut db, cfg, esc_fin)
+        assert r2.status == 403u16
+        assert r2.body.contains("ROLE_ESCALATION_DENIED")
+
+        // 2. Omitting actor_role still binds to verified scope.role ("member"), blocking owner-only & money-gated blueprints.
+        let no_role_lock = make_member_req(
+            cfg,
+            "POST",
+            "/api/flows/transition",
+            "",
+            "{\"blueprint_id\":\"collaboration\",\"instance_id\":\"esc-3\",\"action\":\"lock\"}",
+        )
+        assert handle_request(mut db, cfg, no_role_lock).status == 400u16
+
+        let no_role_order = make_member_req(
+            cfg,
+            "POST",
+            "/api/flows/transition",
+            "",
+            "{\"blueprint_id\":\"order\",\"instance_id\":\"esc-4\"}",
+        )
+        assert handle_request(mut db, cfg, no_role_order).status == 400u16
+
+        // 3. Even with a verified finance TenantScope, execute_flow_transition sets money_approved=false (no Four-Stops auto-bypass).
+        let fin_scope = verify_workspace_tenant_scope(cfg.project_id, "usr_fin", "finance", true)?
+        let money_res = try execute_flow_transition(
+            cfg,
+            fin_scope,
+            "order",
+            "money-bypass-1",
+            "",
+            "finance",
+            "attempt auto-approve",
+            "idem-money-1",
+            getzeny.web_core.now_ms(),
+        )
+        assert money_res is .Err(e) && e.code == "FLOW_TRANSITION_REJECTED"
+    }
+}
+
+test "config honors APP_HOST and APP_PORT env vars unless overridden by CLI flags" {
+    let cfg1 = default_starter_config()
+    let empty_args: Vec<str> = ["starter-app", "serve"]
+    apply_host_port_config(mut cfg1, .Some("0.0.0.0"), .Some("9091"), empty_args.view_of())
+    assert cfg1.host == "0.0.0.0"
+    assert cfg1.port == 9091u16
+
+    // CLI flags override env vars.
+    let cfg2 = default_starter_config()
+    let cli_args: Vec<str> = ["starter-app", "serve", "--host", "127.0.0.1", "--port", "7777"]
+    apply_host_port_config(mut cfg2, .Some("0.0.0.0"), .Some("9091"), cli_args.view_of())
+    assert cfg2.host == "127.0.0.1"
+    assert cfg2.port == 7777u16
+
+    // Invalid env port falls back safely to default 8080.
+    let cfg3 = default_starter_config()
+    apply_host_port_config(mut cfg3, .Some("  "), .Some("99999"), empty_args.view_of())
+    assert cfg3.host == "127.0.0.1"
+    assert cfg3.port == 8080u16
+}

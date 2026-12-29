@@ -1,0 +1,393 @@
+namespace getzeny.ui
+
+@inline(always)
+priv fn is_html_special(b: u8) -> bool {
+    if b > 62u8 {
+        return false
+    }
+    b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8
+}
+
+@inline(always)
+priv fn push_html_entity(mut out: std.bytes.Bytes, b: u8) {
+    if b == 38u8 {
+        out.push_str("&amp;")
+    } else if b == 60u8 {
+        out.push_str("&lt;")
+    } else if b == 62u8 {
+        out.push_str("&gt;")
+    } else if b == 34u8 {
+        out.push_str("&quot;")
+    } else {
+        out.push_str("&#39;")
+    }
+}
+
+priv fn first_html_special(s: str) -> u64 {
+    for i in 0u64..s.len() {
+        if is_html_special(s.byte(i)) {
+            return i
+        }
+    }
+    s.len()
+}
+
+@inline(always)
+priv fn push_escaped_tail(mut out: std.bytes.Bytes, s: str, first: u64) {
+    let n = s.len()
+    if first > 0u64 {
+        out.push_str(s[0u64..first])
+    }
+    push_html_entity(mut out, s.byte(first))
+    for i in (first + 1u64)..n {
+        let b = s.byte(i)
+        if is_html_special(b) {
+            push_html_entity(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_escaped_html(mut out: std.bytes.Bytes, s: str) {
+    let first = first_html_special(s)
+    if first == s.len() {
+        out.push_str(s)
+        return
+    }
+    push_escaped_tail(mut out, s, first)
+}
+
+/// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent XSS injection.
+/// Text with nothing to escape comes back as a clone. Past the first special,
+/// per-byte pushes measured faster than span copies (yaptocash cl-d18d, -O3).
+pub fn escape_html(s: str) -> str {
+    let n = s.len()
+    let first = first_html_special(s)
+    if first == n {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + (n >> 2u64) + 32u64)
+    push_escaped_tail(mut out, s, first)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn sanitize_tone(tone: str) -> str {
+    if tone == "accent" {
+        return "accent"
+    }
+    if tone == "success" {
+        return "success"
+    }
+    if tone == "warning" {
+        return "warning"
+    }
+    if tone == "danger" {
+        return "danger"
+    }
+    "neutral"
+}
+
+priv fn is_hex_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_safe_css_color(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n == 7u64 && raw[0u64] == 35u8 {
+        let i: u64 = 1u64
+        while i < 7u64 {
+            if !is_hex_char(raw[i]) {
+                return false
+            }
+            i = i + 1u64
+        }
+        return true
+    }
+    if n > 8u64 && n <= 48u64 && s.starts_with("var(--") && raw[n - 1u64] == 41u8 {
+        let i: u64 = 6u64
+        while i < n - 1u64 {
+            let b = raw[i]
+            let ok = (b >= 48u8 && b <= 57u8)
+                || (b >= 65u8 && b <= 90u8)
+                || (b >= 97u8 && b <= 122u8)
+                || b == 45u8
+                || b == 95u8
+            if !ok {
+                return false
+            }
+            i = i + 1u64
+        }
+        return true
+    }
+    false
+}
+
+@inline(always)
+priv fn finite_or_zero(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_fixed1_buf(mut buf: [u8; 16], start: u64, v: f64) -> u64 {
+    let pos = start
+    let clamped = if !std.f64.is_finite(v) || v < 0.0 {
+        0.0
+    } else if v > 9999.0 {
+        9999.0
+    } else {
+        v
+    }
+    let tenths: u64 = (clamped * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    if whole < 10u64 {
+        buf[pos] = 48u8 + whole.to_u8()
+        pos = pos + 1u64
+    } else if whole < 100u64 {
+        buf[pos] = 48u8 + (whole / 10u64).to_u8()
+        buf[pos + 1u64] = 48u8 + (whole % 10u64).to_u8()
+        pos = pos + 2u64
+    } else if whole < 1000u64 {
+        buf[pos] = 48u8 + (whole / 100u64).to_u8()
+        buf[pos + 1u64] = 48u8 + ((whole / 10u64) % 10u64).to_u8()
+        buf[pos + 2u64] = 48u8 + (whole % 10u64).to_u8()
+        pos = pos + 3u64
+    } else {
+        let d = whole % 10000u64
+        buf[pos] = 48u8 + (d / 1000u64).to_u8()
+        buf[pos + 1u64] = 48u8 + ((d / 100u64) % 10u64).to_u8()
+        buf[pos + 2u64] = 48u8 + ((d / 10u64) % 10u64).to_u8()
+        buf[pos + 3u64] = 48u8 + (d % 10u64).to_u8()
+        pos = pos + 4u64
+    }
+    buf[pos] = 46u8
+    buf[pos + 1u64] = 48u8 + (tenths % 10u64).to_u8()
+    pos + 2u64
+}
+
+@inline(always)
+priv fn push_coord_pair(mut out: std.bytes.Bytes, sep: bool, x: f64, y: f64) {
+    let buf: [u8; 16] = [0u8; 16]
+    let pos: u64 = 0u64
+    if sep {
+        buf[0u64] = 32u8
+        pos = 1u64
+    }
+    pos = write_fixed1_buf(mut buf, pos, x)
+    buf[pos] = 44u8
+    pos = pos + 1u64
+    pos = write_fixed1_buf(mut buf, pos, y)
+    out.push_bytes(buf[0u64..pos])
+}
+
+priv fn sparkline_bounds(points: [f64]) -> (f64, f64) {
+    let first = finite_or_zero(points[0u64])
+    let min_v = first
+    let max_v = first
+    let k: u64 = 1u64
+    while k < points.len() {
+        let v = finite_or_zero(points[k])
+        if v < min_v {
+            min_v = v
+        }
+        if v > max_v {
+            max_v = v
+        }
+        k = k + 1u64
+    }
+    (min_v, max_v)
+}
+
+priv fn push_sparkline_series(
+    mut out: std.bytes.Bytes,
+    points: [f64],
+    pad: f64,
+    wf: f64,
+    hf: f64,
+    mid_y: f64,
+) {
+    let n = points.len()
+    if n == 1u64 {
+        push_coord_pair(mut out, false, pad, mid_y)
+        push_coord_pair(mut out, true, pad + wf, mid_y)
+        return
+    }
+    let bounds = sparkline_bounds(points)
+    let span = bounds.1 - bounds.0
+    let x_step = wf / (n - 1u64).to_f64()
+    let y_scale = if span == 0.0 { 0.0 } else { hf / span }
+    let idx: u64 = 0u64
+    let x = pad
+    while idx < n {
+        let v = finite_or_zero(points[idx])
+        let y = if span == 0.0 {
+            mid_y
+        } else {
+            pad + (bounds.1 - v) * y_scale
+        }
+        push_coord_pair(mut out, idx > 0u64, x, y)
+        x = x + x_step
+        idx = idx + 1u64
+    }
+}
+
+priv fn push_badge(mut out: std.bytes.Bytes, label: str, tone: str) {
+    out.push_str("<span class=\"gz-badge gz-badge--")
+    out.push_str(sanitize_tone(tone))
+    out.push_str("\">")
+    push_escaped_html(mut out, label)
+    out.push_str("</span>")
+}
+
+/// Renders an accessible status badge. Meaning is always carried in escaped text.
+pub fn render_badge(label: str, tone: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + label.len())
+    push_badge(mut out, label, tone)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Renders a crisp KPI card with optional inline sparkline SVG and delta badge.
+pub fn render_kpi_card(
+    label: str,
+    value: str,
+    delta: str,
+    tone: str,
+    sparkline_svg: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(
+        256u64 + label.len() + value.len() + delta.len() + sparkline_svg.len(),
+    )
+    out.push_str("<article class=\"gz-kpi\"><div class=\"gz-kpi-head\"><span class=\"gz-kpi-label\">")
+    push_escaped_html(mut out, label)
+    out.push_str("</span>")
+    if !delta.is_empty() {
+        push_badge(mut out, delta, tone)
+    }
+    out.push_str("</div><div class=\"gz-kpi-value\">")
+    push_escaped_html(mut out, value)
+    out.push_str("</div>")
+    if !sparkline_svg.is_empty() {
+        out.push_str(sparkline_svg)
+    }
+    out.push_str("</article>")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn clamp_dim(val: u64, lo: u64, hi: u64) -> u64 {
+    if val < lo {
+        lo
+    } else if val > hi {
+        hi
+    } else {
+        val
+    }
+}
+
+/// Renders a responsive inline SVG sparkline for a series of f64 values.
+pub fn render_sparkline_svg(
+    points: Vec<f64>,
+    width: u64,
+    height: u64,
+    stroke_var: str,
+) -> str {
+    let w = clamp_dim(width, 16u64, 4096u64)
+    let h = clamp_dim(height, 12u64, 4096u64)
+    let stroke = if is_safe_css_color(stroke_var) {
+        stroke_var
+    } else {
+        "var(--gz-accent)"
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64 + points.len() * 14u64)
+    out.push_str("<svg class=\"gz-sparkline\" role=\"img\" aria-label=\"Trend sparkline\" viewBox=\"0 0 ")
+    out.push_u64(w)
+    out.push_byte(32u8)
+    out.push_u64(h)
+    out.push_str("\" width=\"")
+    out.push_u64(w)
+    out.push_str("\" height=\"")
+    out.push_u64(h)
+    out.push_str("\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">")
+
+    let pad = 2.0
+    let wf = w.to_f64() - pad * 2.0
+    let hf = h.to_f64() - pad * 2.0
+    let mid_y = h.to_f64() * 0.5
+
+    if points.len() == 0u64 {
+        let b1: [u8; 16] = [0u8; 16]
+        let p1 = write_fixed1_buf(mut b1, 0u64, mid_y)
+        let b2: [u8; 16] = [0u8; 16]
+        let p2 = write_fixed1_buf(mut b2, 0u64, w.to_f64() - pad)
+        out.push_str("<line x1=\"2.0\" y1=\"")
+        out.push_bytes(b1[0u64..p1])
+        out.push_str("\" x2=\"")
+        out.push_bytes(b2[0u64..p2])
+        out.push_str("\" y2=\"")
+        out.push_bytes(b1[0u64..p1])
+        out.push_str("\" stroke=\"")
+        out.push_str(stroke)
+        out.push_str("\" stroke-width=\"1.5\" stroke-dasharray=\"3 3\" opacity=\"0.55\"/></svg>")
+        return try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+    }
+
+    out.push_str("<polyline fill=\"none\" stroke=\"")
+    out.push_str(stroke)
+    out.push_str("\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" points=\"")
+    push_sparkline_series(mut out, points.view_of(), pad, wf, hf, mid_y)
+    out.push_str("\"/></svg>")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Apply the saved or OS theme before first paint. Only interpolate normalized keys.
+pub fn render_early_theme_script(app_id: str) -> str {
+    let preset = theme_preset(app_id)
+    let def_mode = if preset.default_dark { "dark" } else { "light" }
+    "<script>(function(){var r=document.documentElement,s=null;try{s=localStorage.getItem('gz-theme-${preset.app_id}');}catch(e){}var m=(s==='dark'||s==='light')?s:(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'${def_mode}');r.setAttribute('data-theme',m);})();</script>"
+}
+
+/// Renders a lightweight, CSP-friendly theme toggle script wired to `[data-gz-theme-toggle]`.
+pub fn render_theme_toggle_script(app_id: str) -> str {
+    let preset = theme_preset(app_id)
+    let def_mode = if preset.default_dark { "dark" } else { "light" }
+    let key = preset.app_id
+    "<script>(function(){var k='gz-theme-${key}';var r=document.documentElement;var s=null;try{s=localStorage.getItem(k);}catch(e){}var m=s||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'${def_mode}');r.setAttribute('data-theme',m);function sync(){var d=r.getAttribute('data-theme')==='dark';document.querySelectorAll('[data-gz-theme-toggle]').forEach(function(b){b.setAttribute('aria-pressed',d?'true':'false');});}sync();document.addEventListener('click',function(ev){var t=ev.target&&ev.target.closest?ev.target.closest('[data-gz-theme-toggle]'):null;if(!t)return;var next=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',next);try{localStorage.setItem(k,next);}catch(e){}sync();});})();</script>"
+}
+
+/// Renders a complete, accessible, light/dark-aware HTML5 app shell with XSS-safe title/app_id.
+pub fn render_app_shell(
+    title: str,
+    app_id: str,
+    nav_html: str,
+    body_html: str,
+    support_html: str,
+) -> str {
+    let preset = theme_preset(app_id)
+    let initial_theme = if preset.default_dark { "dark" } else { "light" }
+    let css = render_theme_css(preset.app_id)
+    let script = render_theme_toggle_script(preset.app_id)
+    let cap = 1024u64 + title.len() + css.len() + nav_html.len() + body_html.len() + support_html.len() + script.len()
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("<!doctype html><html lang=\"en\" data-theme=\"")
+    out.push_str(initial_theme)
+    out.push_str("\" data-app=\"")
+    out.push_str(preset.app_id)
+    out.push_str("\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
+    push_escaped_html(mut out, title)
+    out.push_str("</title><style>")
+    out.push_str(css)
+    out.push_str("</style>")
+    if preset.app_id == "story" { out.push_str(render_early_theme_script(preset.app_id)) }
+    out.push_str("</head><body><a class=\"gz-skip\" href=\"#gz-main\">Skip to content</a><header class=\"gz-shell-header\"><nav class=\"gz-shell-nav\" aria-label=\"Primary\">")
+    out.push_str(nav_html)
+    out.push_str("</nav><button type=\"button\" class=\"gz-btn mo-press\" data-gz-theme-toggle aria-label=\"Toggle color theme\" aria-pressed=\"")
+    out.push_str(if preset.default_dark { "true" } else { "false" })
+    out.push_str("\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41\"/></svg><span>Theme</span></button></header><main id=\"gz-main\" class=\"gz-shell-main mo-stagger\">")
+    out.push_str(body_html)
+    out.push_str("</main>")
+    out.push_str(support_html)
+    out.push_str(script)
+    out.push_str("</body></html>")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}

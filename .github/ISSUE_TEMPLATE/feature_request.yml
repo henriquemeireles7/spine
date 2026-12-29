@@ -1,0 +1,47 @@
+name: Feature Request
+description: Propose a new feature, workflow, or improvement for spine
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve `spine`. Please keep proposals aligned with single-binary speed, simplicity, and clean layer boundaries.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Core library / API
+        - CLI / MCP interface
+        - Performance / memory
+        - Security / capability bounds
+        - Build / packaging
+        - Documentation / examples
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or bottleneck
+      description: What concrete task or workflow is blocked or slow today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the desired behavior, API, CLI/MCP contract, or UI flow.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or other tools you tried and where they fell short.
+    validations:
+      required: false

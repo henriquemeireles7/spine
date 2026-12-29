@@ -1,0 +1,9 @@
+Package {
+    name: "getzeny.media"
+    version: "0.2.0"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random]
+    deps: [
+        Dep { name: "hollyblood.edit", source: .Git { url: "https://github.com/henriquemeireles7/hollyblood.git", rev: "290bf7beac85b91d69d1a20677bc0f0e9b7ee42c", path: "packages/edit" }, caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random] }
+        Dep { name: "bloodkit.proc", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ab6fe7ee157f961d686f9fd1c026197676358bab", path: "packages/proc" }, caps: [.Fs, .Env, .Process, .Clock] }
+    ]
+}

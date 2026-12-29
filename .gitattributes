@@ -1,0 +1,32 @@
+# Normalize line endings across all text files
+* text=auto eol=lf
+
+# Explicit text types
+*.blood text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+*.ts text eol=lf
+*.svg text eol=lf
+
+# Binary assets and archives
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.tar binary
+*.gz binary
+*.tgz binary
+*.zip binary
+*.zst binary
+*.db binary
+*.sqlite binary
+*.sqlite3 binary
+*.woff binary
+*.woff2 binary

@@ -1,0 +1,483 @@
+namespace getzeny.ui
+
+test "ui package name" {
+    assert package_name() == "getzeny.ui"
+}
+
+test "wcag relative luminance and contrast bounds" {
+    let l_black = relative_luminance("#000000")?
+    let l_white = relative_luminance("#FFFFFF")?
+    assert l_black < 0.0001
+    assert l_white > 0.9999
+    let ratio = contrast_ratio("#FFFFFF", "#000000")?
+    assert ratio > 20.99 && ratio < 21.01
+    let same = contrast_ratio("#2563EB", "#2563EB")?
+    assert same > 0.99 && same < 1.01
+    assert meets_aa_normal("#000000", "#FFFFFF")?
+    assert meets_aa_large("#767676", "#FFFFFF")?
+    assert !meets_aa_normal("#999999", "#FFFFFF")?
+}
+
+test "wcag rejects malformed hex strings" {
+    let bad1 = try parse_hex_rgb("#FFF")
+    assert bad1.is_err()
+    let bad2 = try parse_hex_rgb("#GGGGGG")
+    assert bad2.is_err()
+    let bad3 = try relative_luminance("")
+    assert bad3.is_err()
+    let ok_no_hash = parse_hex_rgb("0b0c10")?
+    assert ok_no_hash.r == 11u8 && ok_no_hash.g == 12u8 && ok_no_hash.b == 16u8
+}
+
+test "all themes pass WCAG 2.2 AA in both light and dark modes" {
+    let apps = ["eddy", "stucky", "yaptocash", "story", "scaly"]
+    for app in apps {
+        let light = palette_for(app, false)
+        let dark = palette_for(app, true)
+        assert verify_palette_aa(light)?
+        assert verify_palette_aa(dark)?
+    }
+}
+
+test "story switches button text and background together in both modes" {
+    assert render_theme_css("story").contains(".gz-btn { transition-property: transform, border-color; }")
+    for mode in [false, true] {
+        let p = palette_for("story", mode)
+        assert contrast_ratio(p.text, p.surface_elevated)? >= 4.5
+        assert contrast_ratio(p.accent_ink, p.accent)? >= 4.5
+    }
+}
+
+priv fn legacy_srgb_channel_linear(c: u8) -> f64 {
+    let v = c.to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+priv fn legacy_relative_luminance(hex: str) -> f64 fails { std.Malformed } {
+    let rgb = parse_hex_rgb(hex)?
+    0.2126 * legacy_srgb_channel_linear(rgb.r)
+        + 0.7152 * legacy_srgb_channel_linear(rgb.g)
+        + 0.0722 * legacy_srgb_channel_linear(rgb.b)
+}
+
+priv fn legacy_contrast_ratio(fg_hex: str, bg_hex: str) -> f64 fails { std.Malformed } {
+    let l1 = legacy_relative_luminance(fg_hex)?
+    let l2 = legacy_relative_luminance(bg_hex)?
+    let lighter = if l1 >= l2 { l1 } else { l2 }
+    let darker = if l1 >= l2 { l2 } else { l1 }
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+test "parity: bloodui.themes contrast matches legacy pow formula across all theme palettes" {
+    let pairs: Vec<(str, str)> = [
+        ("#000000", "#FFFFFF"),
+        ("#0B0C10", "#F59E0B"),
+        ("#14161D", "#8B5CF6"),
+        ("#FAF7F2", "#D95D39"),
+        ("#171614", "#2F6F5E"),
+        ("#FCFBF9", "#FF4D2E"),
+        ("#F8FAFC", "#2563EB"),
+        ("#0F172A", "#059669"),
+        ("#767676", "#FFFFFF"),
+        ("#999999", "#DC2626"),
+    ]
+    for pair in pairs {
+        let old_r = legacy_contrast_ratio(pair.0, pair.1)?
+        let new_r = contrast_ratio(pair.0, pair.1)?
+        let diff = if old_r >= new_r { old_r - new_r } else { new_r - old_r }
+        assert diff < 0.0001
+        assert (old_r >= 4.5) == meets_aa_normal(pair.0, pair.1)?
+        assert (old_r >= 3.0) == meets_aa_large(pair.0, pair.1)?
+    }
+    let ch: u64 = 0u64
+    while ch < 256u64 {
+        let c = ch.to_u8()
+        let old_v = legacy_srgb_channel_linear(c)
+        let new_v = srgb_channel_linear(c)
+        let d = if old_v >= new_v { old_v - new_v } else { new_v - old_v }
+        assert d < 0.000001
+        ch += 1u64
+    }
+}
+
+test "bespoke theme tokens match flagship specs" {
+    let eddy = theme_preset("eddy")
+    assert eddy.default_dark
+    assert eddy.dark.bg == "#0B0C10"
+    assert eddy.dark.surface == "#14161D"
+    assert eddy.dark.accent == "#F59E0B"
+    assert eddy.dark.accent_secondary == "#8B5CF6"
+
+    let stucky = theme_preset("stucky")
+    assert !stucky.default_dark
+    assert stucky.light.bg == "#FAF7F2"
+    assert stucky.light.accent == "#D95D39"
+    assert stucky.light.accent_secondary == "#2F6F5E"
+    assert stucky.dark.bg == "#171614"
+
+    let yap = theme_preset("yaptocash")
+    assert yap.light.bg == "#FCFBF9"
+    assert yap.light.text == "#111111"
+    assert yap.light.accent == "#FF4D2E"
+    assert yap.light.accent_secondary == "#2563EB"
+
+    let scaly = theme_preset("scaly")
+    assert scaly.light.bg == "#F8FAFC"
+    assert scaly.dark.bg == "#0F172A"
+    assert scaly.light.accent == "#2563EB"
+    assert scaly.light.success == "#059669"
+    assert scaly.light.danger == "#DC2626"
+}
+
+test "render_theme_css emits tokens, breakpoints, motion, and zero slop" {
+    let css = render_theme_css("eddy")
+    assert css.contains(":root {")
+    assert css.contains("[data-theme=\"dark\"] {")
+    assert css.contains("--gz-bg: #0B0C10;")
+    assert css.contains("--gz-accent: #F59E0B;")
+    assert css.contains("min-height: 44px;")
+    assert css.contains("titlebar-area-height")
+    assert css.contains(".gz-macos")
+    assert css.contains("@media (max-width: 420px)")
+    assert css.contains("@media (min-width: 1440px)")
+    assert css.contains(".mo-stagger")
+    assert css.contains(".mo-press")
+    assert css.contains(".mo-fade")
+    assert css.contains("prefers-reduced-motion: reduce")
+    assert !css.contains("transition: all")
+    assert !css.contains("backdrop-filter")
+    assert !css.contains("text-transform: uppercase")
+}
+
+test "escape_html prevents XSS injection" {
+    let payload = "<script>alert(\"x\" & 'y')</script>"
+    let escaped = escape_html(payload)
+    assert escaped == "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;"
+    assert !escaped.contains("<script>")
+    assert escape_html("plain text 123") == "plain text 123"
+    assert escape_html("") == ""
+}
+
+test "render_sparkline_svg handles empty, single, flat, rising, and unsafe stroke" {
+    let empty: Vec<f64> = []
+    let s0 = render_sparkline_svg(empty, 120u64, 32u64, "var(--gz-accent)")
+    assert s0.contains("<svg")
+    assert s0.contains("<line")
+    assert s0.contains("stroke=\"var(--gz-accent)\"")
+
+    let one: Vec<f64> = [42.0]
+    let s1 = render_sparkline_svg(one, 100u64, 24u64, "#F59E0B")
+    assert s1.contains("<polyline")
+    assert s1.contains("stroke=\"#F59E0B\"")
+
+    let rising: Vec<f64> = [10.0, 20.0, 15.0, 40.0]
+    let s4 = render_sparkline_svg(rising, 120u64, 36u64, "red\" onload=\"alert(1)")
+    assert s4.contains("<polyline")
+    assert s4.contains("stroke=\"var(--gz-accent)\"")
+    assert !s4.contains("onload")
+
+    let url_inj = render_sparkline_svg(rising, 120u64, 36u64, "url(evil)")
+    assert url_inj.contains("stroke=\"var(--gz-accent)\"")
+    assert !url_inj.contains("url(")
+
+    let bad_pts: Vec<f64> = [1.0, std.f64.NAN, std.f64.INFINITY, -5.0]
+    let s_nan = render_sparkline_svg(bad_pts, 99999u64, 99999u64, "#F59E0B")
+    assert s_nan.contains("width=\"4096\"")
+    assert s_nan.contains("height=\"4096\"")
+    assert !s_nan.contains("NaN")
+    assert !s_nan.contains("inf")
+}
+
+test "render_theme_css has zero token drift from theme_preset across all apps" {
+    let apps = ["eddy", "stucky", "yaptocash", "story", "scaly"]
+    for app in apps {
+        let p = theme_preset(app)
+        let css = render_theme_css(app)
+        assert css.contains("--gz-bg: ${p.light.bg};")
+        assert css.contains("--gz-bg: ${p.dark.bg};")
+        assert css.contains("--gz-surface: ${p.light.surface};")
+        assert css.contains("--gz-surface: ${p.dark.surface};")
+        assert css.contains("--gz-text: ${p.light.text};")
+        assert css.contains("--gz-text: ${p.dark.text};")
+        assert css.contains("--gz-accent: ${p.light.accent};")
+        assert css.contains("--gz-accent: ${p.dark.accent};")
+        assert css.contains("--gz-accent-secondary: ${p.light.accent_secondary};")
+        assert css.contains("--gz-accent-secondary: ${p.dark.accent_secondary};")
+        assert css.contains("--gz-success: ${p.light.success};")
+        assert css.contains("--gz-danger: ${p.light.danger};")
+        assert css.contains("--gz-font-display: ${p.font_display};")
+    }
+}
+
+test "render_badge, render_kpi_card, and render_app_shell escape user input" {
+    let badge = render_badge("<img src=x>", "bogus")
+    assert badge.contains("gz-badge--neutral")
+    assert badge.contains("&lt;img src=x&gt;")
+    assert !badge.contains("<img")
+
+    let pts: Vec<f64> = [1.0, 3.0, 2.0, 5.0]
+    let spark = render_sparkline_svg(pts, 100u64, 28u64, "var(--gz-success)")
+    let card = render_kpi_card("MRR <live>", "$12,400", "+18%", "success", spark)
+    assert card.contains("MRR &lt;live&gt;")
+    assert card.contains("$12,400")
+    assert card.contains("gz-badge--success")
+    assert card.contains("<svg")
+
+    let shell = render_app_shell("Eddy <Studio>", "eddy", "<a href=\"/\">Home</a>", "<p>Body</p>", "")
+    assert shell.contains("<!doctype html>")
+    assert shell.contains("data-theme=\"dark\"")
+    assert shell.contains("<title>Eddy &lt;Studio&gt;</title>")
+    assert shell.contains("data-gz-theme-toggle")
+    assert !shell.contains("user-scalable=no")
+    assert !shell.contains("maximum-scale=1")
+}
+
+pub fn bench_render_theme_css(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let css = render_theme_css("eddy")
+        acc = acc.wrapping_add(css.len())
+    }
+    acc
+}
+
+pub fn bench_escape_html(mut b: std.perf.Bencher) -> u64 {
+    let clean = "Scaly executive dashboard: daily spend & ROAS telemetry across 48 active ad sets"
+    let dirty = "<div class=\"card\" data-x='1'>Alert: \"Spend > $500\" & <script>x()</script></div>"
+    let acc: u64 = 0u64
+    while b.step() {
+        let a = escape_html(clean)
+        let c = escape_html(dirty)
+        acc = acc.wrapping_add(a.len()).wrapping_add(c.len())
+    }
+    acc
+}
+
+pub fn bench_render_sparkline_svg(mut b: std.perf.Bencher) -> u64 {
+    let pts: Vec<f64> = [
+        12.4, 15.2, 14.8, 18.1, 22.0, 21.5, 25.3, 28.9,
+        27.1, 31.4, 34.0, 33.2, 36.8, 41.2, 39.5, 44.0,
+        46.1, 45.0, 49.2, 52.8, 51.3, 55.0, 58.4, 62.1,
+    ]
+    let acc: u64 = 0u64
+    while b.step() {
+        let svg = render_sparkline_svg(pts, 160u64, 40u64, "var(--gz-accent)")
+        acc = acc.wrapping_add(svg.len())
+    }
+    acc
+}
+
+test "legal privacy policy and terms escape XSS and match getzeny.ui tokens" {
+    let privacy = render_privacy_policy_html("Eddy Studio", "GetZeny Labs", "privacy@getzeny.app", "2026-12-28")
+    assert privacy.contains("class=\"gz-legal\"")
+    assert privacy.contains("Privacy Policy &mdash; Eddy Studio")
+    assert privacy.contains("GetZeny Labs")
+    assert privacy.contains("GDPR")
+    assert privacy.contains("LGPD")
+    assert privacy.contains("href=\"mailto:privacy@getzeny.app\"")
+    assert privacy.contains("<time>2026-12-28</time>")
+
+    let terms = render_terms_html("Scaly", "GetZeny Labs", "legal@getzeny.app", "2026-12-28")
+    assert terms.contains("Terms of Service &mdash; Scaly")
+    assert terms.contains("href=\"mailto:legal@getzeny.app\"")
+
+    // XSS injection attempts in all parameters must be escaped.
+    let xss_priv = render_privacy_policy_html(
+        "<script>alert(1)</script>",
+        "Corp \"onclick=evil()\"",
+        "bad@x.com\"><script>pwn()</script>",
+        "2026<img src=x onerror=alert(1)>",
+    )
+    assert !xss_priv.contains("<script>")
+    assert !xss_priv.contains("<img")
+    assert !xss_priv.contains("mailto:bad@x.com")
+    assert xss_priv.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+
+    let legal_css = render_legal_css()
+    assert legal_css.contains("var(--gz-surface)")
+    assert legal_css.contains("var(--gz-text)")
+    assert legal_css.contains("var(--gz-accent-text)")
+    assert render_theme_css("eddy").contains(".gz-consent-banner")
+}
+
+test "consent banner is CSP-safe zero-dark-pattern and sanitizes privacy_url" {
+    let banner = render_consent_banner_html("/legal/privacy")
+    assert banner.contains("role=\"region\"")
+    assert banner.contains("Reject All")
+    assert banner.contains("Essential Only")
+    assert banner.contains("Accept Analytics")
+    assert banner.contains("href=\"/legal/privacy\"")
+    // Strict CSP safety: ZERO inline scripts and ZERO inline event handlers.
+    assert !banner.contains("<script")
+    assert !banner.contains("onclick=")
+    assert !banner.contains("onload=")
+    assert !banner.contains("javascript:")
+
+    // Unsafe URLs fall back cleanly to /privacy.
+    let bad1 = render_consent_banner_html("javascript:alert(1)")
+    assert bad1.contains("href=\"/privacy\"")
+    assert !bad1.contains("javascript:")
+
+    let bad2 = render_consent_banner_html("//evil.example/phish")
+    assert bad2.contains("href=\"/privacy\"")
+    assert !bad2.contains("evil.example")
+
+    let bad3 = render_consent_banner_html("/privacy\" onclick=\"alert(1)")
+    assert bad3.contains("href=\"/privacy\"")
+    assert !bad3.contains("onclick")
+
+    let https_ok = render_consent_banner_html("https://eddy.getzeny.app/privacy")
+    assert https_ok.contains("href=\"https://eddy.getzeny.app/privacy\"")
+}
+
+pub fn bench_render_legal_pages(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let p = render_privacy_policy_html("Eddy Studio", "GetZeny Labs", "privacy@getzeny.app", "2026-12-28")
+        let t = render_terms_html("Eddy Studio", "GetZeny Labs", "legal@getzeny.app", "2026-12-28")
+        let c = render_consent_banner_html("/privacy")
+        acc = acc.wrapping_add(p.len()).wrapping_add(t.len()).wrapping_add(c.len())
+    }
+    acc
+}
+
+// Legacy span-copy oracle for byte-for-byte parity tests against the per-byte escape_html loop.
+priv fn legacy_escape_html(s: str) -> str {
+    let raw: [u8] = s
+    let n = raw.len()
+    let first: u64 = 0u64
+    while first < n && !is_html_special(raw[first]) {
+        first = first + 1u64
+    }
+    if first == n {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    if first > 0u64 {
+        out.push_bytes(raw[0u64..first])
+    }
+    push_html_entity(mut out, raw[first])
+    let last = first + 1u64
+    let i = last
+    while i < n {
+        let b = raw[i]
+        if is_html_special(b) {
+            if i > last {
+                out.push_bytes(raw[last..i])
+            }
+            push_html_entity(mut out, b)
+            last = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if last < n {
+        out.push_bytes(raw[last..n])
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+test "escape_html parity across empty, clean ASCII, UTF-8, specials, edges, and 10KB payloads" {
+    // Empty and clean ASCII (including bytes adjacent to special ASCII codes 34, 38, 39, 60, 62).
+    let clean_cases: Vec<str> = [
+        "",
+        "a",
+        " ",
+        "!#%()*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+        "plain text 123",
+        "Scaly executive dashboard: daily spend and ROAS telemetry across 48 active ad sets",
+    ]
+    for s in clean_cases {
+        let got = escape_html(s)
+        assert got == s
+        assert got == legacy_escape_html(s)
+    }
+
+    // Clean multi-byte UTF-8 (Polish diacritics, symbols, CJK, 4-byte emoji).
+    let utf8_clean: Vec<str> = [
+        "Café — € ™",
+        "zażółć gęślą jaźń ŻÓŁĆ",
+        "日本語テスト",
+        "🎬🔥💸𝄞",
+    ]
+    for s in utf8_clean {
+        let got = escape_html(s)
+        assert got == s
+        assert got == legacy_escape_html(s)
+    }
+
+    // All 5 HTML special bytes individually and combined.
+    assert escape_html("&") == "&amp;"
+    assert escape_html("<") == "&lt;"
+    assert escape_html(">") == "&gt;"
+    assert escape_html("\"") == "&quot;"
+    assert escape_html("'") == "&#39;"
+    assert escape_html("&<>\"'") == "&amp;&lt;&gt;&quot;&#39;"
+
+    // Special at index 0, special at last byte, consecutive specials, already-escaped entities, dirty UTF-8.
+    let edge_cases: Vec<str> = [
+        "&", "<", ">", "\"", "'", "&<>\"'",
+        "<start", "&start", ">start", "\"start", "'start",
+        "end<", "end&", "end>", "end\"", "end'",
+        "<<<>>>&&&\"\"\"'''",
+        "<>&\"'<>&\"'",
+        "a&b<c>d\"e'f",
+        "'\"",
+        "&amp;",
+        "zażółć <gęślą> \"jaźń\" & '🎬'",
+        "日本語\"テスト\"",
+        "<🎬>&'💸'",
+        "<script>alert(\"x\" & 'y')</script>",
+    ]
+    for s in edge_cases {
+        assert escape_html(s) == legacy_escape_html(s)
+    }
+
+    // 10KB clean, dirty, mixed UTF-8, leading-special, and trailing-special payloads.
+    let clean_10k = "abcdefghij".repeat(1024u64)
+    let dirty_10k = "<a href=\"x\">'&</a> ".repeat(540u64)
+    let mixed_10k = "${"日本語🎬".repeat(500u64)}&${"é<".repeat(1500u64)}'"
+    let lead_10k = "<${clean_10k}"
+    let tail_10k = "${clean_10k}>"
+    assert clean_10k.len() == 10240u64
+    assert dirty_10k.len() >= 10240u64
+    assert mixed_10k.len() >= 10240u64
+    assert escape_html(clean_10k) == clean_10k
+    for s in [clean_10k, dirty_10k, mixed_10k, lead_10k, tail_10k] {
+        assert escape_html(s) == legacy_escape_html(s)
+    }
+    let escaped_dirty = escape_html("<a href=\"x\">'&</a> ".repeat(540u64))
+    assert !escaped_dirty.contains("<")
+    assert !escaped_dirty.contains(">")
+    assert !escaped_dirty.contains("\"")
+    assert !escaped_dirty.contains("'")
+}
+
+test "render_badge, render_kpi_card, and render_app_shell preserve exact HTML with push_escaped_html" {
+    assert render_badge("OK", "success") == "<span class=\"gz-badge gz-badge--success\">OK</span>"
+    assert render_badge("<b>\"&'</b>", "danger") == "<span class=\"gz-badge gz-badge--danger\">&lt;b&gt;&quot;&amp;&#39;&lt;/b&gt;</span>"
+    assert render_badge("", "unknown") == "<span class=\"gz-badge gz-badge--neutral\"></span>"
+
+    let kpi = render_kpi_card("Revenue & \"MRR\"", "$12k <net>", "+5% 'MoM'", "accent", "")
+    assert kpi == "<article class=\"gz-kpi\"><div class=\"gz-kpi-head\"><span class=\"gz-kpi-label\">Revenue &amp; &quot;MRR&quot;</span><span class=\"gz-badge gz-badge--accent\">+5% &#39;MoM&#39;</span></div><div class=\"gz-kpi-value\">$12k &lt;net&gt;</div></article>"
+
+    let kpi_no_delta = render_kpi_card("Users", "420", "", "neutral", "<svg/>")
+    assert kpi_no_delta == "<article class=\"gz-kpi\"><div class=\"gz-kpi-head\"><span class=\"gz-kpi-label\">Users</span></div><div class=\"gz-kpi-value\">420</div><svg/></article>"
+
+    let shell = render_app_shell("zażółć <title> & \"1\"", "scaly", "", "", "")
+    assert shell.contains("<title>zażółć &lt;title&gt; &amp; &quot;1&quot;</title>")
+}
+
+test "BloodUI composition escapes labels and preserves interactive controls" {
+    let choice = render_choice("choose", "Brand & shop", "brand", [("a", "Acme <shop>")], "a")
+    assert choice.contains("Brand &amp; shop") && choice.contains("Acme &lt;shop&gt;")
+    assert choice.contains("value=\"a\" selected") && choice.contains("required")
+    let table = render_action_table("A & B", ["<Title>"], ["<tr><td>$choice</td></tr>"])
+    assert table.contains("A &amp; B") && table.contains("&lt;Title&gt;") && table.contains(choice)
+    assert render_labeled_control("name", "<form>", "<input id=\"name\">").contains("&lt;form&gt;")
+    assert render_panel("<Title>", "hint", table).contains("&lt;Title&gt;")
+    assert render_empty_action("<None>", "<a>Go</a>").contains("&lt;None&gt;")
+    assert render_time_pager(1i64, "", "").is_empty()
+    assert render_time_pager(1i64, "", "javascript:void(0)").is_empty()
+    assert render_time_pager(1i64, "", "/posts?filter=all&page=2").contains("filter=all&amp;page=2")
+    assert render_time_pager(2i64, "/posts?page=1", "/posts?page=3").contains("rel=\"prev\"")
+}

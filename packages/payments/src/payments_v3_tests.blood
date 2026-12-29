@@ -1,0 +1,502 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Payments v3 Comprehensive Positive, Hostile Negative & Speed Tests
+// ---------------------------------------------------------------------------
+
+priv fn mk_ll_event(event_type: str, amount_centavos: i64, method: str) -> LastlinkRawEvent {
+    LastlinkRawEvent {
+        project_id: "yaptocash",
+        event_id: "ll_evt_001",
+        event_type: event_type.clone(),
+        occurred_at_s: 1_750_000_500i64,
+        subscription_id: "ll_sub_99",
+        order_id: "ll_ord_77",
+        customer_ref: "cust_br_01",
+        plan_code: "pro_brl",
+        amount_centavos: amount_centavos,
+        currency: "BRL",
+        payment_method: method.clone(),
+        pix_code: "00020126580014BR.GOV.BCB.PIX",
+        pix_expires_at_s: 1_750_004_100i64,
+    }
+}
+
+test "v3 entitlements: usage idempotency, exact quota boundary, over-quota denial, and suspended/canceled block" {
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let p_start: i64 = 1_750_000_000i64
+        let p_end: i64 = p_start + 2_592_000i64
+
+        assert define_plan_feature(mut db, "eddy", "pro", "ai_renders", true, 100i64)?.ok
+        assert define_plan_feature(mut db, "eddy", "pro", "priority_export", true, UNLIMITED_QUOTA)?.ok
+        assert define_plan_feature(mut db, "eddy", "pro", "white_label", false, 10i64)?.ok
+        assert assign_account_plan(mut db, "eddy", "acct_1", "pro", "active", p_start, p_end)?.ok
+
+        // Allowed metered feature + unlimited boolean feature + disabled feature + unknown feature
+        let c0 = can_use_feature(mut db, "eddy", "acct_1", "ai_renders")?
+        assert c0.allowed && c0.remaining == 100i64 && c0.plan_code == "pro"
+        let cu = can_use_feature(mut db, "eddy", "acct_1", "priority_export")?
+        assert cu.allowed && cu.remaining == UNLIMITED_QUOTA
+        let cd = can_use_feature(mut db, "eddy", "acct_1", "white_label")?
+        assert !cd.allowed && cd.reason == "feature_disabled"
+        let cm = can_use_feature(mut db, "eddy", "acct_1", "not_defined")?
+        assert !cm.allowed && cm.reason == "feature_not_in_plan"
+
+        // Record 60 units -> remaining 40
+        let u1 = record_usage(mut db, "eddy", "acct_1", "ai_renders", 60i64, "idem_r1", p_start + 10i64)?
+        assert u1.ok && !u1.duplicate && u1.units_recorded == 60i64 && u1.total_used == 60i64 && u1.remaining == 40i64
+
+        // Hostile duplicate replay with same idempotency_key: counted ONCE!
+        let u1_dup = record_usage(mut db, "eddy", "acct_1", "ai_renders", 60i64, "idem_r1", p_start + 12i64)?
+        assert u1_dup.ok && u1_dup.duplicate && u1_dup.units_recorded == 0i64 && u1_dup.total_used == 60i64 && u1_dup.remaining == 40i64
+
+        // Hostile idempotency key collision with mismatched units rejected fail-closed!
+        let u1_conflict = record_usage(mut db, "eddy", "acct_1", "ai_renders", 10i64, "idem_r1", p_start + 13i64)?
+        assert !u1_conflict.ok && u1_conflict.duplicate && u1_conflict.reason == "idempotency_key_conflict"
+
+        // Over-quota attempt (+41 when only 40 remain) rejected atomically with ZERO partial write!
+        let u_over = record_usage(mut db, "eddy", "acct_1", "ai_renders", 41i64, "idem_over", p_start + 20i64)?
+        assert !u_over.ok && u_over.reason == "quota_exceeded" && u_over.total_used == 60i64 && u_over.remaining == 40i64
+        assert can_use_feature(mut db, "eddy", "acct_1", "ai_renders")?.remaining == 40i64
+
+        // Exact quota boundary (+40 -> 100/100) succeeds!
+        let u_exact = record_usage(mut db, "eddy", "acct_1", "ai_renders", 40i64, "idem_exact", p_start + 30i64)?
+        assert u_exact.ok && !u_exact.duplicate && u_exact.total_used == 100i64 && u_exact.remaining == 0i64
+
+        // Now exhausted: can_use_feature denies and next record_usage denies.
+        let c_full = can_use_feature(mut db, "eddy", "acct_1", "ai_renders")?
+        assert !c_full.allowed && c_full.remaining == 0i64 && c_full.reason == "quota_exceeded"
+        let u_after = record_usage(mut db, "eddy", "acct_1", "ai_renders", 1i64, "idem_after", p_start + 35i64)?
+        assert !u_after.ok && u_after.reason == "quota_exceeded"
+
+        // Replaying idem_exact AFTER quota is full still succeeds idempotently without double counting!
+        let u_exact_replay = record_usage(mut db, "eddy", "acct_1", "ai_renders", 40i64, "idem_exact", p_start + 36i64)?
+        assert u_exact_replay.ok && u_exact_replay.duplicate && u_exact_replay.total_used == 100i64
+
+        // Suspended account cleanly denied even on unlimited feature!
+        assert assign_account_plan(mut db, "eddy", "acct_1", "pro", "suspended", p_start, p_end)?.ok
+        let c_susp = can_use_feature(mut db, "eddy", "acct_1", "priority_export")?
+        assert !c_susp.allowed && c_susp.reason == "account_suspended"
+
+        // Canceled account cleanly denied!
+        assert assign_account_plan(mut db, "eddy", "acct_1", "pro", "canceled", p_start, p_end)?.ok
+        let c_can = can_use_feature(mut db, "eddy", "acct_1", "priority_export")?
+        assert !c_can.allowed && c_can.reason == "account_canceled"
+
+        // Hostile negative/zero/overflow units rejected.
+        assert !record_usage(mut db, "eddy", "acct_1", "priority_export", 0i64, "idem_z", p_start + 40i64)?.ok
+        assert !record_usage(mut db, "eddy", "acct_1", "priority_export", -5i64, "idem_neg", p_start + 41i64)?.ok
+    }
+}
+
+test "v3 dunning state machine: full progression d1 -> d3 -> d7 -> suspended and instant recovery" {
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let t0: i64 = 1_750_000_000i64
+
+        assert define_plan_feature(mut db, "stucky", "pro", "sync", true, UNLIMITED_QUOTA)?.ok
+        assert assign_account_plan(mut db, "stucky", "acct_d1", "pro", "active", t0, t0 + 2_592_000i64)?.ok
+
+        // Day 0: Active -> PastDueD1
+        let a1 = advance_dunning(mut db, "stucky", "acct_d1", "inv_100", 2900i64, "USD", t0)?
+        assert a1.ok && a1.transitioned && a1.stage == .PastDueD1 && a1.should_notify
+        assert a1.template_key == "dunning_past_due_d1" && !a1.suspend_access
+        assert a1.next_check_s == t0 + DUNNING_D3_OFFSET_SECS
+        assert a1.freewill_crm_event_json.contains("\"payments.dunning.past_due_d1\"")
+
+        // Calling again before D3 threshold does not re-notify
+        let a1_noop = advance_dunning(mut db, "stucky", "acct_d1", "inv_100", 2900i64, "USD", t0 + DUNNING_SECS_PER_DAY)?
+        assert a1_noop.ok && !a1_noop.transitioned && !a1_noop.should_notify && a1_noop.stage == .PastDueD1
+
+        // Day 3: PastDueD1 -> PastDueD3
+        let a3 = advance_dunning(mut db, "stucky", "acct_d1", "inv_100", 2900i64, "USD", t0 + DUNNING_D3_OFFSET_SECS)?
+        assert a3.ok && a3.transitioned && a3.stage == .PastDueD3 && a3.should_notify
+        assert a3.template_key == "dunning_past_due_d3" && !a3.suspend_access
+        assert a3.next_check_s == t0 + DUNNING_D7_OFFSET_SECS
+
+        // Day 7: PastDueD3 -> PastDueD7
+        let a7 = advance_dunning(mut db, "stucky", "acct_d1", "inv_100", 2900i64, "USD", t0 + DUNNING_D7_OFFSET_SECS)?
+        assert a7.ok && a7.transitioned && a7.stage == .PastDueD7 && a7.should_notify
+        assert a7.template_key == "dunning_past_due_d7" && !a7.suspend_access
+        assert a7.next_check_s == t0 + DUNNING_SUSPEND_OFFSET_SECS
+        assert can_use_feature(mut db, "stucky", "acct_d1", "sync")?.allowed
+
+        // Day 10: PastDueD7 -> Suspended (and immediately blocks can_use_feature!)
+        let asusp = advance_dunning(mut db, "stucky", "acct_d1", "inv_100", 2900i64, "USD", t0 + DUNNING_SUSPEND_OFFSET_SECS)?
+        assert asusp.ok && asusp.transitioned && asusp.stage == .Suspended && asusp.should_notify
+        assert asusp.suspend_access && asusp.next_check_s == 0i64
+        assert asusp.template_key == "dunning_suspended"
+        assert !can_use_feature(mut db, "stucky", "acct_d1", "sync")?.allowed
+        assert can_use_feature(mut db, "stucky", "acct_d1", "sync")?.reason == "account_suspended"
+
+        // Recovery restores active immediately, cancels pending queue items, and emits recovery event!
+        let _ = enqueue_dunning_schedule(mut db, "stucky", "acct_d1", "acct_d1", "ev_f1", t0, t0)?
+        let rec = mark_dunning_recovered(mut db, "stucky", "acct_d1", "inv_100", t0 + DUNNING_SUSPEND_OFFSET_SECS + 60i64)?
+        assert rec.ok && rec.transitioned && rec.stage == .Recovered && rec.should_notify
+        assert !rec.suspend_access && rec.template_key == "dunning_recovered"
+        assert rec.freewill_crm_event_json.contains("\"payments.dunning.recovered\"")
+        assert can_use_feature(mut db, "stucky", "acct_d1", "sync")?.allowed
+        assert poll_due_dunning(mut db, "stucky", t0 + 9_999_999i64, 10i64)?.is_empty()
+
+        // Calling advance_dunning after Recovered stays terminal Recovered (never re-suspends!).
+        let after_rec = advance_dunning(mut db, "stucky", "acct_d1", "inv_100", 2900i64, "USD", t0 + 2_000_000i64)?
+        assert after_rec.ok && !after_rec.transitioned && after_rec.stage == .Recovered && !after_rec.should_notify
+
+        // Explicit cancel terminal transition
+        let a_new = advance_dunning(mut db, "stucky", "acct_d1", "inv_200", 1900i64, "USD", t0 + 100i64)?
+        assert a_new.stage == .PastDueD1
+        let can = cancel_dunning_case(mut db, "stucky", "acct_d1", "inv_200", t0 + 200i64)?
+        assert can.ok && can.transitioned && can.stage == .Canceled && can.should_notify
+        assert get_dunning_stage(mut db, "stucky", "inv_200")? == .Some(.Canceled)
+    }
+}
+
+test "v3 lastlink brl/pix adapter: signature verify, live mode gate, normalization, and refund/payout lock" {
+    let secret = "ll_whsec_unit_test_brl"
+    let payload = "{\"event\":\"Purchase_Order_Confirmed\",\"amount_centavos\":9990}"
+
+    // Default test mode passes with valid HMAC or direct token, rejects forged signatures.
+    let cfg = default_lastlink_config()
+    assert cfg.test_mode
+    cfg.webhook_secret = secret.clone()
+    assert assert_lastlink_mode_allowed(cfg).is_ok()
+
+    let valid_sig = sign_lastlink_webhook(payload, secret)
+    assert verify_lastlink_webhook(payload, valid_sig, cfg).ok
+    assert verify_lastlink_webhook(payload, secret, cfg).ok
+
+    // Hostile forged signatures rejected fail-closed!
+    assert !verify_lastlink_webhook(payload, "sha256=0000000000000000000000000000000000000000000000000000000000000000", cfg).ok
+    assert !verify_lastlink_webhook("{\"tampered\":true}", valid_sig, cfg).ok
+    assert !verify_lastlink_webhook(payload, "wrong_token", cfg).ok
+    assert !verify_lastlink_webhook(payload, "", cfg).ok
+
+    // Hostile live mode rejected without founder_approval_token!
+    let live_no_tok = LastlinkConfig { test_mode: false, webhook_secret: secret.clone(), founder_approval_token: "" }
+    assert assert_lastlink_mode_allowed(live_no_tok).is_err()
+    assert !verify_lastlink_webhook(payload, valid_sig, live_no_tok).ok
+
+    // Live mode allowed with explicit founder_approval_token.
+    let live_ok = LastlinkConfig {
+        test_mode: false,
+        webhook_secret: secret.clone(),
+        founder_approval_token: "Founder-Confirm-9472-apr_founder_br_live_01",
+        expected_founder_approval_token: "Founder-Confirm-9472-apr_founder_br_live_01",
+    }
+    assert assert_lastlink_mode_allowed(live_ok).is_ok()
+    assert verify_lastlink_webhook(payload, valid_sig, live_ok).ok
+
+    // Normalize all 5 Lastlink events with integer BRL centavos (9990 = R$ 99,90).
+    let n_ok = match normalize_lastlink_event(mk_ll_event("Purchase_Order_Confirmed", 9990i64, "PIX")) {
+        .Ok(e) => e
+        .Err(_) => { assert false; return }
+    }
+    assert n_ok.provider == "lastlink" && n_ok.currency == "BRL" && n_ok.payment_method == "pix"
+    assert n_ok.amount_cents == 9990i64 && n_ok.canonical_event_type == "checkout.session.completed" && n_ok.grants_access
+
+    let n_pix = match normalize_lastlink_event(mk_ll_event("Pix_Generated", 9990i64, "pix")) {
+        .Ok(e) => e
+        .Err(_) => { assert false; return }
+    }
+    assert !n_pix.grants_access && n_pix.canonical_state == "pending_pix"
+
+    let n_rf = match normalize_lastlink_event(mk_ll_event("Payment_Refund", 9990i64, "credit_card")) {
+        .Ok(e) => e
+        .Err(_) => { assert false; return }
+    }
+    assert n_rf.payment_method == "card" && !n_rf.grants_access && n_rf.canonical_event_type == "charge.refunded"
+
+    let n_can = match normalize_lastlink_event(mk_ll_event("Subscription_Canceled", 9990i64, "boleto")) {
+        .Ok(e) => e
+        .Err(_) => { assert false; return }
+    }
+    assert n_can.payment_method == "boleto" && !n_can.grants_access && n_can.canonical_event_type == "customer.subscription.deleted"
+
+    let n_fail = match normalize_lastlink_event(mk_ll_event("Recurrent_Payment_Failed", 9990i64, "pix")) {
+        .Ok(e) => e
+        .Err(_) => { assert false; return }
+    }
+    assert n_fail.canonical_event_type == "invoice.payment_failed" && n_fail.canonical_state == "past_due"
+
+    // Hostile negative / zero / overflow centavos & non-BRL currency rejected!
+    assert normalize_lastlink_event(mk_ll_event("Purchase_Order_Confirmed", 0i64, "pix")).is_err()
+    assert normalize_lastlink_event(mk_ll_event("Purchase_Order_Confirmed", -100i64, "pix")).is_err()
+    assert normalize_lastlink_event(mk_ll_event("Purchase_Order_Confirmed", 9_223_372_036_854_775_807i64, "pix")).is_err()
+    let bad_cur = mk_ll_event("Purchase_Order_Confirmed", 9990i64, "pix")
+    bad_cur.currency = "USD"
+    assert normalize_lastlink_event(bad_cur).is_err()
+
+    // Bridge into Stripe-compatible SQLite ledger!
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let wh = normalized_to_webhook_event(n_ok)
+        let outcome = apply_webhook_event(mut db, wh, 1_750_000_600i64)?
+        assert outcome.accepted && outcome.applied && outcome.state == "active" && outcome.has_access
+    }
+
+    // Refund & Payout strictly require founder_approval_token (even in test mode!)
+    let rf_req = LastlinkRefundRequest {
+        project_id: "yaptocash",
+        refund_id: "ll_rf_1",
+        order_id: "ll_ord_77",
+        gross_centavos: 9990i64,
+        refund_centavos: 5000i64,
+        reason: "customer_request",
+        created_at_s: 1_750_000_700i64,
+    }
+    assert build_lastlink_refund_manifest(cfg, rf_req).is_err()
+
+    let pay_req = LastlinkPayoutRequest {
+        project_id: "yaptocash",
+        payout_id: "ll_pay_1",
+        recipient_ref: "creator_br_9",
+        pix_key: "creator@example.com",
+        amount_centavos: 4500i64,
+        created_at_s: 1_750_000_700i64,
+    }
+    assert build_lastlink_payout_manifest(cfg, pay_req).is_err()
+
+    let approved_test_cfg = LastlinkConfig {
+        test_mode: true,
+        webhook_secret: secret,
+        founder_approval_token: "Founder-Confirm-9472-apr_founder_ll_rf_ok",
+        expected_founder_approval_token: "Founder-Confirm-9472-apr_founder_ll_rf_ok",
+    }
+    let rf_ok = match build_lastlink_refund_manifest(approved_test_cfg, rf_req) {
+        .Ok(a) => a
+        .Err(_) => { assert false; return }
+    }
+    assert rf_ok.ok && rf_ok.live_network_blocked && !rf_ok.payload_json.contains("Founder-Confirm-9472-apr_founder_ll_rf_ok")
+
+    let pay_ok = match build_lastlink_payout_manifest(approved_test_cfg, pay_req) {
+        .Ok(a) => a
+        .Err(_) => { assert false; return }
+    }
+    assert pay_ok.ok && pay_ok.live_network_blocked && !pay_ok.payload_json.contains("creator@example.com")
+}
+
+test "v3 revenue attribution: sanitization, checkout attachment, receipt metadata, and freewill crm json" {
+    let dirty = AttributionMeta {
+        utm_source: "meta\r\n<script>ads",
+        utm_medium: "paid_social\"'",
+        utm_campaign: "launch_q4_2026",
+        fbclid: "IwAR0_abc123-XYZ",
+        gclid: "CjwKCAiA_test_99",
+        ref_code: "aff_henrique_01;DROP TABLE",
+    }
+    let clean = sanitize_attribution(dirty)
+    assert clean.utm_source == "metascriptads"
+    assert clean.utm_medium == "paid_social"
+    assert clean.utm_campaign == "launch_q4_2026"
+    assert clean.fbclid == "IwAR0_abc123-XYZ"
+    assert clean.ref_code == "aff_henrique_01DROPTABLE"
+
+    let base_req = CheckoutRequest {
+        project_id: "eddy",
+        customer_ref: "usr_77",
+        plan_code: "pro_monthly",
+        billing_mode: "subscription",
+        amount_cents: 2900i64,
+        currency: "USD",
+        success_url: "https://eddy.getzeny.com/ok",
+        cancel_url: "https://eddy.getzeny.com/cancel",
+    }
+    let attached = attach_attribution_to_checkout(base_req, dirty)
+    assert attached.affiliate_code == "aff_henrique_01DROPTABLE"
+    assert attached.ad_key == "metascriptads:launch_q4_2026"
+    assert attribution_metadata_pairs(dirty).len() == 6u64
+
+    let receipt_json = match encode_invoice_receipt_metadata_json("eddy", "inv_rcpt_1", dirty) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert receipt_json.contains("\"invoice_id\":\"inv_rcpt_1\"")
+    assert receipt_json.contains("\"utm_campaign\":\"launch_q4_2026\"")
+
+    let ll_norm = match normalize_lastlink_event(mk_ll_event("Purchase_Order_Confirmed", 9990i64, "pix")) {
+        .Ok(e) => e
+        .Err(_) => { assert false; return }
+    }
+    let crm_json = match build_freewill_revenue_payload_from_normalized(ll_norm, 9490i64, dirty) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert crm_json.contains("\"event\":\"payments.revenue.attributed\"")
+    assert crm_json.contains("\"provider\":\"lastlink\"")
+    assert crm_json.contains("\"currency\":\"BRL\"")
+    assert crm_json.contains("\"payment_method\":\"pix\"")
+    assert crm_json.contains("\"gross_cents\":9990")
+    assert crm_json.contains("\"net_cents\":9490")
+    assert crm_json.contains("\"fbclid\":\"IwAR0_abc123-XYZ\"")
+
+    // Hostile net > gross rejected!
+    assert build_freewill_revenue_payload_from_normalized(ll_norm, 10_000i64, dirty).is_err()
+}
+
+test "v3 perf benchmark: entitlements, usage metering, dunning, and lastlink webhook verify" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pay-v3-bench")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "v3_bench.db")
+        let db = open_ledger_file(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        let t0: i64 = 1_750_000_000i64
+        assert define_plan_feature(mut db, "eddy", "pro", "ai_calls", true, 500_000i64)?.ok
+        assert assign_account_plan(mut db, "eddy", "acct_bench", "pro", "active", t0, t0 + 2_592_000i64)?.ok
+
+        // 1. 1000 can_use_feature checks
+        let t_ent0 = std.sys.Clock.now()
+        let i: i64 = 0i64
+        while i < 1000i64 {
+            let chk = can_use_feature(mut db, "eddy", "acct_bench", "ai_calls")?
+            assert chk.allowed
+            i += 1i64
+        }
+        let ent_us = (std.sys.Clock.now() - t_ent0) / 1000u64
+
+        // 2. 1000 record_usage calls (500 fresh + 500 idempotent replays)
+        let t_use0 = std.sys.Clock.now()
+        let j: i64 = 0i64
+        while j < 500i64 {
+            let r = record_usage(mut db, "eddy", "acct_bench", "ai_calls", 1i64, "idem_b_${j}", t0 + j)?
+            assert r.ok && !r.duplicate
+            j += 1i64
+        }
+        let k: i64 = 0i64
+        while k < 500i64 {
+            let r = record_usage(mut db, "eddy", "acct_bench", "ai_calls", 1i64, "idem_b_${k}", t0 + 500i64 + k)?
+            assert r.ok && r.duplicate
+            k += 1i64
+        }
+        let use_us = (std.sys.Clock.now() - t_use0) / 1000u64
+
+        // 3. 1000 dunning checks (250 cases x 4 stage checks)
+        let t_dun0 = std.sys.Clock.now()
+        let d: i64 = 0i64
+        while d < 250i64 {
+            let inv = "inv_b_${d}"
+            let _ = advance_dunning(mut db, "eddy", "acct_d_${d}", inv, 2900i64, "USD", t0)?
+            let _ = advance_dunning(mut db, "eddy", "acct_d_${d}", inv, 2900i64, "USD", t0 + DUNNING_SECS_PER_DAY)?
+            let _ = advance_dunning(mut db, "eddy", "acct_d_${d}", inv, 2900i64, "USD", t0 + DUNNING_D3_OFFSET_SECS)?
+            let _ = advance_dunning(mut db, "eddy", "acct_d_${d}", inv, 2900i64, "USD", t0 + DUNNING_D7_OFFSET_SECS)?
+            d += 1i64
+        }
+        let dun_us = (std.sys.Clock.now() - t_dun0) / 1000u64
+
+        // 4. 2000 verify_lastlink_webhook calls
+        let cfg = LastlinkConfig { test_mode: true, webhook_secret: "ll_bench_secret_key", founder_approval_token: "" }
+        let payload = "{\"event\":\"Purchase_Order_Confirmed\",\"order_id\":\"ll_99\",\"amount_centavos\":9990}"
+        let sig = sign_lastlink_webhook(payload, cfg.webhook_secret)
+        let t_ll0 = std.sys.Clock.now()
+        let m: i64 = 0i64
+        while m < 2000i64 {
+            let v = verify_lastlink_webhook(payload, sig, cfg)
+            assert v.ok
+            m += 1i64
+        }
+        let ll_us = (std.sys.Clock.now() - t_ll0) / 1000u64
+
+        let line = "BENCH_V3 can_use_1000_us=${ent_us} record_usage_1000_us=${use_us} dunning_1000_us=${dun_us} lastlink_sig_2000_us=${ll_us}\n"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+    }
+}
+
+test "v3 hardening: cross-tenant isolation, invoice-account hijacking, terminal immutability, and batch APIs" {
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let t0: i64 = 1_750_000_000i64
+
+        // Cross-tenant isolation for entitlements & usage quotas
+        assert define_plan_feature(mut db, "eddy", "pro", "renders", true, 50i64)?.ok
+        assert define_plan_feature(mut db, "scaly", "pro", "renders", true, 10i64)?.ok
+        assert assign_account_plan(mut db, "eddy", "acct_same", "pro", "active", t0, t0 + 2_592_000i64)?.ok
+        assert assign_account_plan(mut db, "scaly", "acct_same", "pro", "active", t0, t0 + 2_592_000i64)?.ok
+
+        // Batch usage recording on eddy must not affect scaly even with identical account_id and idempotency_key
+        let batch_items: Vec<UsageRecordInput> = [
+            UsageRecordInput { project_id: "eddy", account_id: "acct_same", meter_key: "renders", units: 20i64, idempotency_key: "k_shared", now_s: t0 + 1i64 },
+            UsageRecordInput { project_id: "eddy", account_id: "acct_same", meter_key: "renders", units: 20i64, idempotency_key: "k_shared", now_s: t0 + 2i64 },
+            UsageRecordInput { project_id: "scaly", account_id: "acct_same", meter_key: "renders", units: 10i64, idempotency_key: "k_shared", now_s: t0 + 3i64 },
+        ]
+        let batch_res = record_usage_batch(mut db, batch_items)?
+        assert batch_res.len() == 3u64
+        assert batch_res[0u64].ok && !batch_res[0u64].duplicate && batch_res[0u64].remaining == 30i64
+        assert batch_res[1u64].ok && batch_res[1u64].duplicate && batch_res[1u64].total_used == 20i64
+        assert batch_res[2u64].ok && !batch_res[2u64].duplicate && batch_res[2u64].remaining == 0i64
+        assert can_use_feature(mut db, "eddy", "acct_same", "renders")?.remaining == 30i64
+        assert !can_use_feature(mut db, "scaly", "acct_same", "renders")?.allowed
+
+        // Hostile dunning invoice hijacking across accounts rejected fail-closed!
+        let d_open = advance_dunning(mut db, "eddy", "acct_victim", "inv_sec_1", 4900i64, "USD", t0)?
+        assert d_open.ok && d_open.stage == .PastDueD1
+        let d_hijack = advance_dunning(mut db, "eddy", "acct_attacker", "inv_sec_1", 4900i64, "USD", t0 + DUNNING_D3_OFFSET_SECS)?
+        assert !d_hijack.ok && d_hijack.reason == "invoice_account_mismatch"
+        let r_hijack = mark_dunning_recovered(mut db, "eddy", "acct_attacker", "inv_sec_1", t0 + 100i64)?
+        assert !r_hijack.ok && r_hijack.reason == "invoice_account_mismatch"
+
+        // Terminal immutability: Canceled cannot become Recovered and Recovered cannot become Canceled!
+        let c_done = cancel_dunning_case(mut db, "eddy", "acct_victim", "inv_sec_1", t0 + 200i64)?
+        assert c_done.ok && c_done.stage == .Canceled
+        let r_after_cancel = mark_dunning_recovered(mut db, "eddy", "acct_victim", "inv_sec_1", t0 + 300i64)?
+        assert !r_after_cancel.ok && r_after_cancel.reason == "terminal_stage_immutable"
+
+        // Batch dunning advances multiple invoices atomically in one transaction
+        let d_batch = advance_dunning_batch(mut db, [
+            DunningAdvanceInput { project_id: "eddy", account_id: "acct_b1", invoice_id: "inv_b1", amount_cents: 1900i64, currency: "USD", now_s: t0 },
+            DunningAdvanceInput { project_id: "scaly", account_id: "acct_b1", invoice_id: "inv_b1", amount_cents: 9900i64, currency: "BRL", now_s: t0 },
+        ])?
+        assert d_batch.len() == 2u64
+        assert d_batch[0u64].ok && d_batch[0u64].stage == .PastDueD1
+        assert d_batch[1u64].ok && d_batch[1u64].stage == .PastDueD1
+
+        // Hostile control bytes in Lastlink event fields rejected fail-closed!
+        let bad_ll = mk_ll_event("Purchase_Order_Confirmed", 9990i64, "pix")
+        bad_ll.customer_ref = "cust\ninjected"
+        assert normalize_lastlink_event(bad_ll).is_err()
+    }
+}
+
+test "perf: dunning finalize cancels queue rows by customer_ref or subscription_id via indexes without touching neighbours" {
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let idx_rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_pay_dunning_cust', 'idx_pay_dunning_sub', 'idx_pay_splits_disputed')")?
+        assert row_i64(idx_rs.rows[0u64], 0u64) == 3i64
+
+        let t0: i64 = 1_750_000_000i64
+        let _ = db.exec("INSERT INTO pay_dunning_queue (project_id, dunning_id, subscription_id, customer_ref, source_event_id, attempt_no, scheduled_at, status, last_error, updated_at) VALUES ('eddy', 'd_c', 'sub_x', 'acct_t', 'ev1', 1, 1750000000, 'pending', '', 1750000000), ('eddy', 'd_s', 'acct_t', 'cust_x', 'ev2', 1, 1750000000, 'pending', '', 1750000000), ('eddy', 'd_b', 'acct_t', 'acct_t', 'ev3', 1, 1750000000, 'pending', '', 1750000000), ('eddy', 'd_n', 'sub_n', 'cust_n', 'ev4', 1, 1750000000, 'pending', '', 1750000000), ('scaly', 'd_o', 'acct_t', 'acct_t', 'ev5', 1, 1750000000, 'pending', '', 1750000000), ('eddy', 'd_f', 'acct_t', 'acct_t', 'ev6', 1, 1750000000, 'failed', 'x', 1750000000)")?
+        let _ = advance_dunning(mut db, "eddy", "acct_t", "inv_t", 2900i64, "USD", t0)?
+        let rec = mark_dunning_recovered(mut db, "eddy", "acct_t", "inv_t", t0 + 500i64)?
+        assert rec.ok && rec.transitioned && rec.stage == .Recovered
+
+        let canceled = db.query("SELECT COUNT(*) FROM pay_dunning_queue WHERE project_id = 'eddy' AND dunning_id IN ('d_c', 'd_s', 'd_b') AND status = 'canceled' AND updated_at = 1750000500")?
+        assert row_i64(canceled.rows[0u64], 0u64) == 3i64
+        let untouched = db.query("SELECT dunning_id, status, updated_at FROM pay_dunning_queue WHERE dunning_id IN ('d_n', 'd_o', 'd_f') ORDER BY dunning_id")?
+        assert untouched.rows.len() == 3u64
+        assert row_str(untouched.rows[0u64], 1u64) == "failed" && row_i64(untouched.rows[0u64], 2u64) == 1750000000i64
+        assert row_str(untouched.rows[1u64], 1u64) == "pending" && row_i64(untouched.rows[1u64], 2u64) == 1750000000i64
+        assert row_str(untouched.rows[2u64], 1u64) == "pending" && row_i64(untouched.rows[2u64], 2u64) == 1750000000i64
+
+        // VAMP disputes still count each disputed charge once across splits + dispute events.
+        let i: i64 = 0i64
+        while i < 1000i64 {
+            let disp: i64 = if i < 4i64 { 1i64 } else { 0i64 }
+            let _ = db.exec_params(
+                "INSERT INTO pay_affiliate_splits (project_id, split_id, charge_id, affiliate_code, ad_key, currency, gross_cents, tax_cents, stripe_fee_cents, net_cents, creator_bps, creator_cents, platform_cents, disputed, created_at) VALUES ('eddy', ?, ?, 'aff', 'ad', 'USD', 1000, 0, 0, 1000, 0, 0, 1000, ?, 1750000000)",
+                [sql_text("sp_${i}"), sql_text("ch_${i}"), sql_int(disp)],
+            )?
+            i += 1i64
+        }
+        let _ = db.exec("INSERT INTO pay_affiliate_splits (project_id, split_id, charge_id, affiliate_code, ad_key, currency, gross_cents, tax_cents, stripe_fee_cents, net_cents, creator_bps, creator_cents, platform_cents, disputed, created_at) VALUES ('scaly', 'sp_o', 'ch_o', 'aff', 'ad', 'USD', 1000, 0, 0, 1000, 0, 0, 1000, 1, 1750000000), ('eddy', 'sp_e', '', 'aff', 'ad', 'USD', 1000, 0, 0, 1000, 0, 0, 1000, 1, 1750000000)")?
+        let st = compute_project_vamp_status(mut db, "eddy")?
+        assert st.charges == 1000i64 && st.disputes == 4i64
+        assert st.level == "watch" && !st.hard_stop
+    }
+}

@@ -1,0 +1,95 @@
+namespace getzeny.ui
+
+/// Decoded 8-bit sRGB color triple.
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+priv fn ensure_full_hex_len(hex: str) -> () fails { std.Malformed } {
+    let n = hex.len()
+    if (n == 7u64 && hex.byte(0u64) == 35u8) || n == 6u64 {
+        return ()
+    }
+    fail std.Malformed { at: 0u64 }
+}
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex color into `Rgb` (delegated to `bloodui.themes`).
+pub fn parse_hex_rgb(hex: str) -> Rgb fails { std.Malformed } {
+    ensure_full_hex_len(hex)?
+    let c = bloodui.themes.parse_hex_rgb(hex)?
+    Rgb { r: c.r, g: c.g, b: c.b }
+}
+
+/// Converts one 8-bit sRGB channel into linearized WCAG 2.2 luminance space (`bloodui.themes` LUT).
+pub fn srgb_channel_linear(c: u8) -> f64 {
+    bloodui.themes.srgb_channel_linear(c)
+}
+
+/// Computes WCAG 2.2 relative luminance in [0.0, 1.0] for a `#RRGGBB` hex string (`bloodui.themes`).
+pub fn relative_luminance(hex: str) -> f64 fails { std.Malformed } {
+    ensure_full_hex_len(hex)?
+    bloodui.themes.relative_luminance(hex)?
+}
+
+/// Computes WCAG 2.2 contrast ratio in [1.0, 21.0] between two hex colors (`bloodui.themes`).
+pub fn contrast_ratio(fg_hex: str, bg_hex: str) -> f64 fails { std.Malformed } {
+    ensure_full_hex_len(fg_hex)?
+    ensure_full_hex_len(bg_hex)?
+    bloodui.themes.contrast_ratio(fg_hex, bg_hex)?
+}
+
+/// Returns true when `fg_hex` on `bg_hex` meets WCAG 2.2 AA for normal text (>= 4.5:1).
+pub fn meets_aa_normal(fg_hex: str, bg_hex: str) -> bool fails { std.Malformed } {
+    contrast_ratio(fg_hex, bg_hex)? >= 4.5
+}
+
+/// Returns true when `fg_hex` on `bg_hex` meets WCAG 2.2 AA for large text/UI (>= 3.0:1).
+pub fn meets_aa_large(fg_hex: str, bg_hex: str) -> bool fails { std.Malformed } {
+    contrast_ratio(fg_hex, bg_hex)? >= 3.0
+}
+
+@inline(always)
+priv fn lum_meets_aa(l1: f64, l2: f64) -> bool {
+    let lighter = if l1 >= l2 { l1 } else { l2 }
+    let darker = if l1 >= l2 { l2 } else { l1 }
+    (lighter + 0.05) / (darker + 0.05) >= 4.5
+}
+
+/// Verifies every foreground/background pair in a ThemePalette meets WCAG 2.2 AA normal (>= 4.5:1).
+/// Computes each palette color's relative luminance once (15 parses instead of 28).
+pub fn verify_palette_aa(p: ThemePalette) -> bool fails { std.Malformed } {
+    let l_bg = relative_luminance(p.bg)?
+    let l_surf = relative_luminance(p.surface)?
+    let l_elev = relative_luminance(p.surface_elevated)?
+    let l_text = relative_luminance(p.text)?
+    let l_muted = relative_luminance(p.text_muted)?
+    let l_accent = relative_luminance(p.accent)?
+    let l_accent_ink = relative_luminance(p.accent_ink)?
+    let l_accent_txt = relative_luminance(p.accent_text)?
+    let l_sec = relative_luminance(p.accent_secondary)?
+    let l_sec_ink = relative_luminance(p.accent_secondary_ink)?
+    let l_ok = relative_luminance(p.success)?
+    let l_ok_ink = relative_luminance(p.success_ink)?
+    let l_warn = relative_luminance(p.warning)?
+    let l_warn_ink = relative_luminance(p.warning_ink)?
+    let l_err = relative_luminance(p.danger)?
+    let l_err_ink = relative_luminance(p.danger_ink)?
+    let ok_text = lum_meets_aa(l_text, l_bg)
+        && lum_meets_aa(l_text, l_surf)
+        && lum_meets_aa(l_text, l_elev)
+    let ok_muted = lum_meets_aa(l_muted, l_bg)
+        && lum_meets_aa(l_muted, l_surf)
+        && lum_meets_aa(l_muted, l_elev)
+    let ok_accents = lum_meets_aa(l_accent_ink, l_accent)
+        && lum_meets_aa(l_accent_txt, l_bg)
+        && lum_meets_aa(l_accent_txt, l_surf)
+        && lum_meets_aa(l_accent_txt, l_elev)
+        && lum_meets_aa(l_sec_ink, l_sec)
+    let ok_tones = lum_meets_aa(l_ok_ink, l_ok)
+        && lum_meets_aa(l_warn_ink, l_warn)
+        && lum_meets_aa(l_err_ink, l_err)
+    ok_text && ok_muted && ok_accents && ok_tones
+}

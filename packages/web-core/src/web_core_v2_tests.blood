@@ -1,0 +1,542 @@
+namespace getzeny.web_core
+
+test "security policy headers apply strict defaults cors hsts and avoid duplicates" {
+    let base = json_response(200u16, "{\"ok\":true}")
+    let policy = default_security_policy()
+    let secured = apply_security_headers(base, policy)
+    assert secured.security_applied
+    let wire = encode_http_response(secured)
+    assert wire.contains("Content-Security-Policy: ${DEFAULT_CSP}\r\n")
+    assert wire.contains("Permissions-Policy: ${DEFAULT_PERMISSIONS_POLICY}\r\n")
+    assert wire.contains("X-Content-Type-Options: nosniff\r\n")
+    assert wire.contains("X-Frame-Options: DENY\r\n")
+    assert wire.contains("Referrer-Policy: ${DEFAULT_REFERRER_POLICY}\r\n")
+    assert !wire.contains("Strict-Transport-Security:")
+    assert !wire.contains("Access-Control-Allow-Origin:")
+
+    // Applying a second time must not duplicate security headers.
+    let twice = apply_security_headers(secured, policy)
+    assert twice.extra_headers == secured.extra_headers
+
+    // CORS + HSTS enabled + CRLF injection stripped.
+    let custom = SecurityPolicy {
+        cors_origin: "https://app.getzeny.com\r\nX-Evil: 1",
+        enable_hsts: true,
+    }
+    let wire2 = encode_http_response(apply_security_headers(json_response(200u16, "{}"), custom))
+    assert wire2.contains("Access-Control-Allow-Origin: https://app.getzeny.comX-Evil: 1\r\n")
+    assert wire2.contains("Vary: Origin\r\n")
+    assert wire2.contains("Strict-Transport-Security: ${DEFAULT_HSTS_VALUE}\r\n")
+}
+
+test "csrf check_same_origin_mutation blocks cross-site and allows same-origin or safe methods" {
+    let get_cross = HttpRequest {
+        method: "GET",
+        path: "/api/items",
+        query: "",
+        host: "app.getzeny.com",
+        origin: "https://evil.example",
+        headers: [HttpHeader { name: "sec-fetch-site", value: "cross-site" }],
+    }
+    assert check_same_origin_mutation(get_cross, "https://app.getzeny.com").is_ok()
+
+    let post_cross_fetch = HttpRequest {
+        method: "POST",
+        path: "/api/items",
+        query: "",
+        host: "app.getzeny.com",
+        origin: "https://app.getzeny.com",
+        headers: [HttpHeader { name: "sec-fetch-site", value: "cross-site" }],
+    }
+    assert check_same_origin_mutation(post_cross_fetch, "https://app.getzeny.com") is .Err(r) && r.status == 403u16
+
+    let post_same_site = HttpRequest {
+        method: "DELETE",
+        path: "/api/items/1",
+        query: "",
+        host: "app.getzeny.com",
+        headers: [HttpHeader { name: "sec-fetch-site", value: "same-site" }],
+    }
+    assert check_same_origin_mutation(post_same_site, "https://app.getzeny.com") is .Err(r) && r.status == 403u16
+
+    let post_null_origin = HttpRequest {
+        method: "PUT",
+        path: "/api/items/1",
+        query: "",
+        host: "app.getzeny.com",
+        origin: "null",
+    }
+    assert check_same_origin_mutation(post_null_origin, "https://app.getzeny.com") is .Err(r) && r.status == 403u16
+
+    let post_wrong_origin = HttpRequest {
+        method: "PATCH",
+        path: "/api/items/1",
+        query: "",
+        host: "app.getzeny.com",
+        origin: "https://attacker.example",
+    }
+    assert check_same_origin_mutation(post_wrong_origin, "https://app.getzeny.com") is .Err(r) && r.status == 403u16
+
+    let post_ok_allowed = HttpRequest {
+        method: "POST",
+        path: "/api/items",
+        query: "",
+        host: "app.getzeny.com",
+        origin: "https://APP.GETZENY.COM/",
+        headers: [HttpHeader { name: "sec-fetch-site", value: "same-origin" }],
+    }
+    assert check_same_origin_mutation(post_ok_allowed, "https://app.getzeny.com").is_ok()
+
+    // Fallback to Host when allowed_origin is empty
+    let post_ok_host = HttpRequest {
+        method: "POST",
+        path: "/api/items",
+        query: "",
+        host: "127.0.0.1:8080",
+        origin: "http://127.0.0.1:8080",
+    }
+    assert check_same_origin_mutation(post_ok_host, "").is_ok()
+
+    // Non-browser client (curl/CLI) sends neither Origin nor Sec-Fetch-Site
+    let post_cli = HttpRequest {
+        method: "POST",
+        path: "/api/items",
+        query: "",
+        host: "127.0.0.1:8080",
+    }
+    assert check_same_origin_mutation(post_cli, "http://127.0.0.1:8080").is_ok()
+}
+
+test "rate limiter enforces window quota resets and bounded key eviction" {
+    let rl = new_rate_limiter_bounded(3u64, 1_000i64, 4u64)
+    assert allow(mut rl, "10.0.0.1", 100i64) == (true, 2u64)
+    assert allow(mut rl, "10.0.0.1", 200i64) == (true, 1u64)
+    assert allow(mut rl, "10.0.0.1", 300i64) == (true, 0u64)
+    assert allow(mut rl, "10.0.0.1", 400i64) == (false, 0u64)
+
+    // Window reset after 1000ms
+    assert allow(mut rl, "10.0.0.1", 1_100i64) == (true, 2u64)
+
+    // Bounded eviction: inserting > max_keys never lets map exceed max_keys
+    assert allow(mut rl, "10.0.0.2", 1_105i64) == (true, 2u64)
+    assert allow(mut rl, "10.0.0.3", 1_110i64) == (true, 2u64)
+    assert allow(mut rl, "10.0.0.4", 1_115i64) == (true, 2u64)
+    assert rl.buckets.len() == 4u64
+    assert allow(mut rl, "10.0.0.5", 1_120i64) == (true, 2u64)
+    assert rl.buckets.len() <= 4u64
+    assert rl.buckets.contains("10.0.0.5")
+
+    // Default constructor uses DEFAULT_RATE_LIMIT_MAX_KEYS
+    let def_rl = new_rate_limiter(2u64, 500i64)
+    assert def_rl.max_keys == DEFAULT_RATE_LIMIT_MAX_KEYS
+    assert allow(mut def_rl, "k1", 0i64) == (true, 1u64)
+}
+
+test "url_decode query_param_opt and parse_form_urlencoded handle forms cleanly" {
+    assert url_decode("a%20b+c%2Fd") == "a b c/d"
+    let q = "a=1&empty=&flag&name=Ada+Lovelace"
+    assert query_param_opt(q, "a") == .Some("1")
+    assert query_param_opt(q, "empty") == .Some("")
+    assert query_param_opt(q, "flag") == .Some("1")
+    assert query_param_opt(q, "name") == .Some("Ada Lovelace")
+    assert query_param_opt(q, "missing").is_none()
+
+    let form = parse_form_urlencoded("email=ada%40example.com&plan=pro+yearly&agree")
+    assert form.lookup("email") == .Some("ada@example.com")
+    assert form.lookup("plan") == .Some("pro yearly")
+    assert form.lookup("agree") == .Some("1")
+    assert form.lookup("other").is_none()
+}
+
+test "byte range parsing and range_bytes_response handle 200 206 416 and binary bytes" {
+    assert parse_range_header("bytes=0-3", 10u64) == .Some(ByteRange { start: 0u64, end: 3u64 })
+    assert parse_range_header("bytes=6-", 10u64) == .Some(ByteRange { start: 6u64, end: 9u64 })
+    assert parse_range_header("bytes=-4", 10u64) == .Some(ByteRange { start: 6u64, end: 9u64 })
+    assert parse_range_header("bytes=2-999", 10u64) == .Some(ByteRange { start: 2u64, end: 9u64 })
+    assert parse_range_header("bytes=10-12", 10u64).is_none()
+    assert parse_range_header("bytes=5-2", 10u64).is_none()
+    assert parse_range_header("bytes=0-1,2-3", 10u64).is_none()
+    assert parse_range_header("items=0-3", 10u64).is_none()
+    assert parse_range_header("bytes=-0", 10u64).is_none()
+    assert parse_range_header("bytes=0-0", 0u64).is_none()
+    assert parse_range_header("BYTES=0-1", 10u64) == .Some(ByteRange { start: 0u64, end: 1u64 })
+    // Multi-byte UTF-8 input must never trap on char boundary slicing
+    assert parse_range_header("€€€€€€", 10u64).is_none()
+
+    let payload = std.bytes.of_str("0123456789")
+    let full = range_bytes_response(payload.view_of(), "application/octet-stream", "")
+    assert full.status == 200u16
+    assert full.body == "0123456789"
+    assert full.extra_headers.contains("Accept-Ranges: bytes\r\n")
+
+    let partial = range_bytes_response(payload.view_of(), "video/mp4", "bytes=2-5")
+    assert partial.status == 206u16
+    assert partial.status_text == "Partial Content"
+    assert partial.body == "2345"
+    assert partial.extra_headers.contains("Content-Range: bytes 2-5/10\r\n")
+    assert partial.extra_headers.contains("Accept-Ranges: bytes\r\n")
+    let wire206 = encode_http_response(partial)
+    assert wire206.starts_with("HTTP/1.1 206 Partial Content\r\n")
+    assert wire206.contains("Content-Length: 4\r\n")
+
+    let bad = range_bytes_response(payload.view_of(), "video/mp4", "bytes=99-120")
+    assert bad.status == 416u16
+    assert bad.status_text == "Range Not Satisfiable"
+    assert bad.extra_headers.contains("Content-Range: bytes */10\r\n")
+
+    // Non-UTF-8 binary payload preserves exact raw byte length without UTF-8 lossy expansion
+    let bin: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x10u8]
+    let bin_part = range_bytes_response(bin.view_of(), "image/jpeg", "bytes=0-3")
+    assert bin_part.status == 206u16
+    assert bin_part.body_bytes.len() == 4u64
+    assert bin_part.body_bytes[0u64] == 0xFFu8 && bin_part.body_bytes[1u64] == 0xD8u8
+    assert encode_http_headers(bin_part).contains("Content-Length: 4\r\n")
+}
+
+test "healthz and readyz responses return structured json and correct status codes" {
+    let hz = healthz_response("zeny-api", "2.0.0", 42_500i64)
+    assert hz.status == 200u16
+    assert hz.cache_control == "no-store"
+    assert hz.body.contains("\"ok\":true")
+    assert hz.body.contains("\"app\":\"zeny-api\"")
+    assert hz.body.contains("\"version\":\"2.0.0\"")
+    assert hz.body.contains("\"uptime_ms\":42500")
+
+    let rz_ok = readyz_response("zeny-api", true, "sqlite wal ok")
+    assert rz_ok.status == 200u16
+    assert rz_ok.body.contains("\"ok\":true")
+    assert rz_ok.body.contains("\"db_ok\":true")
+
+    let rz_bad = readyz_response("zeny-api", false, "db locked")
+    assert rz_bad.status == 503u16
+    assert rz_bad.status_text == "Service Unavailable"
+    assert rz_bad.body.contains("\"ok\":false")
+    assert rz_bad.body.contains("\"db_ok\":false")
+    assert rz_bad.body.contains("\"detail\":\"db locked\"")
+}
+
+test "http parser rejects obs-fold continuation smuggling" {
+    let obs = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n X-Folded: evil\r\n\r\n"
+    assert parse_http_request(obs).is_none()
+    let obs_tab = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\tX-Folded: evil\r\n\r\n"
+    assert parse_http_request(obs_tab).is_none()
+}
+
+priv fn polled_test_handler(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    if req.path == "/healthz" {
+        return healthz_response("spine-test", "2.0.0", 123i64)
+    }
+    if req.path == "/items" && req.method == "POST" {
+        let form = parse_form_urlencoded(req.body)
+        let title = form.lookup("title") ?? "untitled"
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(title)]
+        if (try db.exec_params("INSERT INTO notes (title) VALUES (?)", params)) is .Err(_) {
+            return error_response(500u16, "db insert failed")
+        }
+        return json_response(201u16, "{\"created\":true}")
+    }
+    if req.path == "/items" && (req.method == "GET" || req.method == "HEAD") {
+        let count_val = match try db.query("SELECT COUNT(*) FROM notes") {
+            .Ok(rs) => if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+            .Err(_) => -1i64
+        }
+        return json_response(200u16, "{\"count\":${count_val}}")
+    }
+    if req.path == "/media" && (req.method == "GET" || req.method == "HEAD") {
+        let data = std.bytes.of_str("abcdefghij")
+        return range_bytes_response(data.view_of(), "application/octet-stream", get_header(req, "range"))
+    }
+    error_response(404u16, "Not found")
+}
+
+priv fn recv_all_str(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        if n == 0u64 { break }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+test "live loopback serve_polled_listener_db handles POST GET HEAD range DB query idle parking and smuggling" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-polled")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "polled.db"))?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)")?
+
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        // Open an idle connection with 0 bytes ready so poll_loop_db parks it without blocking active clients
+        let c_idle = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_idle)
+
+        // Queue 5 live TCP requests: POST (DB insert), GET (DB query), HEAD (exact CL, empty body), Range 206, smuggling (400)
+        let body = "title=hello+spine"
+        let c_post = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_post)
+        std.sys.Net.send(c_post, std.bytes.of_str("POST /items HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${body.len()}\r\n\r\n${body}").view_of())?
+        std.sys.Net.shutdown_write(c_post)?
+
+        let c_get = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_get)
+        std.sys.Net.send(c_get, std.bytes.of_str("GET /items HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c_get)?
+
+        let c_head = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_head)
+        std.sys.Net.send(c_head, std.bytes.of_str("HEAD /items HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c_head)?
+
+        let c_range = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_range)
+        std.sys.Net.send(c_range, std.bytes.of_str("GET /media HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nRange: bytes=2-5\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c_range)?
+
+        let c_smug = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_smug)
+        std.sys.Net.send(c_smug, std.bytes.of_str("POST /items HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c_smug)?
+
+        let cfg = default_server_config("127.0.0.1", port)
+        let run_cfg = PolledServerConfig {
+            host: cfg.host,
+            port: cfg.port,
+            read_timeout_ms: 2_000i64,
+            idle_max_ms: 1_000i64,
+            idle_cap: 16u64,
+            max_requests: 5u64,
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_listener_db(listener, mut db, run_cfg, polled_test_handler)
+        }
+        assert served == .Ok(5u64)
+
+        let post_resp = recv_all_str(c_post)?
+        assert post_resp.starts_with("HTTP/1.1 201 Created\r\n")
+        assert post_resp.contains("Content-Security-Policy:")
+        assert post_resp.contains("Permissions-Policy:")
+        assert post_resp.contains("{\"created\":true}")
+
+        let get_resp = recv_all_str(c_get)?
+        assert get_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert get_resp.contains("Content-Length: 11\r\n")
+        assert get_resp.ends_with("{\"count\":1}")
+
+        let head_resp = recv_all_str(c_head)?
+        assert head_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert head_resp.contains("Content-Length: 11\r\n")
+        assert head_resp.ends_with("\r\n\r\n")
+        assert !head_resp.contains("{\"count\":1}")
+
+        let range_resp = recv_all_str(c_range)?
+        assert range_resp.starts_with("HTTP/1.1 206 Partial Content\r\n")
+        assert range_resp.contains("Content-Range: bytes 2-5/10\r\n")
+        assert range_resp.contains("Content-Length: 4\r\n")
+        assert range_resp.ends_with("cdef")
+
+        let smug_resp = recv_all_str(c_smug)?
+        assert smug_resp.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        assert smug_resp.contains("Content-Security-Policy:")
+    }
+}
+
+test "hardening: open_memory_db leaves no :memory: file, CRLF stripped in headers, rate limiter handles extreme timestamps" {
+    provide { std.sys.Host } {
+        {
+            let db = open_memory_db()?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE t (x INTEGER)")?
+        }
+        let mem_file_exists = try { std.sys.Fs.exists(":memory:")? } catch { std.sys.IoError { .. } => false }
+        assert !mem_file_exists
+        match move try open_wal_db(":memory:") {
+            .Ok(bad_db) => {
+                bsqlite.Database.close(move bad_db)
+                assert false
+            }
+            .Err(_) => ()
+        }
+        let mem_file_after = try { std.sys.Fs.exists(":memory:")? } catch { std.sys.IoError { .. } => false }
+        assert !mem_file_after
+    }
+
+    // CRLF header injection in content_type and cache_control is stripped
+    let payload = std.bytes.of_str("abc")
+    let r = range_bytes_response(payload.view_of(), "text/plain\r\nSet-Cookie: pwn=1", "")
+    let wire = encode_http_response(r)
+    assert !wire.contains("\r\nSet-Cookie: pwn=1")
+    assert wire.contains("Content-Type: text/plainSet-Cookie: pwn=1\r\n")
+
+    let evil_res = HttpResponse {
+        status: 200u16,
+        status_text: "OK\r\nX-Injected: 1",
+        content_type: "text/plain\r\nX-Bad: 2",
+        cache_control: "no-cache\r\nX-Bad2: 3",
+        body: "hi",
+    }
+    let evil_wire = encode_http_response(evil_res)
+    assert !evil_wire.contains("\r\nX-Injected:")
+    assert !evil_wire.contains("\r\nX-Bad:")
+    assert !evil_wire.contains("\r\nX-Bad2:")
+
+    // RateLimiter extreme negative/positive timestamps do not overflow
+    let rl = new_rate_limiter_bounded(2u64, 1_000i64, 8u64)
+    assert allow(mut rl, "k_ext", -9_000_000_000_000_000_000i64) == (true, 1u64)
+    assert allow(mut rl, "k_ext", 9_000_000_000_000_000_000i64) == (true, 1u64)
+}
+
+test "attack: CSRF Referer fallback blocks cross-origin POST when Origin is omitted" {
+    let evil_ref = HttpRequest {
+        method: "POST",
+        path: "/api/items",
+        query: "",
+        host: "app.getzeny.com",
+        headers: [HttpHeader { name: "referer", value: "https://evil.example/phish?x=1" }],
+    }
+    assert check_same_origin_mutation(evil_ref, "https://app.getzeny.com") is .Err(r) && r.status == 403u16
+
+    let bad_ref = HttpRequest {
+        method: "POST",
+        path: "/api/items",
+        query: "",
+        host: "app.getzeny.com",
+        headers: [HttpHeader { name: "referer", value: "javascript:alert(1)" }],
+    }
+    assert check_same_origin_mutation(bad_ref, "https://app.getzeny.com") is .Err(r2) && r2.status == 403u16
+
+    let good_ref = HttpRequest {
+        method: "POST",
+        path: "/api/items",
+        query: "",
+        host: "app.getzeny.com",
+        headers: [HttpHeader { name: "referer", value: "https://app.getzeny.com/settings/team" }],
+    }
+    assert check_same_origin_mutation(good_ref, "https://app.getzeny.com").is_ok()
+}
+
+test "attack: header-name whitespace smuggling and extra_headers response splitting are blocked" {
+    // Response splitting via CRLF blank line inside extra_headers must never terminate headers early
+    let split_res = HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: "text/plain",
+        extra_headers: "X-Safe: 1\r\n\r\nHTTP/1.1 200 OK\r\nSet-Cookie: pwn=1\r\n",
+        body: "body",
+    }
+    let wire = encode_http_headers(split_res)
+    // Only the final terminator may contain \r\n\r\n
+    let first_end = try { wire.find("\r\n\r\n")? } catch { NotFound { .. } => 0u64 }
+    assert first_end == wire.len() - 4u64
+    assert !wire.contains("\r\n\r\nHTTP/1.1")
+
+    // Live loopback HTTP server rejects whitespace-before-colon header smuggling (RFC 7230 §3.2.4)
+    provide { std.sys.Host } {
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        let c = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c)
+        std.sys.Net.send(c, std.bytes.of_str("POST /items HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c)?
+
+        let served = serve_once(listener, { _req => json_response(200u16, "{\"ok\":true}") })
+        assert served
+        let resp = recv_all_str(c)?
+        assert resp.starts_with("HTTP/1.1 400 Bad Request\r\n")
+    }
+}
+
+test "rate limiter stress: 50k flood stays bounded, keys compact without leak, refreshed key survives, clock rollback safe" {
+    // 1. Exact quota enforcement + window reset + zero-quota fail-closed
+    let z = new_rate_limiter_bounded(0u64, 1_000i64, 4u64)
+    assert allow(mut z, "any", 100i64) == (false, 0u64)
+
+    let exact = new_rate_limiter_bounded(2u64, 500i64, 8u64)
+    assert allow(mut exact, "client-a", 1_000i64) == (true, 1u64)
+    assert allow(mut exact, "client-a", 1_200i64) == (true, 0u64)
+    assert allow(mut exact, "client-a", 1_499i64) == (false, 0u64)
+    assert allow(mut exact, "client-a", 1_500i64) == (true, 1u64)
+
+    // 2. Refreshed hot key at head is re-queued instead of wrongly evicted when expired keys follow
+    let hot = new_rate_limiter_bounded(5u64, 1_000i64, 8u64)
+    assert allow(mut hot, "hot", 0i64) == (true, 4u64)
+    let j: u64 = 1u64
+    while j < 8u64 {
+        assert allow(mut hot, "cold-${j}", 0i64) == (true, 4u64)
+        j += 1u64
+    }
+    // Refresh "hot" at t=1000 so it is active while cold-1..cold-7 are expired
+    assert allow(mut hot, "hot", 1_000i64) == (true, 4u64)
+    assert allow(mut hot, "hot", 1_001i64) == (true, 3u64)
+    // Insert new key at t=1002 -> must evict expired cold keys and keep "hot" with count=2 intact
+    assert allow(mut hot, "fresh", 1_002i64) == (true, 4u64)
+    assert hot.buckets.contains("hot")
+    assert allow(mut hot, "hot", 1_003i64) == (true, 2u64)
+
+    // 3. 50,000 unique attacker IPs within same window (worst-case forced eviction)
+    let flood = new_rate_limiter_bounded(10u64, 60_000i64, 256u64)
+    let i: u64 = 0u64
+    while i < 50_000u64 {
+        let res = allow(mut flood, "flood-${i}", 1_000i64)
+        assert res == (true, 9u64)
+        if i % 1_000u64 == 0u64 {
+            assert flood.buckets.len() <= 256u64
+            assert flood.keys.len() <= 512u64 + 64u64
+        }
+        i += 1u64
+    }
+    assert flood.buckets.len() <= 256u64
+    assert flood.keys.len() <= 512u64 + 64u64
+    assert flood.buckets.contains("flood-49999")
+
+    // 4. Steady-state 1 expiry/tick keeps buckets exact and keys bounded
+    let steady = new_rate_limiter_bounded(3u64, 128i64, 128u64)
+    let s: u64 = 0u64
+    while s < 2_048u64 {
+        let _ = allow(mut steady, "s-${s}", s.to_i64())
+        s += 1u64
+    }
+    assert steady.buckets.len() <= 128u64
+    assert steady.keys.len() <= 256u64 + 64u64
+
+    // 5. Clock backwards jump, max_keys == 1, and i64 extreme overflow edge cases
+    let one = new_rate_limiter_bounded(1u64, 100i64, 1u64)
+    let k: u64 = 0u64
+    while k < 200u64 {
+        assert allow(mut one, "o-${k}", 5_000i64) == (true, 0u64)
+        assert one.buckets.len() == 1u64
+        k += 1u64
+    }
+    assert one.keys.len() <= 128u64
+
+    let clk = new_rate_limiter_bounded(2u64, 1_000i64, 16u64)
+    let c_idx: u64 = 0u64
+    while c_idx < 16u64 {
+        assert allow(mut clk, "clk-${c_idx}", 10_000i64) == (true, 1u64)
+        c_idx += 1u64
+    }
+    // Jump clock backwards -> old entries treated as expired, new entry succeeds
+    assert allow(mut clk, "clk-back", 5_000i64) == (true, 1u64)
+    assert clk.buckets.len() <= 16u64
+    assert allow(mut clk, "clk-min", -9_223_372_036_854_775_800i64) == (true, 1u64)
+    assert allow(mut clk, "clk-min", 9_223_372_036_854_775_800i64) == (true, 1u64)
+}
+
+test "cl-645e: blank Origin differs from omitted Origin on form posts" {
+    let absent = HttpRequest { method: "POST", path: "/form", query: "", host: "example.test" }
+    assert check_same_origin_mutation(absent, "").is_ok()
+    let blank = HttpRequest { method: "POST", path: "/form", query: "", host: "example.test",
+        headers: [HttpHeader { name: "Origin", value: "  " }, HttpHeader { name: "referer", value: "https://example.test/" }] }
+    assert check_same_origin_mutation(blank, "") is .Err(r) && r.status == 403u16
+}

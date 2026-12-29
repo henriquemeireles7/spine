@@ -1,0 +1,61 @@
+namespace getzeny.jobs
+
+priv fn bench_batch_reqs(n: u64, round: u64) -> Vec<EnqueueRequest> {
+    let out: Vec<EnqueueRequest> = []
+    let i = 0u64
+    while i < n {
+        out.push(EnqueueRequest {
+            project_id: "eddy",
+            queue: "renders",
+            kind: "export.mp4",
+            payload_json: "{\"clip\":${i}}",
+            idempotency_key: "r${round}-clip-${i}",
+            priority: (i % 4u64).to_i64(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+// Batch enqueue + claim is the path that calls bloodkit.sqlite.finish_statement_quiet.
+test "bench jobs batch enqueue and claim split" {
+    provide { std.sys.Host } {
+        let db = open_jobs_memory()?
+        defer bsqlite.Database.close(move db)
+        let n = 64u64
+        let rounds = 40u64
+        let enq_ns: Vec<u64> = []
+        let claim_ns: Vec<u64> = []
+        let trial = 0u64
+        while trial < 5u64 {
+            let enq = 0u64
+            let clm = 0u64
+            let r = 0u64
+            while r < rounds {
+                let round = trial * rounds + r
+                let reqs = bench_batch_reqs(n, round)
+                let now = 10_000i64 + round.to_i64()
+                let t0 = std.sys.Clock.now()
+                let made = match enqueue_jobs_batch(mut db, reqs, now) {
+                    .Ok(v) => v.len()
+                    .Err(_) => 0u64
+                }
+                let t1 = std.sys.Clock.now()
+                let got = match claim_jobs_batch(mut db, "eddy", "renders", "w1", 60_000i64, n.to_i64(), now) {
+                    .Ok(v) => v.len()
+                    .Err(_) => 0u64
+                }
+                let t2 = std.sys.Clock.now()
+                assert made == n
+                assert got == n
+                enq += t1 - t0
+                clm += t2 - t1
+                r += 1u64
+            }
+            enq_ns.push(enq / rounds / n)
+            claim_ns.push(clm / rounds / n)
+            trial += 1u64
+        }
+        std.sys.Stdio.eprintln("BENCH_JOBS_BATCH enqueue_ns_per_job=${enq_ns[0u64]},${enq_ns[1u64]},${enq_ns[2u64]},${enq_ns[3u64]},${enq_ns[4u64]} claim_ns_per_job=${claim_ns[0u64]},${claim_ns[1u64]},${claim_ns[2u64]},${claim_ns[3u64]},${claim_ns[4u64]}")
+    }
+}

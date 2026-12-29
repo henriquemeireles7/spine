@@ -1,0 +1,482 @@
+/// Pure source anti-slop & complexity scanner (zero I/O, deterministic line-level findings).
+namespace getzeny.guard
+
+@derive(Copy, Eq, Show)
+pub enum AntiSlopSeverity {
+    Error,
+    Warning,
+}
+
+@derive(Eq, Show)
+pub struct AntiSlopLimits {
+    pub max_file_lines: u64 = 500u64
+    pub max_fn_branches: u64 = 10u64
+}
+
+@derive(Eq, Show)
+pub struct AntiSlopFinding {
+    pub rule: str
+    pub severity: AntiSlopSeverity
+    pub path: str
+    pub line: u64
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+@derive(Eq, Show)
+pub struct AntiSlopReport {
+    pub ok: bool
+    pub path: str
+    pub line_count: u64
+    pub findings: Vec<AntiSlopFinding>
+}
+
+// ---------------------------------------------------------------------------
+// Path & Lexical Helpers
+// ---------------------------------------------------------------------------
+
+priv fn slop_is_ui_path(path: str) -> bool {
+    let low = path.lower()
+    low.contains("/ui/")
+        || low.contains("_ui.")
+        || low.contains("view")
+        || low.contains("page")
+        || low.contains("html")
+        || low.contains("render")
+        || low.contains("screen")
+        || low.contains("component")
+}
+
+priv fn slop_is_theme_path(path: str) -> bool {
+    let low = path.lower()
+    low.contains("theme")
+        || low.contains("palette")
+        || low.contains("token")
+        || low.contains("preset")
+        || low.contains("brand")
+}
+
+priv fn slop_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn slop_is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn slop_contains_word(line: str, word: str) -> bool {
+    let n = line.len()
+    let wlen = word.len()
+    if wlen == 0u64 || n < wlen { return false }
+    let i = 0u64
+    while i + wlen <= n {
+        if guard_match_exact_at(line, i, word) {
+            let left_ok = i == 0u64 || !slop_is_ident_byte(line.byte(i - 1u64))
+            let right_ok = i + wlen == n || !slop_is_ident_byte(line.byte(i + wlen))
+            if left_ok && right_ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn slop_count_word(line: str, word: str) -> u64 {
+    let count = 0u64
+    let n = line.len()
+    let wlen = word.len()
+    if wlen == 0u64 || n < wlen { return 0u64 }
+    let i = 0u64
+    while i + wlen <= n {
+        if guard_match_exact_at(line, i, word) {
+            let left_ok = i == 0u64 || !slop_is_ident_byte(line.byte(i - 1u64))
+            let right_ok = i + wlen == n || !slop_is_ident_byte(line.byte(i + wlen))
+            if left_ok && right_ok {
+                count += 1u64
+                i += wlen
+                continue
+            }
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn slop_count_substr(line: str, sub: str) -> u64 {
+    let count = 0u64
+    let n = line.len()
+    let slen = sub.len()
+    if slen == 0u64 || n < slen { return 0u64 }
+    let i = 0u64
+    while i + slen <= n {
+        if guard_match_exact_at(line, i, sub) {
+            count += 1u64
+            i += slen
+            continue
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn slop_split_lines(source: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if source.is_empty() { return lines }
+    let n = source.len()
+    let pos = 0u64
+    while pos < n {
+        let nl = pos
+        while nl < n && source.byte(nl) != '\n' {
+            nl += 1u64
+        }
+        let end = if nl > pos && source.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+        lines.push(source[pos..end].clone())
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// Per-Line Rule Detectors
+// ---------------------------------------------------------------------------
+
+priv fn slop_has_todo_marker(line: str) -> bool {
+    let todo_kw = "${"TO"}${"DO"}"
+    let fixme_kw = "${"FIX"}${"ME"}"
+    slop_contains_word(line, todo_kw) || slop_contains_word(line, fixme_kw)
+}
+
+priv fn slop_has_blood_local(line: str) -> bool {
+    let marker = "${"BLOOD_"}${"LOCAL=1"}"
+    line.contains(marker)
+}
+
+priv fn slop_has_empty_catch_inline(trimmed: str) -> bool {
+    if !slop_contains_word(trimmed, "catch") { return false }
+    let compact = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b != ' ' && b != '\t' { compact.push_byte(b) }
+    }
+    let flat = std.text.from_utf8_lossy(compact.view_of())
+    flat.contains("catch{}")
+}
+
+priv fn slop_has_empty_catch_multiline(lines: [str], idx: u64) -> bool {
+    let cur = lines[idx].trim()
+    if !slop_contains_word(cur, "catch") || !cur.ends_with("{") { return false }
+    let next = idx + 1u64
+    while next < lines.len() && lines[next].trim().is_empty() {
+        next += 1u64
+    }
+    next < lines.len() && lines[next].trim() == "}"
+}
+
+priv fn slop_contains_call(line: str, call_prefix: str) -> bool {
+    let n = line.len()
+    let plen = call_prefix.len()
+    if plen == 0u64 || n < plen { return false }
+    let i = 0u64
+    while i + plen <= n {
+        if guard_match_exact_at(line, i, call_prefix) {
+            if i == 0u64 || !slop_is_ident_byte(line.byte(i - 1u64)) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn slop_has_raw_html_interp(line: str) -> bool {
+    if !line.contains("$${") { return false }
+    let low = line.lower()
+    let has_tag = low.contains("<div")
+        || low.contains("<span")
+        || low.contains("<p>")
+        || low.contains("<p ")
+        || low.contains("<h1")
+        || low.contains("<h2")
+        || low.contains("<li")
+        || low.contains("<td")
+        || low.contains("<a ")
+        || low.contains("<button")
+        || low.contains("<script")
+    if !has_tag { return false }
+    let safe = slop_contains_call(low, "escape_html(")
+        || slop_contains_call(low, "html_escape(")
+        || slop_contains_call(low, "safe_html(")
+        || slop_contains_call(low, "esc(")
+    !safe
+}
+
+priv fn slop_has_hex_color(line: str) -> bool {
+    let trimmed = line.trim()
+    if trimmed.starts_with("//") { return false }
+    let n = line.len()
+    let in_str = false
+    let i = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == '"' && (i == 0u64 || line.byte(i - 1u64) != '\\') {
+            in_str = !in_str
+        } else if in_str && b == '#' {
+            let j = i + 1u64
+            while j < n && slop_is_hex_digit(line.byte(j)) {
+                j += 1u64
+            }
+            let hlen = j - (i + 1u64)
+            let end_ok = j == n || !slop_is_ident_byte(line.byte(j))
+            if end_ok && (hlen == 3u64 || hlen == 6u64 || hlen == 8u64) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn slop_has_fake_zero_comment(line: str) -> bool {
+    let n = line.len()
+    let i = 0u64
+    while i + 1u64 < n {
+        if line.byte(i) == '/' && line.byte(i + 1u64) == '/' {
+            let low = line[i..n].lower()
+            return low.contains("fake zero")
+                || low.contains("placeholder zero")
+                || low.contains("dummy 0")
+                || low.contains("stub 0")
+                || low.contains("hardcoded 0")
+                || low.contains("return 0 for now")
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Function Branch Complexity Tracker
+// ---------------------------------------------------------------------------
+
+priv fn slop_extract_fn_name(trimmed: str) -> Option<str> {
+    let rest = ""
+    if trimmed.starts_with("pub fn ") {
+        rest = trimmed[7u64..trimmed.len()].clone()
+    } else if trimmed.starts_with("priv fn ") {
+        rest = trimmed[8u64..trimmed.len()].clone()
+    } else if trimmed.starts_with("fn ") {
+        rest = trimmed[3u64..trimmed.len()].clone()
+    } else {
+        return .None
+    }
+    let end = 0u64
+    while end < rest.len() && rest.byte(end) != '(' && rest.byte(end) != '<' && rest.byte(end) != ' ' {
+        end += 1u64
+    }
+    if end == 0u64 { return .None }
+    .Some(rest[0u64..end].clone())
+}
+
+priv fn slop_line_branches(line: str) -> u64 {
+    let trimmed = line.trim()
+    if trimmed.starts_with("//") { return 0u64 }
+    slop_count_word(line, "if")
+        + slop_count_word(line, "while")
+        + slop_count_word(line, "for")
+        + slop_count_word(line, "match")
+        + slop_count_word(line, "catch")
+        + slop_count_substr(line, "&&")
+        + slop_count_substr(line, "||")
+        + slop_count_substr(line, "=>")
+}
+
+priv fn slop_char_lit_len(line: str, i: u64) -> u64 {
+    let n = line.len()
+    if i + 2u64 < n && line.byte(i + 1u64) != '\\' && line.byte(i + 2u64) == '\'' {
+        return 3u64
+    }
+    if i + 3u64 < n && line.byte(i + 1u64) == '\\' && line.byte(i + 3u64) == '\'' {
+        return 4u64
+    }
+    0u64
+}
+
+priv fn slop_brace_delta(line: str) -> i64 {
+    let delta = 0i64
+    let in_str = false
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if in_str {
+            if b == '\\' { i += 2u64; continue }
+            if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_str = true
+        } else if b == '\'' {
+            let clen = slop_char_lit_len(line, i)
+            if clen > 0u64 { i += clen; continue }
+        } else if b == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+            break
+        } else if b == '{' {
+            delta += 1i64
+        } else if b == '}' {
+            delta -= 1i64
+        }
+        i += 1u64
+    }
+    delta
+}
+
+priv fn slop_check_fn_complexity(
+    path: str,
+    lines: [str],
+    max_branches: u64,
+    mut findings: Vec<AntiSlopFinding>,
+) {
+    let in_fn = false
+    let fn_name = ""
+    let fn_line = 0u64
+    let depth = 0i64
+    let branches = 0u64
+    for i in 0u64..lines.len() {
+        let trimmed = lines[i].trim()
+        if !in_fn {
+            if slop_extract_fn_name(trimmed) is .Some(name) {
+                in_fn = true
+                fn_name = name
+                fn_line = i + 1u64
+                depth = slop_brace_delta(lines[i])
+                branches = slop_line_branches(lines[i])
+                if depth <= 0i64 && lines[i].contains("}") {
+                    in_fn = false
+                }
+            }
+            continue
+        }
+        branches += slop_line_branches(lines[i])
+        depth += slop_brace_delta(lines[i])
+        if depth <= 0i64 {
+            if branches > max_branches {
+                findings.push(AntiSlopFinding {
+                    rule: "FN_TOO_COMPLEX",
+                    severity: .Error,
+                    path: path.clone(),
+                    line: fn_line,
+                    violation: "Function '${fn_name}' has ${std.text.show(branches)} branches (max ${std.text.show(max_branches)}).",
+                    why: "High branch density hides edge cases and fails cognitive complexity gates.",
+                    fix: "Extract cohesive helper functions so '${fn_name}' stays <= ${std.text.show(max_branches)} branches.",
+                })
+            }
+            in_fn = false
+        }
+    }
+}
+
+priv fn slop_check_line_rules(
+    path: str,
+    lines: [str],
+    is_ui: bool,
+    is_theme: bool,
+    mut findings: Vec<AntiSlopFinding>,
+) {
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        let line_no = i + 1u64
+        if slop_has_todo_marker(line) {
+            findings.push(AntiSlopFinding {
+                rule: "TODO_STUB",
+                severity: .Error,
+                path: path.clone(),
+                line: line_no,
+                violation: "Unfinished stub marker found on line ${std.text.show(line_no)}.",
+                why: "Placeholder stubs ship broken behavior and mask incomplete requirements.",
+                fix: "Implement the real logic or track deferred scope on the clot issue board instead of leaving stubs.",
+            })
+        }
+        if slop_has_empty_catch_inline(trimmed) || slop_has_empty_catch_multiline(lines, i) {
+            findings.push(AntiSlopFinding {
+                rule: "EMPTY_CATCH",
+                severity: .Error,
+                path: path.clone(),
+                line: line_no,
+                violation: "Empty catch block swallows errors on line ${std.text.show(line_no)}.",
+                why: "Silent error swallowing turns security and data integrity failures into hidden corruption.",
+                fix: "Propagate a typed SpineError or handle the error explicitly with structured context.",
+            })
+        }
+        if slop_has_blood_local(line) {
+            findings.push(AntiSlopFinding {
+                rule: "BLOOD_LOCAL_FORBIDDEN",
+                severity: .Error,
+                path: path.clone(),
+                line: line_no,
+                violation: "Forbidden local-only build override found on line ${std.text.show(line_no)}.",
+                why: "Bypassing the fleet compute balancer overloads the primary host.",
+                fix: "Remove the local build override and let the fleet balancer route the job.",
+            })
+        }
+        if is_ui && slop_has_raw_html_interp(line) {
+            findings.push(AntiSlopFinding {
+                rule: "RAW_HTML_INTERPOLATION",
+                severity: .Error,
+                path: path.clone(),
+                line: line_no,
+                violation: "Unescaped HTML string interpolation in UI file on line ${std.text.show(line_no)}.",
+                why: "Interpolating raw expressions into HTML tags creates cross-site scripting (XSS) vulnerabilities.",
+                fix: "Wrap interpolated values with escape_html(...) or render via bloodui components.",
+            })
+        }
+        if !is_theme && slop_has_hex_color(line) {
+            findings.push(AntiSlopFinding {
+                rule: "HARDCODED_HEX_COLOR",
+                severity: .Warning,
+                path: path.clone(),
+                line: line_no,
+                violation: "Hardcoded hex color literal outside theme/palette file on line ${std.text.show(line_no)}.",
+                why: "Hardcoded colors break light/dark parity and WCAG 2.2 AA contrast verification.",
+                fix: "Reference a semantic CSS custom property or bloodui theme token instead.",
+            })
+        }
+        if slop_has_fake_zero_comment(line) {
+            findings.push(AntiSlopFinding {
+                rule: "FAKE_ZERO_PLACEHOLDER",
+                severity: .Error,
+                path: path.clone(),
+                line: line_no,
+                violation: "Fake-zero placeholder comment detected on line ${std.text.show(line_no)}.",
+                why: "Unknown values must stay unknown (Option/None), never disguised as zero.",
+                fix: "Compute the real value or return .None instead of a placeholder 0.",
+            })
+        }
+    }
+}
+
+/// Audits a source file string against Spine anti-slop & complexity rules with zero host I/O.
+pub fn audit_source(path: str, source: str, limits: AntiSlopLimits) -> AntiSlopReport {
+    let lines = slop_split_lines(source)
+    let findings: Vec<AntiSlopFinding> = []
+    if lines.len() > limits.max_file_lines {
+        findings.push(AntiSlopFinding {
+            rule: "FILE_TOO_LONG",
+            severity: .Error,
+            path: path.clone(),
+            line: limits.max_file_lines + 1u64,
+            violation: "File '${path}' has ${std.text.show(lines.len())} lines (max ${std.text.show(limits.max_file_lines)}).",
+            why: "Oversized files accumulate tangled responsibilities and slow review.",
+            fix: "Split '${path}' into focused modules under ${std.text.show(limits.max_file_lines)} lines each.",
+        })
+    }
+    slop_check_fn_complexity(path, lines.view_of(), limits.max_fn_branches, mut findings)
+    slop_check_line_rules(path, lines.view_of(), slop_is_ui_path(path), slop_is_theme_path(path), mut findings)
+    AntiSlopReport {
+        ok: findings.is_empty(),
+        path: path.clone(),
+        line_count: lines.len(),
+        findings: findings,
+    }
+}

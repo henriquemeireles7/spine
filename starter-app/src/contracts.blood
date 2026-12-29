@@ -1,0 +1,486 @@
+// Tier 0 (Contracts): pure single-source-of-truth contract AST, branded IDs, SpineError,
+// and 5-tier Strict One-Way DAG architecture model. Zero host I/O.
+namespace starter_app
+
+pub const APP_SLUG: str = "starter-app"
+pub const APP_DISPLAY_NAME: str = "Starter App"
+pub const APP_VERSION: str = "1.0.0"
+pub const APP_PROFILE: str = "saas"
+pub const DEFAULT_PROJECT_ID: str = "starter-app"
+pub const DEFAULT_SIGNING_SECRET: str = "bloodspine-starter-dev-signing-secret"
+
+@derive(Eq, Show)
+pub struct StarterConfig {
+    pub app_name: str = APP_DISPLAY_NAME
+    pub app_slug: str = APP_SLUG
+    pub project_id: str = DEFAULT_PROJECT_ID
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8080u16
+    pub db_path: str = "starter-app.db"
+    pub storage_dir: str = ".starter-storage"
+    pub signing_secret: str = DEFAULT_SIGNING_SECRET
+    pub started_ms: i64 = 0i64
+    pub ui_theme_id: str = "scaly"
+    pub otel_path: str = ""
+    /// Compiled once at boot from `starter_contract_spec()`; empty means compile per request.
+    pub route_gates: Vec<getzeny.contract.RouteGate> = []
+    /// Local development only: echo the raw magic-link token in the HTTP reply.
+    /// Refused on non-loopback binds; never on in production.
+    pub dev_echo_tokens: bool = false
+    /// Built once at boot by `prime_static_pages`; empty means render per request.
+    pub page_cache: StaticPages = StaticPages {}
+}
+
+/// Response bodies that depend only on config and the contract, never on live data.
+@derive(Eq, Show)
+pub struct StaticPages {
+    pub dash_head: str = ""
+    pub dash_tail: str = ""
+    pub openapi_json: str = ""
+    pub agent_map_json: str = ""
+    pub css: str = ""
+    pub css_version: str = ""
+}
+
+pub fn default_starter_config() -> StarterConfig {
+    StarterConfig {}
+}
+
+// ---------------------------------------------------------------------------
+// Branded Types & Secret-Safe Error Helpers (getzeny.guard)
+// ---------------------------------------------------------------------------
+
+pub fn parse_cents(amount: i64) -> getzeny.guard.Cents fails { getzeny.guard.SpineError } {
+    getzeny.guard.Cents.new(amount)?
+}
+
+pub fn redact_secret(raw: str) -> getzeny.guard.Redacted {
+    getzeny.guard.Redacted.new(raw)
+}
+
+pub fn make_spine_error(
+    code: str,
+    kind: getzeny.guard.SpineErrorKind,
+    http_status: u16,
+    user_message: str,
+    violation: str,
+    why: str,
+    fix: str,
+) -> getzeny.guard.SpineError {
+    getzeny.guard.SpineError.new(code, kind, http_status, user_message, violation, why, fix)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical ContractSpec (getzeny.contract)
+// ---------------------------------------------------------------------------
+
+priv fn starter_system_actions() -> Vec<getzeny.contract.ActionSpec> {
+    [
+        getzeny.contract.ActionSpec {
+            name: "health",
+            summary: "Liveness probe returning app version and uptime",
+            kind: .Query,
+            method: "GET",
+            path: "/healthz",
+            auth_role: "public",
+            outputs: [
+                getzeny.contract.FieldSpec { name: "ok", ty: .Bool },
+                getzeny.contract.FieldSpec { name: "app", ty: .Str },
+                getzeny.contract.FieldSpec { name: "version", ty: .Str },
+            ],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "ready",
+            summary: "Readiness probe verifying SQLite WAL connectivity",
+            kind: .Query,
+            method: "GET",
+            path: "/readyz",
+            auth_role: "public",
+            outputs: [
+                getzeny.contract.FieldSpec { name: "ok", ty: .Bool },
+                getzeny.contract.FieldSpec { name: "db_ok", ty: .Bool },
+            ],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "metrics",
+            summary: "Live Prometheus text or structured JSON request and latency metrics",
+            kind: .Query,
+            method: "GET",
+            path: "/metrics",
+            auth_role: "public",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "format", ty: .Str, required: false, description: "prom or json" },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "requests_total", ty: .Int },
+            ],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "list_errors",
+            summary: "Fingerprinted runtime error summary backed by SQLite WAL observe_errors",
+            kind: .Query,
+            method: "GET",
+            path: "/api/errors",
+            auth_role: "member",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "limit", ty: .Int, required: false },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "open_unique", ty: .Int },
+                getzeny.contract.FieldSpec { name: "top_errors", ty: .Json },
+            ],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+    ]
+}
+
+priv fn starter_auth_and_jobs_actions() -> Vec<getzeny.contract.ActionSpec> {
+    [
+        getzeny.contract.ActionSpec {
+            name: "auth_magic_link",
+            summary: "Issue single-use magic-link token and queue dry-run notification email",
+            kind: .Command,
+            method: "POST",
+            path: "/api/auth/magic-link",
+            auth_role: "public",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "email", ty: .Str },
+                getzeny.contract.FieldSpec { name: "workspace_id", ty: .Str, required: false },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "ok", ty: .Bool },
+                getzeny.contract.FieldSpec { name: "email_norm", ty: .Str },
+                getzeny.contract.FieldSpec { name: "notify_status", ty: .Str },
+            ],
+            errors: ["INVALID_INPUT"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "auth_redeem",
+            summary: "Redeem magic-link token for HMAC-signed session cookie and token",
+            kind: .Command,
+            method: "POST",
+            path: "/api/auth/redeem",
+            auth_role: "public",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "token", ty: .Str },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "session_token", ty: .Str },
+                getzeny.contract.FieldSpec { name: "user_id", ty: .UserId },
+            ],
+            errors: ["UNAUTHORIZED"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "create_workspace",
+            summary: "Create a TenantScope-verified team workspace",
+            kind: .Command,
+            method: "POST",
+            path: "/api/workspaces",
+            auth_role: "member",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "slug", ty: .Str },
+                getzeny.contract.FieldSpec { name: "name", ty: .Str },
+                getzeny.contract.FieldSpec { name: "tenant_id", ty: .TenantId, required: false },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "workspace_id", ty: .Str },
+                getzeny.contract.FieldSpec { name: "slug", ty: .Str },
+            ],
+            errors: ["UNAUTHENTICATED", "CROSS_TENANT_DENIED", "INVALID_INPUT"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "enqueue_job",
+            summary: "Enqueue an idempotent SQLite WAL background job",
+            kind: .Command,
+            method: "POST",
+            path: "/api/jobs",
+            auth_role: "member",
+            idempotent: true,
+            inputs: [
+                getzeny.contract.FieldSpec { name: "kind", ty: .Str },
+                getzeny.contract.FieldSpec { name: "queue", ty: .Str, required: false },
+                getzeny.contract.FieldSpec { name: "payload_json", ty: .Json, required: false },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "job_id", ty: .Str },
+                getzeny.contract.FieldSpec { name: "state", ty: .Str },
+            ],
+            errors: ["INVALID_INPUT"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "jobs_stats",
+            summary: "Read queue depth statistics for a job queue",
+            kind: .Query,
+            method: "GET",
+            path: "/api/jobs/stats",
+            auth_role: "member",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "queue", ty: .Str, required: false },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "queued", ty: .Int },
+                getzeny.contract.FieldSpec { name: "done", ty: .Int },
+            ],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "jobs_progress",
+            summary: "Update job progress and emit a live SSE event frame",
+            kind: .Command,
+            method: "POST",
+            path: "/api/jobs/progress",
+            auth_role: "member",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "job_id", ty: .Str },
+                getzeny.contract.FieldSpec { name: "progress_pct", ty: .Int },
+                getzeny.contract.FieldSpec { name: "progress_msg", ty: .Str, required: false },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "event", ty: .Str },
+            ],
+            errors: ["INVALID_INPUT"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+    ]
+}
+
+priv fn starter_storage_flows_commerce_actions() -> Vec<getzeny.contract.ActionSpec> {
+    [
+        getzeny.contract.ActionSpec {
+            name: "storage_put",
+            summary: "Store a content-addressed blob in verified local storage",
+            kind: .Command,
+            method: "POST",
+            path: "/api/storage/put",
+            auth_role: "member",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "filename", ty: .Str },
+                getzeny.contract.FieldSpec { name: "content_type", ty: .Str },
+                getzeny.contract.FieldSpec { name: "content", ty: .Str },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "object_id", ty: .Str },
+            ],
+            errors: ["INVALID_INPUT"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "storage_share",
+            summary: "Mint an expiring HMAC-signed share token for a stored blob",
+            kind: .Command,
+            method: "POST",
+            path: "/api/storage/share",
+            auth_role: "member",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "object_id", ty: .Str },
+                getzeny.contract.FieldSpec { name: "ttl_s", ty: .Int, required: false },
+                getzeny.contract.FieldSpec { name: "max_downloads", ty: .Int, required: false },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "token", ty: .Str },
+            ],
+            errors: ["INVALID_INPUT"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "storage_open",
+            summary: "Verify share token and stream blob bytes with HTTP 206 Range support",
+            kind: .Query,
+            method: "GET",
+            path: "/api/storage/open",
+            auth_role: "public",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "token", ty: .Str },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "content", ty: .Str },
+            ],
+            errors: ["FORBIDDEN", "NOT_FOUND"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "flow_transition",
+            summary: "Create or advance a transactional bloodflows state-machine instance",
+            kind: .Command,
+            method: "POST",
+            path: "/api/flows/transition",
+            auth_role: "member",
+            idempotent: true,
+            inputs: [
+                getzeny.contract.FieldSpec { name: "blueprint_id", ty: .Str, required: false },
+                getzeny.contract.FieldSpec { name: "instance_id", ty: .Str },
+                getzeny.contract.FieldSpec { name: "action", ty: .Str, required: false },
+                getzeny.contract.FieldSpec { name: "actor_role", ty: .Str, required: false },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "ok", ty: .Bool },
+                getzeny.contract.FieldSpec { name: "instance_id", ty: .Str },
+                getzeny.contract.FieldSpec { name: "state", ty: .Str },
+                getzeny.contract.FieldSpec { name: "rev", ty: .Int },
+            ],
+            errors: ["INVALID_INPUT", "FORBIDDEN"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "create_checkout",
+            summary: "Create a fail-closed MoneyGate test-mode dry-run Stripe checkout manifest",
+            kind: .Command,
+            method: "POST",
+            path: "/api/checkout",
+            auth_role: "member",
+            idempotent: true,
+            money_gated: true,
+            dry_run_default: true,
+            inputs: [
+                getzeny.contract.FieldSpec { name: "customer_ref", ty: .Str },
+                getzeny.contract.FieldSpec { name: "plan_code", ty: .Str },
+                getzeny.contract.FieldSpec { name: "amount_cents", ty: .Cents },
+                getzeny.contract.FieldSpec { name: "mode", ty: .Str, required: false },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "ok", ty: .Bool },
+                getzeny.contract.FieldSpec { name: "mode", ty: .Str },
+                getzeny.contract.FieldSpec { name: "money_gated", ty: .Bool },
+                getzeny.contract.FieldSpec { name: "session_id", ty: .Str },
+            ],
+            errors: ["MONEY_GATE_LOCKED", "INVALID_INPUT"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+        getzeny.contract.ActionSpec {
+            name: "create_support_ticket",
+            summary: "Ingest secret-redacted support ticket to freewill MCP dry-run and OTel span",
+            kind: .Command,
+            method: "POST",
+            path: "/api/support",
+            auth_role: "public",
+            inputs: [
+                getzeny.contract.FieldSpec { name: "category", ty: .Str },
+                getzeny.contract.FieldSpec { name: "severity", ty: .Str },
+                getzeny.contract.FieldSpec { name: "summary", ty: .Str },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "ok", ty: .Bool },
+                getzeny.contract.FieldSpec { name: "ticket_id", ty: .Str },
+            ],
+            errors: ["INVALID_INPUT"],
+            domain_file: "src/domain.blood",
+            handler_file: "src/surfaces.blood",
+        },
+    ]
+}
+
+priv fn starter_contract_tables() -> Vec<getzeny.contract.TableSpec> {
+    [
+        getzeny.contract.TableSpec { name: "auth_users", tenant_scoped: true, description: "Tenant-scoped auth users" },
+        getzeny.contract.TableSpec { name: "auth_workspaces", tenant_scoped: true, description: "Team workspaces" },
+        getzeny.contract.TableSpec { name: "spine_jobs", tenant_scoped: true, description: "Durable SQLite WAL jobs" },
+        getzeny.contract.TableSpec { name: "storage_objects", tenant_scoped: true, description: "Verified blob metadata" },
+        getzeny.contract.TableSpec { name: "notify_outbox", tenant_scoped: true, description: "Dry-run/outbound email outbox" },
+        getzeny.contract.TableSpec { name: "observe_errors", tenant_scoped: true, description: "Fingerprinted runtime errors" },
+        getzeny.contract.TableSpec { name: "workflow_instances", tenant_scoped: true, description: "Transactional bloodflows state" },
+    ]
+}
+
+/// Returns the canonical single-source-of-truth `ContractSpec` for `starter-app`.
+pub fn starter_contract_spec() -> getzeny.contract.ContractSpec {
+    let actions: Vec<getzeny.contract.ActionSpec> = []
+    for a in starter_system_actions() { actions.push(a.clone()) }
+    for a in starter_auth_and_jobs_actions() { actions.push(a.clone()) }
+    for a in starter_storage_flows_commerce_actions() { actions.push(a.clone()) }
+    getzeny.contract.ContractSpec {
+        app_name: APP_SLUG,
+        r#namespace: "starter_app",
+        version: APP_VERSION,
+        profile: APP_PROFILE,
+        base_url: "http://127.0.0.1:8080",
+        actions: actions,
+        tables: starter_contract_tables(),
+        flows: ["onboarding", "approval"],
+        custom_routes: [
+            "GET /",
+            "GET /assets/starter.js",
+            "GET /assets/starter.css",
+            "GET /api/openapi.json",
+            "GET /api/agent-map.json",
+            "GET /api/seo-audit",
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5-Tier Strict One-Way DAG Model & Self-Checkers
+// ---------------------------------------------------------------------------
+
+pub fn starter_architecture_modules() -> Vec<getzeny.guard.ModuleSpec> {
+    [
+        getzeny.guard.ModuleSpec { name: "starter_app.contracts", tier: .Contracts, caps: [] },
+        getzeny.guard.ModuleSpec { name: "starter_app.domain", tier: .Domain, caps: [] },
+        getzeny.guard.ModuleSpec { name: "starter_app.data", tier: .Data, caps: [".Fs", ".Clock", ".Random"] },
+        getzeny.guard.ModuleSpec { name: "starter_app.surfaces_web", tier: .Surfaces, surface_group: "web", caps: [".Fs", ".Clock", ".Net"] },
+        getzeny.guard.ModuleSpec { name: "starter_app.surfaces_ui", tier: .Surfaces, surface_group: "web", caps: [".Fs", ".Stdio"] },
+        getzeny.guard.ModuleSpec { name: "starter_app.surfaces_mcp", tier: .Surfaces, surface_group: "mcp", caps: [".Fs", ".Stdio", ".Clock"] },
+        getzeny.guard.ModuleSpec { name: "starter_app.surfaces_macos", tier: .Surfaces, surface_group: "macos", caps: [".Fs", ".Process"] },
+        getzeny.guard.ModuleSpec { name: "starter_app.main", tier: .App, caps: [".Fs", ".Env", ".Stdio", ".Clock", ".Process", ".Net", ".Random", ".Scheduler"] },
+    ]
+}
+
+pub fn starter_architecture_edges() -> Vec<getzeny.guard.ImportEdge> {
+    [
+        getzeny.guard.ImportEdge { from_module: "starter_app.domain", to_module: "starter_app.contracts" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.data", to_module: "starter_app.domain" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.data", to_module: "starter_app.contracts" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.surfaces_web", to_module: "starter_app.data" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.surfaces_web", to_module: "starter_app.domain" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.surfaces_web", to_module: "starter_app.contracts" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.surfaces_ui", to_module: "starter_app.data" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.surfaces_ui", to_module: "starter_app.contracts" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.surfaces_mcp", to_module: "starter_app.data" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.surfaces_mcp", to_module: "starter_app.domain" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.surfaces_mcp", to_module: "starter_app.contracts" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.surfaces_macos", to_module: "starter_app.contracts" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.main", to_module: "starter_app.surfaces_web" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.main", to_module: "starter_app.surfaces_mcp" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.main", to_module: "starter_app.surfaces_macos" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.main", to_module: "starter_app.data" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.main", to_module: "starter_app.contracts" },
+        getzeny.guard.ImportEdge { from_module: "starter_app.main", to_module: "std.sys.Poll.Live" },
+    ]
+}
+
+/// Verifies `starter-app`'s 5-tier strict one-way DAG via `getzeny.guard.check_dag`.
+pub fn verify_starter_dag() -> getzeny.guard.DagReport {
+    let mods = starter_architecture_modules()
+    let edges = starter_architecture_edges()
+    getzeny.guard.check_dag(mods.view_of(), edges.view_of())
+}
+
+/// Verifies deterministic 8-artifact codegen + zero-drift parity via `getzeny.contract`.
+pub fn verify_starter_contract_drift() -> getzeny.contract.DriftReport {
+    let spec = starter_contract_spec()
+    match getzeny.contract.generate_all(spec) {
+        .Ok(files) => getzeny.contract.check_drift(spec, files.view_of())
+        .Err(_) => getzeny.contract.check_drift(spec, [])
+    }
+}

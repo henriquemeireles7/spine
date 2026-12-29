@@ -1,0 +1,506 @@
+namespace getzeny.web_core
+
+test "web_core opens in-memory sqlite" {
+    assert package_name() == "getzeny.web_core"
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        bsqlite.Database.close(move db)
+    }
+}
+
+test "http request parsing url decoding query params and response builders" {
+    assert url_decode("hello+world%21%2Fpath%3Fx%3D1") == "hello world!/path?x=1"
+    assert url_decode("bad%ZZkeep") == "bad%ZZkeep"
+
+    let q = "project=eddy&q=hello+world&tag=a%2Cb&dry_run"
+    assert query_param(q, "project") == "eddy"
+    assert query_param(q, "q") == "hello world"
+    assert query_param(q, "tag") == "a,b"
+    assert query_param(q, "dry_run") == "1"
+    assert query_param(q, "missing") == ""
+    let pairs = parse_query_params(q)
+    assert pairs.len() == 4u64
+
+    let body = "{\"title\":\"Launch\"}"
+    let raw = "POST /api/v1/items?project=eddy&sort=desc HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nAuthorization: Bearer tok_123\r\nCookie: sid=abc; theme=dark\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+    let parsed = parse_http_request(raw)
+    assert parsed.is_some()
+    if parsed is .Some(req) {
+        assert req.method == "POST"
+        assert req.path == "/api/v1/items"
+        assert req.query == "project=eddy&sort=desc"
+        assert req.host == "127.0.0.1:8080"
+        assert req.content_type == "application/json"
+        assert req.auth_header == "Bearer tok_123"
+        assert get_header(req, "Authorization") == "Bearer tok_123"
+        assert extract_cookie(req.cookie_header, "sid") == .Some("abc")
+        assert extract_cookie(req.cookie_header, "theme") == .Some("dark")
+        assert req.body == body
+    }
+
+    let jres = encode_http_response(json_response(201u16, "{\"id\":\"1\"}"))
+    assert jres.starts_with("HTTP/1.1 201 Created\r\n")
+    assert jres.contains("X-Content-Type-Options: nosniff\r\n")
+    assert jres.contains("X-Frame-Options: DENY\r\n")
+    assert jres.contains("Referrer-Policy: strict-origin-when-cross-origin\r\n")
+    assert jres.ends_with("{\"id\":\"1\"}")
+
+    let hres = encode_http_response(html_response(200u16, "<h1>Hi</h1>"))
+    assert hres.contains("Content-Type: text/html; charset=utf-8\r\n")
+
+    let eres = encode_http_response(error_response(403u16, "denied"))
+    assert eres.starts_with("HTTP/1.1 403 Forbidden\r\n")
+    assert eres.contains("\"ok\":false")
+
+    let sse = encode_http_response(sse_event("tick\r\nInjected: bad", "{\"n\":1}"))
+    assert sse.contains("Content-Type: text/event-stream; charset=utf-8\r\n")
+    assert sse.contains("event: tickInjected: bad\n")
+    assert sse.contains("data: {\"n\":1}\n\n")
+}
+
+test "http parser rejects malformed frames smuggling and path traversal" {
+    assert parse_http_request("").is_none()
+    assert parse_http_request("GET / HTTP/1.1\r\nHost: x").is_none()
+    assert parse_http_request("BAD_METHOD / HTTP/1.1\r\nHost: x\r\n\r\n").is_none()
+    assert parse_http_request("GET relative-path HTTP/1.1\r\nHost: x\r\n\r\n").is_none()
+    assert parse_http_request("GET / HTTP/2.0\r\nHost: x\r\n\r\n").is_none()
+    // Smuggling via Transfer-Encoding, duplicate headers, or truncated body
+    assert parse_http_request("POST /api HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").is_none()
+    assert parse_http_request("POST /api HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi").is_none()
+    assert parse_http_request("POST /api HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n").is_none()
+    assert parse_http_request("POST /api HTTP/1.1\r\nContent-Length: 10\r\n\r\nhi").is_none()
+    assert parse_http_request("GET /api HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").is_none()
+    assert parse_http_request("GET /api HTTP/1.1\r\nAuthorization: a\r\nAuthorization: b\r\n\r\n").is_none()
+    assert parse_http_request("GET /api HTTP/1.1\r\nBad Header: val\r\n\r\n").is_none()
+
+    // Path traversal checks
+    assert is_safe_path("/api/v1/items")
+    assert !is_safe_path("/../../etc/passwd")
+    assert !is_safe_path("/api/../secret")
+    assert !is_safe_path("/api\\secret")
+    assert !is_safe_path("no-leading-slash")
+    let trav = parse_http_request("GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert trav is .Some(treq) && !is_safe_path(treq.path)
+}
+
+test "auth primitives verify constant time eq signed sessions cookies and tenant isolation" {
+    assert constant_time_eq("secret_token_alpha", "secret_token_alpha")
+    assert !constant_time_eq("secret_token_alpha", "secret_token_alphb")
+    assert !constant_time_eq("short", "much_longer_token")
+
+    assert require_tenant("eddy_prod-01") == .Ok("eddy_prod-01")
+    assert require_tenant("").is_err()
+    assert require_tenant("   ").is_err()
+    assert require_tenant("../escape").is_err()
+    assert require_tenant("eddy/other").is_err()
+    assert require_tenant("-starts-with-dash").is_err()
+
+    let secret = "unit-test-hmac-secret-key-2026"
+    let tok_res = sign_session_token(secret, "user_42", "eddy", 2_000_000_000i64)
+    assert tok_res.is_ok()
+    if tok_res is .Ok(tok) {
+        let claims = verify_session_token(secret, tok, 1_900_000_000i64)
+        assert claims is .Some(c) && c.subject == "user_42" && c.project_id == "eddy"
+        // Expired
+        assert verify_session_token(secret, tok, 2_000_000_000i64).is_none()
+        // Wrong secret
+        assert verify_session_token("wrong-secret", tok, 1_900_000_000i64).is_none()
+        // Tampered token
+        assert verify_session_token(secret, "${tok}x", 1_900_000_000i64).is_none()
+        // Cookie builder
+        let cookie = build_session_cookie("gz_sid", tok, 3600i64, true)
+        assert cookie is .Ok(ck) && ck.contains("HttpOnly; SameSite=Lax; Path=/; Max-Age=3600; Secure")
+    }
+    assert sign_session_token("", "user_42", "eddy", 2_000_000_000i64).is_err()
+    assert sign_session_token(secret, "user_42", "../bad", 2_000_000_000i64).is_err()
+    assert build_session_cookie("bad;name", "tok", 60i64, false).is_err()
+    assert build_session_cookie("sid", "tok\r\nSet-Cookie: evil=1", 60i64, false).is_err()
+}
+
+test "wal sqlite store enables wal mode runs idempotent migrations and supports concurrent handles" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-wal")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "nested/app.db")
+
+        let writer = open_wal_db(db_path)?
+        defer bsqlite.Database.close(move writer)
+
+        let mode_rs = writer.query("PRAGMA journal_mode")?
+        assert !mode_rs.rows.is_empty()
+        assert ascii_lower_str(row_str(mode_rs.rows[0u64], 0u64)) == "wal"
+
+        let migs: Vec<(str, str)> = [
+            ("001_projects", "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL)"),
+            ("002_events", "CREATE TABLE events (id INTEGER PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL)"),
+        ]
+        assert exec_migrations(mut writer, migs.view_of())? == 2u64
+        // Re-running migrations is idempotent.
+        assert exec_migrations(mut writer, migs.view_of())? == 0u64
+
+        // Appending a 3rd migration invalidates the user_version fingerprint and applies only the new one.
+        let migs3: Vec<(str, str)> = [
+            ("001_projects", "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL)"),
+            ("002_events", "CREATE TABLE events (id INTEGER PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL)"),
+            ("003_tags", "CREATE TABLE tags (id TEXT PRIMARY KEY, label TEXT NOT NULL)"),
+        ]
+        assert exec_migrations(mut writer, migs3.view_of())? == 1u64
+        assert exec_migrations(mut writer, migs3.view_of())? == 0u64
+
+        let ins_p: Vec<bsqlite.OwnedVal> = [sql_text("p1"), sql_text("Eddy")]
+        let _ = writer.exec_params("INSERT INTO projects (id, name) VALUES (?, ?)", ins_p)?
+
+        // Open a second concurrent WAL handle while writer is active.
+        let reader = open_wal_db_retry(db_path, 5i64)?
+        defer bsqlite.Database.close(move reader)
+        let q_rs = reader.query("SELECT id, name FROM projects WHERE id = 'p1'")?
+        assert q_rs.rows.len() == 1u64
+        assert row_str(q_rs.rows[0u64], 1u64) == "Eddy"
+
+        // Second handle writes while first handle reads (WAL concurrent access).
+        let ins_e: Vec<bsqlite.OwnedVal> = [sql_int(1i64), sql_text("p1"), sql_text("boot")]
+        let _ = reader.exec_params("INSERT INTO events (id, project_id, kind) VALUES (?, ?, ?)", ins_e)?
+        let ev_rs = writer.query("SELECT COUNT(*) FROM events")?
+        assert row_i64(ev_rs.rows[0u64], 0u64) == 1i64
+    }
+}
+
+priv fn test_echo_handler(req: HttpRequest) -> HttpResponse {
+    if req.path == "/health" {
+        return json_response(200u16, "{\"ok\":true,\"q\":\"${query_param(req.query, "v")}\"}")
+    }
+    error_response(404u16, "Not found")
+}
+
+priv fn tcp_send_and_serve(
+    listener: std.os.Fd,
+    port: u16,
+    raw_req: str,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+    let client = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, std.bytes.of_str(raw_req).view_of())?
+    std.sys.Net.shutdown_write(client)?
+
+    assert serve_once(listener, test_echo_handler)
+
+    let resp_buf = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        let n = std.sys.Net.recv_upto(client, mut resp_buf, 4096u64)?
+        if n == 0u64 { break }
+    }
+    std.text.from_utf8_lossy(resp_buf.view_of())
+}
+
+test "tcp serve_once handles live loopback http requests and blocks path traversal" {
+    provide { std.sys.Host } {
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        assert port > 0u16
+
+        let ok_resp = tcp_send_and_serve(
+            listener,
+            port,
+            "GET /health?v=live HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n",
+        )?
+        assert ok_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert ok_resp.contains("X-Content-Type-Options: nosniff\r\n")
+        assert ok_resp.contains("X-Frame-Options: DENY\r\n")
+        assert ok_resp.contains("Referrer-Policy: strict-origin-when-cross-origin\r\n")
+        assert ok_resp.contains("{\"ok\":true,\"q\":\"live\"}")
+
+        // Path traversal is rejected with 400 Bad Request before reaching handler.
+        let bad_resp = tcp_send_and_serve(
+            listener,
+            port,
+            "GET /../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n",
+        )?
+        assert bad_resp.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        assert bad_resp.contains("Unsafe request path")
+
+        // Truncated Content-Length body is rejected with 400 Bad Request.
+        let trunc_resp = tcp_send_and_serve(
+            listener,
+            port,
+            "POST /health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 50\r\n\r\nshort",
+        )?
+        assert trunc_resp.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        assert trunc_resp.contains("Truncated HTTP request body")
+    }
+}
+
+test "tcp serve_loop serves bounded batch of loopback requests" {
+    provide { std.sys.Host } {
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        std.sys.Net.send(c1, std.bytes.of_str("GET /health?v=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c1)?
+
+        let c2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        std.sys.Net.send(c2, std.bytes.of_str("GET /health?v=2 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c2)?
+
+        assert serve_loop(listener, 2u64, test_echo_handler) == 2u64
+
+        let b1 = std.bytes.Bytes.with_capacity(512u64)
+        let _ = std.sys.Net.recv_upto(c1, mut b1, 2048u64)?
+        assert std.text.from_utf8_lossy(b1.view_of()).contains("\"q\":\"1\"")
+
+        let b2 = std.bytes.Bytes.with_capacity(512u64)
+        let _ = std.sys.Net.recv_upto(c2, mut b2, 2048u64)?
+        assert std.text.from_utf8_lossy(b2.view_of()).contains("\"q\":\"2\"")
+    }
+}
+
+priv fn bench_seed_wal(db_path: str, migs: [(str, str)]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seed_db = open_wal_db(db_path)?
+    defer bsqlite.Database.close(move seed_db)
+    let _ = exec_migrations(mut seed_db, migs)?
+    let seed_p: Vec<bsqlite.OwnedVal> = [sql_text("item_1"), sql_text("eddy"), sql_int(99i64)]
+    let _ = seed_db.exec_params("INSERT INTO items (id, project_id, score) VALUES (?, ?, ?)", seed_p)?
+}
+
+priv fn bench_wal_roundtrip(db_path: str, migs: [(str, str)]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_wal_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = exec_migrations(mut db, migs)?
+    let qp: Vec<bsqlite.OwnedVal> = [sql_text("eddy")]
+    let rs = db.query_params("SELECT score FROM items WHERE project_id = ?", qp)?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+test "bench http parse and wal open query throughput" {
+    provide { std.sys.Host } {
+        let body = "{\"project_id\":\"eddy\",\"title\":\"Creator Export\",\"duration_ms\":4200}"
+        let raw = "POST /api/v1/renders?project=eddy&format=mp4&quality=high HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nUser-Agent: getzeny-bench/1.0\r\nAccept: application/json\r\nContent-Type: application/json; charset=utf-8\r\nAuthorization: Bearer tok_bench_secret_123456\r\nCookie: sid=v1.eddy.u1.999999; theme=dark\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+
+        // Warmup HTTP parse
+        let w = 0u64
+        while w < 200u64 {
+            assert parse_http_request(raw).is_some()
+            w += 1u64
+        }
+        let http_iters = 2_000u64
+        let best_http = 999_999_999u64
+        let trial = 0u64
+        while trial < 5u64 {
+            let t0 = std.sys.Clock.now()
+            let i = 0u64
+            let ok_http = 0u64
+            while i < http_iters {
+                if parse_http_request(raw) is .Some(req) {
+                    if query_param(req.query, "quality") == "high" { ok_http += 1u64 }
+                }
+                i += 1u64
+            }
+            let http_ns = std.sys.Clock.now() - t0
+            assert ok_http == http_iters
+            let per_op = http_ns / http_iters
+            if per_op < best_http { best_http = per_op }
+            trial += 1u64
+        }
+        std.sys.Stdio.eprintln("BENCH_HTTP_PARSE iters=${http_iters} best_ns_per_op=${best_http}")
+
+        // WAL open + idempotent migration + query benchmark
+        let dir = std.r#test.TempDir.with_prefix("wc-bench")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "bench.db")
+        let migs: Vec<(str, str)> = [
+            ("001_items", "CREATE TABLE items (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, score INTEGER NOT NULL)"),
+            ("002_idx", "CREATE INDEX idx_items_proj ON items(project_id)"),
+        ]
+        bench_seed_wal(db_path, migs.view_of())?
+
+        let open_iters = 100u64
+        let t1 = std.sys.Clock.now()
+        let j = 0u64
+        let score_sum = 0i64
+        while j < open_iters {
+            score_sum += bench_wal_roundtrip(db_path, migs.view_of())?
+            j += 1u64
+        }
+        let wal_ns = std.sys.Clock.now() - t1
+        assert score_sum == 9900i64
+        std.sys.Stdio.eprintln("BENCH_WAL_OPEN_MIG_QUERY iters=${open_iters} total_ns=${wal_ns} ns_per_op=${wal_ns / open_iters}")
+
+        // Warm WAL open+migrate+query (realistic concurrent reader/worker while server holds anchor open)
+        let anchor = open_wal_db(db_path)?
+        defer bsqlite.Database.close(move anchor)
+        let warm_iters = 200u64
+        let t2 = std.sys.Clock.now()
+        let k = 0u64
+        let warm_sum = 0i64
+        while k < warm_iters {
+            warm_sum += bench_wal_roundtrip(db_path, migs.view_of())?
+            k += 1u64
+        }
+        let warm_ns = std.sys.Clock.now() - t2
+        assert warm_sum == 19800i64
+        std.sys.Stdio.eprintln("BENCH_WAL_WARM_OPEN_QUERY iters=${warm_iters} total_ns=${warm_ns} ns_per_op=${warm_ns / warm_iters}")
+    }
+}
+
+test "scoped cookies share path and scheme on set and clear" {
+    assert secure_callback_cookie("https://localhost/oauth/callback")
+    assert !secure_callback_cookie("http://127.0.0.1:8790/oauth/callback")
+    assert secure_callback_cookie("http://not-local.example/oauth")
+    assert secure_callback_cookie("bad url")
+    assert !secure_callback_cookie("")
+    assert build_session_cookie_scoped("ws", "alpha", "/oauth", 600i64, true) == .Ok("ws=alpha; Path=/oauth; HttpOnly; SameSite=Lax; Max-Age=600; Secure")
+    assert clear_cookie("ws", "/oauth", true) == .Ok("ws=; Path=/oauth; HttpOnly; SameSite=Lax; Max-Age=0; Secure")
+    assert build_session_cookie_scoped("ws", "", "/oauth", 0i64, true).is_err()
+    for path in ["", "oauth", "/bad path", "/oauth; Domain=example.org", "/oauth\r\n"] {
+        assert build_session_cookie_scoped("ws", "alpha", path, 600i64, true).is_err()
+        assert clear_cookie("ws", path, true).is_err()
+    }
+}
+
+test "cl-8797: wal_open_backoff_ms schedule and retry budget constants" {
+    assert WAL_OPEN_DEFAULT_TRIES == 28i64
+    assert WAL_OPEN_BUSY_BUDGET_MS == 100i64
+
+    // Negative and attempts 0..8 sleep 1 ms (8 ms total).
+    assert wal_open_backoff_ms(-5i64) == 1i64
+    let sum_8 = 0i64
+    for a in 0i64..8i64 {
+        assert wal_open_backoff_ms(a) == 1i64
+        sum_8 += wal_open_backoff_ms(a)
+    }
+    assert sum_8 == 8i64
+
+    // Attempts 8..24 sleep 4 ms (64 ms; 72 ms cumulative).
+    let sum_16 = 0i64
+    for a in 8i64..24i64 {
+        assert wal_open_backoff_ms(a) == 4i64
+        sum_16 += wal_open_backoff_ms(a)
+    }
+    assert sum_16 == 64i64
+
+    // Attempts 24+ sleep 10 ms (3 more steps = 30 ms; 102 ms across 27 sleeps).
+    assert wal_open_backoff_ms(24i64) == 10i64
+    assert wal_open_backoff_ms(26i64) == 10i64
+    assert wal_open_backoff_ms(500i64) == 10i64
+
+    // Default budget calculation scales cleanly without overflowing.
+    assert default_retry_budget_ms(5i64) == 100i64
+    assert default_retry_budget_ms(28i64) == 100i64
+    assert default_retry_budget_ms(50i64) == 320i64
+    assert default_retry_budget_ms(9_223_372_036_854_775_807i64) == WAL_BUSY_TIMEOUT_MS
+
+    // Exact retry-step simulation: 8x1 ms + 16x4 ms + 10 + 10 + 8 = 100 ms over 27 sleeps (28 tries).
+    let slept = 0i64
+    let sleeps = 0i64
+    let attempt = 0i64
+    loop {
+        let .Some(ms) = wal_retry_step(attempt, 200i64, slept, WAL_OPEN_BUSY_BUDGET_MS) else { break }
+        if attempt < 8i64 {
+            assert ms == 1i64
+        } else if attempt < 24i64 {
+            assert ms == 4i64
+        } else if attempt < 26i64 {
+            assert ms == 10i64
+        } else {
+            assert ms == 8i64
+        }
+        slept += ms
+        sleeps += 1i64
+        attempt += 1i64
+    }
+    assert sleeps == 27i64 && slept == 100i64
+
+    // Single attempt (limit=1) and zero budget stop immediately with 0 sleeps.
+    assert wal_retry_step(0i64, 1i64, 0i64, 100i64).is_none()
+    assert wal_retry_step(0i64, 28i64, 0i64, 0i64).is_none()
+}
+
+priv fn expect_open_usage(move res: Result<bsqlite.Database, bsqlite.Error>) needs { std.sys.Fs } {
+    match move res {
+        .Ok(db) => {
+            bsqlite.Database.close(move db)
+            assert false
+        }
+        .Err(.Usage) => ()
+        .Err(_) => assert false
+    }
+}
+
+test "cl-8797: open_wal_db_retry and budget handle memory error, nested dirs, and concurrent opens" {
+    provide { std.sys.Host } {
+        expect_open_usage(move try open_wal_db_retry(":memory:", 5i64))
+        expect_open_usage(move try open_wal_db_retry_budget("  :memory: ", 28i64, 100i64))
+
+        let dir = std.r#test.TempDir.with_prefix("wc-wal-retry")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "deep/sub/app.db")
+
+        // Creates missing parent dirs and enables WAL on first open.
+        let db1 = open_wal_db_retry(db_path, WAL_OPEN_DEFAULT_TRIES)?
+        defer bsqlite.Database.close(move db1)
+        let _ = db1.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let _ = db1.exec("INSERT INTO items (id, name) VALUES (1, 'alpha')")?
+
+        // Concurrent reader opens via both retry helpers cleanly.
+        let db2 = open_wal_db_retry_budget(db_path, 28i64, 100i64)?
+        defer bsqlite.Database.close(move db2)
+        let rs = db2.query("SELECT name FROM items WHERE id = 1")?
+        assert rs.rows.len() == 1u64 && row_str(rs.rows[0u64], 0u64) == "alpha"
+
+        // Single-attempt mode (max_tries <= 1) and zero-budget mode still open unlocked DBs.
+        let db3 = open_wal_db_retry(db_path, 1i64)?
+        bsqlite.Database.close(move db3)
+        let db4 = open_wal_db_retry_budget(db_path, 10i64, 0i64)?
+        bsqlite.Database.close(move db4)
+
+        // Rapid open/write/close burst while another WAL connection writes stays green.
+        let _ = db1.exec("INSERT INTO items (id, name) VALUES (2, 'beta')")?
+        for _i in 0i64..12i64 {
+            let burst = open_wal_db_retry(db_path, 5i64)?
+            defer bsqlite.Database.close(move burst)
+            let cnt = burst.query("SELECT COUNT(*) FROM items")?
+            assert !cnt.rows.is_empty() && row_i64(cnt.rows[0u64], 0u64) >= 2i64
+        }
+    }
+}
+
+test "WAL open retries Busy under a held file lock and recovers after release" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-open-busy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("held.db")?
+        let initial = open_wal_db(path)?
+        let made = try initial.exec("CREATE TABLE stored (id INTEGER PRIMARY KEY)")
+        bsqlite.Database.close(move initial)
+        assert made.is_ok()
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+        let start = std.sys.Clock.now()
+        let busy = {
+            defer { let _ = try std.sys.Fs.close(move fd) }
+            std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+            match move try open_wal_db_retry_budget(path, 8i64, 3i64) {
+                .Ok(unexpected) => {
+                    bsqlite.Database.close(move unexpected)
+                    false
+                }
+                .Err(.Busy) => true
+                .Err(_) => false
+            }
+        }
+        assert busy && std.sys.Clock.now() - start >= 3_000_000u64
+        let db = open_wal_db_retry(path, WAL_OPEN_DEFAULT_TRIES)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO stored VALUES (1)")?
+    }
+}

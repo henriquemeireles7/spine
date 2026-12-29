@@ -1,0 +1,457 @@
+namespace getzeny.macos_shell
+
+pub const DEFAULT_FALLBACK_ICON_SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><rect x=\"64\" y=\"64\" width=\"896\" height=\"896\" rx=\"200\" fill=\"#0f172a\"/><circle cx=\"512\" cy=\"512\" r=\"240\" fill=\"#f8fafc\"/></svg>\n"
+
+pub fn package_name() -> str {
+    "getzeny.macos_shell"
+}
+
+@derive(Eq, Show)
+pub struct AppBundleSpec {
+    pub app_name: str
+    pub bundle_id: str
+    pub version: str
+    pub binary_path: str
+    pub icon_svg: str
+    pub port: u16
+    pub url_scheme: str = ""
+    pub url_schemes: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BundleInstallResult {
+    pub app_dir: str
+    pub plist_path: str
+    pub launcher_path: str
+    pub icon_path: str
+    pub ok: bool
+}
+
+priv const PLIST_HEADER: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+priv const PLIST_FOOTER: str = "</dict>\n</plist>\n"
+
+@inline(always)
+priv fn bytes_into_str(move out: std.bytes.Bytes) -> str {
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+@inline(always)
+priv fn is_xml_special(b: u8) -> bool {
+    b <= 62u8 && (b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8)
+}
+
+priv fn push_xml_entity(mut out: std.bytes.Bytes, b: u8) {
+    let ent = match b {
+        38u8 => "&amp;"
+        60u8 => "&lt;"
+        62u8 => "&gt;"
+        34u8 => "&quot;"
+        _ => "&apos;"
+    }
+    out.push_str(ent)
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    let copied: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if is_xml_special(b) {
+            if i > copied { out.push_bytes(raw[copied..i]) }
+            push_xml_entity(mut out, b)
+            copied = i + 1u64
+        }
+        i += 1u64
+    }
+    if copied < n { out.push_bytes(raw[copied..n]) }
+}
+
+/// Escapes special XML characters for safe Info.plist rendering.
+pub fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    push_xml_escaped(mut out, s)
+    bytes_into_str(move out)
+}
+
+priv fn push_sh_quoted(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    out.push_byte(39u8)
+    let copied: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b <= 39u8 && (b == 39u8 || b == 0u8 || b == 10u8 || b == 13u8) {
+            if i > copied { out.push_bytes(raw[copied..i]) }
+            if b == 39u8 { out.push_str("'\\''") }
+            copied = i + 1u64
+        }
+        i += 1u64
+    }
+    if copied < n { out.push_bytes(raw[copied..n]) }
+    out.push_byte(39u8)
+}
+
+/// Single-quotes a string for POSIX /bin/sh in a single allocation-minimal pass.
+pub fn sh_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    push_sh_quoted(mut out, s)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "''" }
+}
+
+/// Returns true if the string contains any ASCII control byte (0x00..0x1F or 0x7F).
+pub fn has_control_bytes(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Strict POSIX environment variable key validation (`[A-Za-z_][A-Za-z0-9_]*`, max 128 bytes).
+pub fn is_safe_env_key(key: str) -> bool {
+    let n = key.len()
+    if n == 0u64 || n > 128u64 { return false }
+    let first = key.byte(0u64)
+    if !std.text.is_ascii_alpha(first) && first != 95u8 { return false }
+    let i: u64 = 1u64
+    while i < n {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 95u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates a list of `(KEY, VALUE)` environment variable pairs (strict POSIX keys, zero control bytes).
+pub fn validate_env_vars(env: [(str, str)]) -> Result<(), str> {
+    let i: u64 = 0u64
+    while i < env.len() {
+        let (k, v) = env[i]
+        if !is_safe_env_key(k) { return .Err("invalid env key: ${k}") }
+        if has_control_bytes(v) { return .Err("unsafe control byte in env value for key: ${k}") }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Strict validation of a macOS bundle app name (blocks path traversal, slashes, control chars).
+pub fn is_safe_app_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let first = name.byte(0u64)
+    let last = name.byte(n - 1u64)
+    if first == 46u8 || first == 45u8 || first == 32u8 || last == 32u8 { return false }
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let b = name.byte(i)
+        if b == 46u8 && prev == 46u8 { return false }
+        let ok = std.text.is_ascii_alnum(b) || b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+        prev = b
+        i += 1u64
+    }
+    true
+}
+
+/// Strict reverse-DNS validation for CFBundleIdentifier (e.g. com.getzeny.eddy).
+pub fn is_safe_bundle_id(id: str) -> bool {
+    let n = id.len()
+    if n < 3u64 || n > 128u64 { return false }
+    let first = id.byte(0u64)
+    let last = id.byte(n - 1u64)
+    if first == 46u8 || last == 46u8 || first == 45u8 || last == 45u8 { return false }
+    let saw_dot = false
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let b = id.byte(i)
+        if b == 46u8 {
+            if prev == 46u8 { return false }
+            saw_dot = true
+        } else if !std.text.is_ascii_alnum(b) && b != 45u8 {
+            return false
+        }
+        prev = b
+        i += 1u64
+    }
+    saw_dot
+}
+
+/// Strict semver / bundle version validation (blocks slashes, traversal, spaces, control chars).
+pub fn is_safe_version(ver: str) -> bool {
+    let n = ver.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let start: u64 = if ver.byte(0u64) == 118u8 && n > 1u64 { 1u64 } else { 0u64 }
+    if !std.text.is_ascii_digit(ver.byte(start)) { return false }
+    let prev: u8 = 0u8
+    let i = start
+    while i < n {
+        let b = ver.byte(i)
+        if b == 46u8 && prev == 46u8 { return false }
+        let ok = std.text.is_ascii_alnum(b) || b == 46u8 || b == 45u8 || b == 43u8
+        if !ok { return false }
+        prev = b
+        i += 1u64
+    }
+    true
+}
+
+/// Validates an optional RFC 3986 custom URL scheme (empty allowed).
+pub fn is_safe_url_scheme(scheme: str) -> bool {
+    let n = scheme.len()
+    if n == 0u64 { return true }
+    if n > 32u64 { return false }
+    if !std.text.is_ascii_alpha(scheme.byte(0u64)) { return false }
+    let i: u64 = 1u64
+    while i < n {
+        let b = scheme.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation filesystem path validator rejecting empty strings, control chars, backslashes, and `..` segments.
+pub fn is_safe_fs_path(path: str) -> bool {
+    let n = path.len()
+    let start: u64 = 0u64
+    while start < n && path.byte(start) == 32u8 { start += 1u64 }
+    let stop: u64 = n
+    while stop > start && path.byte(stop - 1u64) == 32u8 { stop -= 1u64 }
+    if stop == start { return false }
+    let seg_start = start
+    let i = start
+    while i < stop {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 || b == 92u8 { return false }
+        if b == 47u8 {
+            if i - seg_start == 2u64 && path.byte(seg_start) == 46u8 && path.byte(seg_start + 1u64) == 46u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    !(stop - seg_start == 2u64 && path.byte(seg_start) == 46u8 && path.byte(seg_start + 1u64) == 46u8)
+}
+
+priv fn is_nonempty_safe_scheme(scheme: str) -> bool {
+    !scheme.is_empty() && is_safe_url_scheme(scheme)
+}
+
+priv fn validate_url_schemes(schemes: [str]) -> Result<(), str> {
+    let i: u64 = 0u64
+    while i < schemes.len() {
+        let s = schemes[i]
+        if !is_nonempty_safe_scheme(s) { return .Err("invalid url_scheme: ${s}") }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Fail-closed validation of an AppBundleSpec before rendering or disk installation.
+pub fn validate_bundle_spec(spec: AppBundleSpec) -> Result<(), str> {
+    if !is_safe_app_name(spec.app_name) { return .Err("invalid app_name: ${spec.app_name}") }
+    if !is_safe_bundle_id(spec.bundle_id) { return .Err("invalid bundle_id: ${spec.bundle_id}") }
+    if !is_safe_version(spec.version) { return .Err("invalid version: ${spec.version}") }
+    if !is_safe_fs_path(spec.binary_path) { return .Err("unsafe binary_path") }
+    if !is_safe_url_scheme(spec.url_scheme) { return .Err("invalid url_scheme: ${spec.url_scheme}") }
+    validate_url_schemes(spec.url_schemes)?
+    validate_env_vars(spec.env)?
+    if spec.icon_svg.contains("\0") { return .Err("icon_svg contains NUL byte") }
+    if spec.port == 0u16 { return .Err("port must be non-zero") }
+    .Ok(())
+}
+
+priv fn push_plist_static_key(mut out: std.bytes.Bytes, prefix: str, val: str) {
+    out.push_str(prefix)
+    push_xml_escaped(mut out, val)
+    out.push_str("</string>\n")
+}
+
+priv fn push_plist_core_fields(mut out: std.bytes.Bytes, spec: AppBundleSpec) {
+    out.push_str(PLIST_HEADER)
+    push_plist_static_key(mut out, "    <key>CFBundleName</key><string>", spec.app_name)
+    push_plist_static_key(mut out, "    <key>CFBundleDisplayName</key><string>", spec.app_name)
+    push_plist_static_key(mut out, "    <key>CFBundleIdentifier</key><string>", spec.bundle_id)
+    push_plist_static_key(mut out, "    <key>CFBundleExecutable</key><string>", spec.app_name)
+    out.push_str("    <key>CFBundlePackageType</key><string>APPL</string>\n")
+    push_plist_static_key(mut out, "    <key>CFBundleShortVersionString</key><string>", spec.version)
+    push_plist_static_key(mut out, "    <key>CFBundleVersion</key><string>", spec.version)
+    out.push_str("    <key>LSMinimumSystemVersion</key><string>12.0</string>\n    <key>CFBundleIconFile</key><string>icon.svg</string>\n    <key>NSHighResolutionCapable</key><true/>\n")
+}
+
+priv fn has_any_valid_scheme(spec: AppBundleSpec) -> bool {
+    if is_nonempty_safe_scheme(spec.url_scheme) { return true }
+    let i: u64 = 0u64
+    while i < spec.url_schemes.len() {
+        if is_nonempty_safe_scheme(spec.url_schemes[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_duplicate_scheme(primary: str, schemes: [str], idx: u64, candidate: str) -> bool {
+    if !primary.is_empty() && candidate == primary { return true }
+    let j: u64 = 0u64
+    while j < idx {
+        if schemes[j] == candidate { return true }
+        j += 1u64
+    }
+    false
+}
+
+priv fn push_plist_scheme_item(mut out: std.bytes.Bytes, scheme: str) {
+    out.push_str("                <string>")
+    push_xml_escaped(mut out, scheme)
+    out.push_str("</string>\n")
+}
+
+priv fn push_plist_url_types(mut out: std.bytes.Bytes, spec: AppBundleSpec) {
+    if !has_any_valid_scheme(spec) { return }
+    out.push_str("    <key>CFBundleURLTypes</key>\n    <array>\n        <dict>\n")
+    push_plist_static_key(mut out, "            <key>CFBundleURLName</key><string>", spec.bundle_id)
+    out.push_str("            <key>CFBundleURLSchemes</key>\n            <array>\n")
+    let primary_ok = is_nonempty_safe_scheme(spec.url_scheme)
+    if primary_ok {
+        push_plist_scheme_item(mut out, spec.url_scheme)
+    }
+    let primary = if primary_ok { spec.url_scheme } else { "" }
+    let i: u64 = 0u64
+    while i < spec.url_schemes.len() {
+        let s = spec.url_schemes[i]
+        if is_nonempty_safe_scheme(s) && !is_duplicate_scheme(primary, spec.url_schemes, i, s) {
+            push_plist_scheme_item(mut out, s)
+        }
+        i += 1u64
+    }
+    out.push_str("            </array>\n        </dict>\n    </array>\n")
+}
+
+/// Renders a valid macOS Contents/Info.plist XML document for the given AppBundleSpec.
+pub fn render_info_plist(spec: AppBundleSpec) -> str {
+    let extra_schemes = spec.url_schemes.len() * 48u64
+    let out = std.bytes.Bytes.with_capacity(1152u64 + extra_schemes)
+    push_plist_core_fields(mut out, spec)
+    push_plist_url_types(mut out, spec)
+    out.push_str(PLIST_FOOTER)
+    bytes_into_str(move out)
+}
+
+priv fn estimate_launcher_capacity(spec: AppBundleSpec) -> u64 {
+    let cap: u64 = spec.app_name.len() + spec.binary_path.len() + 96u64
+    let i: u64 = 0u64
+    while i < spec.env.len() {
+        let (k, v) = spec.env[i]
+        cap += k.len() + v.len() + 16u64
+        i += 1u64
+    }
+    cap
+}
+
+priv fn push_launcher_comment_name(mut out: std.bytes.Bytes, app_name: str) {
+    let raw: [u8] = app_name
+    let copied: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            if i > copied { out.push_bytes(raw[copied..i]) }
+            copied = i + 1u64
+        }
+        i += 1u64
+    }
+    if copied < raw.len() { out.push_bytes(raw[copied..raw.len()]) }
+}
+
+priv fn push_launcher_env(mut out: std.bytes.Bytes, env: [(str, str)]) {
+    let i: u64 = 0u64
+    while i < env.len() {
+        let (k, v) = env[i]
+        if is_safe_env_key(k) && !has_control_bytes(v) {
+            out.push_str("export ")
+            out.push_str(k)
+            out.push_byte(61u8)
+            push_sh_quoted(mut out, v)
+            out.push_byte(10u8)
+        }
+        i += 1u64
+    }
+}
+
+/// Renders the POSIX /bin/sh executable launcher script placed at Contents/MacOS/<app_name>.
+pub fn render_launcher_script(spec: AppBundleSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(estimate_launcher_capacity(spec))
+    out.push_str("#!/bin/sh\n# ")
+    push_launcher_comment_name(mut out, spec.app_name)
+    out.push_str(".app launcher (getzeny.macos_shell)\n")
+    push_launcher_env(mut out, spec.env)
+    out.push_str("exec ")
+    push_sh_quoted(mut out, spec.binary_path)
+    out.push_str(" --port ")
+    out.push_u64(spec.port.to_u64())
+    out.push_str(" \"$@\"\n")
+    bytes_into_str(move out)
+}
+
+priv fn chmod_exec(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["chmod", "--", "755", path.clone()])
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    try {
+        let o = std.sys.Process.run_status(cmd)?
+        match o.status { .Code(c) => !o.timed_out && c == 0u8, .Signal(_) | .Unknown => false }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Creates a valid macOS `.app` bundle layout under target_dir with strict path-traversal validation.
+pub fn install_app_bundle(spec: AppBundleSpec, target_dir: str) -> Result<BundleInstallResult, str> needs { std.sys.Fs, std.sys.Process } {
+    validate_bundle_spec(spec)?
+    if !is_safe_fs_path(target_dir) { return .Err("unsafe target_dir: path traversal rejected") }
+
+    let app_dir = std.path.join(target_dir, "${spec.app_name}.app")
+    let contents = std.path.join(app_dir, "Contents")
+    let macos_dir = std.path.join(contents, "MacOS")
+    let res_dir = std.path.join(contents, "Resources")
+    let plist_path = std.path.join(contents, "Info.plist")
+    let launcher_path = std.path.join(macos_dir, spec.app_name)
+    let icon_path = std.path.join(res_dir, "icon.svg")
+
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(macos_dir)?
+        std.sys.Fs.make_dir_all(res_dir)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !mk_ok { return .Err("failed to create app bundle directories under ${target_dir}") }
+
+    let svg_body = if spec.icon_svg.trim().is_empty() { DEFAULT_FALLBACK_ICON_SVG } else { spec.icon_svg.clone() }
+    let write_ok = try {
+        std.sys.write_text(plist_path, render_info_plist(spec))?
+        std.sys.write_text(launcher_path, render_launcher_script(spec))?
+        std.sys.write_text(icon_path, svg_body)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !write_ok { return .Err("failed to write bundle files in ${app_dir}") }
+
+    if !chmod_exec(launcher_path) {
+        return .Err("failed to set executable permissions on ${launcher_path}")
+    }
+    .Ok(BundleInstallResult {
+        app_dir: app_dir,
+        plist_path: plist_path,
+        launcher_path: launcher_path,
+        icon_path: icon_path,
+        ok: true,
+    })
+}

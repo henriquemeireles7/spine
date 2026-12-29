@@ -1,0 +1,79 @@
+namespace getzeny.web_core
+
+// Live SSE stream probing, ticking, and backpressure handoff for the polled server.
+
+priv fn probe_stream(mut p: std.sys.Poller, mut st: LoopState, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    if ev.hangup || ev.error {
+        drop_stream_at(mut p, mut st, i)
+        return
+    }
+    let fd = std.os.from_raw(st.streams[i].raw)
+    let scratch = std.bytes.Bytes.with_capacity(512u64)
+    let gone = try { std.sys.Net.recv_upto(fd, mut scratch, 512u64)? == 0u64 } catch { std.sys.IoError { kind, .. } => !(kind is .WouldBlock) }
+    let _r = std.os.into_raw(move fd)
+    if gone { drop_stream_at(mut p, mut st, i) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum StreamTickOutcome { Keep, Drop, HandedOff }
+
+priv fn handoff_stalled_stream(
+    mut p: std.sys.Poller,
+    mut st: LoopState,
+    i: u64,
+    move ob: OutBuf,
+    now: i64,
+    next_ms: i64,
+    next_cursor: u64,
+    done: bool,
+    cfg: PolledServerConfig,
+) -> StreamTickOutcome needs { std.sys.Net, std.sys.Poll } {
+    let gone: Option<LiveStream> = try { .Some(st.streams.remove(i)?) } catch { std.NotFound { .. } => .None }
+    let .Some(s) = gone else { return .Drop }
+    if !want_armed(mut p, s.raw, s.token, .Read, .Write) {
+        disarm_close(mut p, s.raw, .Read)
+        return .HandedOff
+    }
+    let sse_write_ms = std.num.clamp(cfg.write_timeout_ms, 100i64, 2_000i64)
+    push_pending(mut st, PendingOut {
+        raw: s.raw,
+        token: s.token,
+        armed: .Write,
+        ob: move ob,
+        deadline_ms: now + sse_write_ms,
+        keep: false,
+        served: 0u64,
+        key: if done { "" } else { s.key.clone() },
+        cursor: next_cursor,
+        opened_ms: s.opened_ms,
+        next_tick_ms: next_ms,
+    })
+    .HandedOff
+}
+
+priv fn apply_sse_tick(
+    mut p: std.sys.Poller,
+    mut st: LoopState,
+    i: u64,
+    now: i64,
+    cfg: PolledServerConfig,
+    tick: SseTick,
+) -> StreamTickOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let heartbeat = tick.frames.is_empty() && now - st.streams[i].last_send_ms >= SSE_HEARTBEAT_MS
+    let payload = if heartbeat { ": ping\n\n" } else { tick.frames.clone() }
+    let next_ms = now + std.num.max(cfg.sse_tick_ms, 10i64)
+    if !payload.is_empty() {
+        let ob = OutBuf { buf: std.bytes.Bytes.from_vec(std.bytes.of_str(payload)) }
+        let fd = std.os.from_raw(st.streams[i].raw)
+        let state = flush_step(fd, mut ob)
+        let _r = std.os.into_raw(move fd)
+        match state {
+            .Failed => return .Drop
+            .Pending => return handoff_stalled_stream(mut p, mut st, i, move ob, now, next_ms, tick.cursor, tick.done, cfg)
+            .Done => { st.streams[i].last_send_ms = now }
+        }
+    }
+    st.streams[i].cursor = tick.cursor
+    st.streams[i].next_ms = next_ms
+    if tick.done { .Drop } else { .Keep }
+}

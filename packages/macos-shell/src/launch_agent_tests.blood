@@ -1,0 +1,341 @@
+namespace getzeny.macos_shell
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() || haystack.len() < needle.len() { return 0u64 }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let limit = haystack.len() - needle.len()
+    while i <= limit {
+        if haystack[i..(i + needle.len())] == needle {
+            count += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn decidy_bundle_spec() -> AppBundleSpec {
+    AppBundleSpec {
+        app_name: "Decisions",
+        bundle_id: "com.getzeny.decisions",
+        version: "0.3.0",
+        binary_path: "/usr/local/bin/decisions",
+        icon_svg: "",
+        port: 7740u16,
+        url_scheme: "decidy",
+        url_schemes: ["decidy", "decisions", "decisions", "x-getzeny+dev.1"],
+        env: [
+            ("FREEWILL_URL", "http://127.0.0.1:7741"),
+            ("DECISIONS_ENV", "desktop"),
+        ],
+    }
+}
+
+test "backward compatibility with legacy AppBundleSpec literals and defaults" {
+    let legacy = AppBundleSpec {
+        app_name: "LegacyApp",
+        bundle_id: "com.getzeny.legacy",
+        version: "1.0.0",
+        binary_path: "/usr/local/bin/legacy",
+        icon_svg: "",
+        port: 8080u16,
+        url_scheme: "legacy",
+    }
+    assert legacy.url_schemes.len() == 0u64
+    assert legacy.env.len() == 0u64
+    assert validate_bundle_spec(legacy).is_ok()
+
+    let plist = render_info_plist(legacy)
+    assert count_occurrences(plist, "<string>legacy</string>") == 1u64
+
+    let script = render_launcher_script(legacy)
+    assert !script.contains("export ")
+    assert script.contains("exec '/usr/local/bin/legacy' --port 8080 \"$@\"\n")
+
+    // Also supports omitting url_scheme and providing only url_schemes.
+    let modern = AppBundleSpec {
+        app_name: "ModernApp",
+        bundle_id: "com.getzeny.modern",
+        version: "1.0.0",
+        binary_path: "/usr/local/bin/modern",
+        icon_svg: "",
+        port: 8090u16,
+        url_schemes: ["modern", "modern-beta"],
+    }
+    assert modern.url_scheme == ""
+    assert validate_bundle_spec(modern).is_ok()
+    let modern_plist = render_info_plist(modern)
+    assert count_occurrences(modern_plist, "<string>modern</string>") == 1u64
+    assert count_occurrences(modern_plist, "<string>modern-beta</string>") == 1u64
+}
+
+test "multi-scheme CFBundleURLTypes merges and deduplicates without duplicates" {
+    let spec = decidy_bundle_spec()
+    assert validate_bundle_spec(spec).is_ok()
+    let plist = render_info_plist(spec)
+    assert plist.contains("<key>CFBundleURLTypes</key>")
+    assert plist.contains("<key>CFBundleURLName</key><string>com.getzeny.decisions</string>")
+    assert count_occurrences(plist, "<string>decidy</string>") == 1u64
+    assert count_occurrences(plist, "<string>decisions</string>") == 1u64
+    assert count_occurrences(plist, "<string>x-getzeny+dev.1</string>") == 1u64
+
+    // Flagship chrome plist also inherits multi-scheme CFBundleURLTypes.
+    let chrome_plist = render_info_plist_for_bundle(default_mac_bundle_config(spec))
+    assert count_occurrences(chrome_plist, "<string>decidy</string>") == 1u64
+    assert count_occurrences(chrome_plist, "<string>decisions</string>") == 1u64
+    assert count_occurrences(chrome_plist, "<string>x-getzeny+dev.1</string>") == 1u64
+
+    // Invalid schemes in url_schemes are rejected by validate_bundle_spec.
+    let bad_schemes: [str] = ["", "123bad", "bad space", "bad_under", "http://evil", "a</string><key>Evil</key>"]
+    for bad_s in bad_schemes {
+        let bad = AppBundleSpec {
+            app_name: "Decisions",
+            bundle_id: "com.getzeny.decisions",
+            version: "0.3.0",
+            binary_path: "/usr/local/bin/decisions",
+            icon_svg: "",
+            port: 7740u16,
+            url_schemes: [bad_s.clone()],
+        }
+        assert validate_bundle_spec(bad).is_err()
+    }
+}
+
+test "attack: XML injection in Info.plist and LaunchAgent plist is neutralized" {
+    let hostile_bundle = AppBundleSpec {
+        app_name: "App</string><key>EvilApp</key><string>&\"'",
+        bundle_id: "com.evil.</string><key>EvilId</key>",
+        version: "1.0</string><key>EvilVer</key>",
+        binary_path: "/usr/local/bin/app",
+        icon_svg: "",
+        port: 7740u16,
+        url_scheme: "bad</string><key>EvilScheme1</key>",
+        url_schemes: ["safe-scheme", "bad</string><key>EvilScheme2</key>"],
+    }
+    let plist = render_info_plist(hostile_bundle)
+    assert !plist.contains("<key>EvilApp</key>")
+    assert !plist.contains("<key>EvilId</key>")
+    assert !plist.contains("<key>EvilVer</key>")
+    assert !plist.contains("<key>EvilScheme1</key>")
+    assert !plist.contains("<key>EvilScheme2</key>")
+    assert plist.contains("&lt;/string&gt;&lt;key&gt;EvilApp&lt;/key&gt;&lt;string&gt;&amp;&quot;&apos;")
+    assert plist.contains("&lt;/string&gt;&lt;key&gt;EvilId&lt;/key&gt;")
+    assert plist.contains("&lt;/string&gt;&lt;key&gt;EvilVer&lt;/key&gt;")
+    assert plist.contains("<string>safe-scheme</string>")
+
+    // All-invalid schemes emit no CFBundleURLTypes block at all.
+    let only_bad_scheme = AppBundleSpec {
+        app_name: "Clean",
+        bundle_id: "com.getzeny.clean",
+        version: "1.0.0",
+        binary_path: "/usr/local/bin/clean",
+        icon_svg: "",
+        port: 7740u16,
+        url_scheme: "123</string><key>Evil</key>",
+        url_schemes: ["bad space", "<script>"],
+    }
+    assert !render_info_plist(only_bad_scheme).contains("CFBundleURLTypes")
+
+    // LaunchAgent hostile labels (XML tags, path traversal, slashes, leading dot) are rejected fail-closed.
+    for bad_label in ["com.getzeny.</string><key>EvilLabel</key>", "../evil", "com.foo/bar", ".hidden", "com.foo bar"] {
+        let bad_agent = LaunchAgentSpec {
+            label: bad_label.clone(),
+            program_args: ["/usr/local/bin/app"],
+        }
+        assert render_launch_agent_plist(bad_agent).is_err()
+    }
+
+    // LaunchAgent XML injection in every free-text field is escaped cleanly.
+    let hostile_agent = LaunchAgentSpec {
+        label: "com.getzeny.safe-label",
+        program_args: ["/usr/local/bin/app", "--flag", "</string><key>EvilArg</key>&\"'"],
+        working_dir: "/tmp/work</string><key>EvilDir</key>",
+        env: [("FREEWILL_URL", "http://127.0.0.1:7741/?a=1&b=</string><key>EvilEnv</key>'\"")],
+        run_at_load: true,
+        keep_alive: false,
+        stdout_path: "/tmp/out</string><key>EvilOut</key>.log",
+        stderr_path: "/tmp/err</string><key>EvilErr</key>.log",
+    }
+    let agent_res = render_launch_agent_plist(hostile_agent)
+    assert agent_res.is_ok()
+    let agent_xml = agent_res.ok() ?? ""
+    assert !agent_xml.contains("<key>EvilArg</key>")
+    assert !agent_xml.contains("<key>EvilDir</key>")
+    assert !agent_xml.contains("<key>EvilEnv</key>")
+    assert !agent_xml.contains("<key>EvilOut</key>")
+    assert !agent_xml.contains("<key>EvilErr</key>")
+    assert agent_xml.contains("<string>com.getzeny.safe-label</string>")
+    assert agent_xml.contains("&lt;/string&gt;&lt;key&gt;EvilArg&lt;/key&gt;&amp;&quot;&apos;")
+    assert agent_xml.contains("&amp;b=&lt;/string&gt;&lt;key&gt;EvilEnv&lt;/key&gt;&apos;&quot;")
+}
+
+test "attack: launcher script neutralizes shell command injection and rejects bad env keys or newlines" {
+    let spec = AppBundleSpec {
+        app_name: "Decisions",
+        bundle_id: "com.getzeny.decisions",
+        version: "0.3.0",
+        binary_path: "/usr/local/bin/decisions",
+        icon_svg: "",
+        port: 7740u16,
+        env: [
+            ("FREEWILL_URL", "http://127.0.0.1:7741"),
+            ("CMD_SUB", "$$(whoami)"),
+            ("BACKTICK", "`id`"),
+            ("QUOTES", "it's a 'quoted' $$(echo pwn) `uname` ; rm -rf /"),
+            ("DOLLAR", "$$HOME/$${PATH}/\"double\"\\slash|pipe&bg"),
+        ],
+    }
+    assert validate_bundle_spec(spec).is_ok()
+    let script = render_launcher_script(spec)
+    assert script.contains("export FREEWILL_URL='http://127.0.0.1:7741'\n")
+    assert script.contains("export CMD_SUB='$$(whoami)'\n")
+    assert script.contains("export BACKTICK='`id`'\n")
+    assert script.contains("export QUOTES='it'\\''s a '\\''quoted'\\'' $$(echo pwn) `uname` ; rm -rf /'\n")
+    assert script.contains("export DOLLAR='$$HOME/$${PATH}/\"double\"\\slash|pipe&bg'\n")
+
+    // Live /bin/sh proof: evaluate the generated export lines and verify zero command substitution occurs.
+    provide { std.sys.Host } {
+        let exec_idx = script.find("\nexec ") ?? 0u64
+        assert exec_idx > 0u64
+        let exports_only = script[0u64..exec_idx]
+        let probe = "${exports_only}\nprintf '%s|%s|%s' \"$$CMD_SUB\" \"$$BACKTICK\" \"$$QUOTES\""
+        let cmd = std.sys.argv_command(["/bin/sh", "-c", probe])
+        cmd.stdout = std.sys.Stream.Capture
+        let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert out.status == std.sys.Exit.Code(0u8)
+        assert out.stdout == "$$(whoami)|`id`|it's a 'quoted' $$(echo pwn) `uname` ; rm -rf /"
+    }
+
+    // Bad keys and NUL/CR/LF values are rejected by validate_bundle_spec and omitted by render_launcher_script.
+    let hostile_env: [(str, str)] = [
+        ("", "empty-key"),
+        ("1BAD", "starts-with-digit"),
+        ("BAD-KEY", "hyphen"),
+        ("BAD KEY", "space"),
+        ("FOO=BAR", "equals"),
+        ("FOO;id", "semicolon"),
+        ("$$(whoami)", "subshell-key"),
+        ("KEY\nEVIL", "newline-key"),
+        ("VAL_LF", "ok\nid"),
+        ("VAL_CR", "ok\rid"),
+        ("VAL_NUL", "ok\0id"),
+        ("VAL_ESC", "ok\u{1b}[31m"),
+    ]
+    for (bad_k, bad_v) in hostile_env {
+        let bad = AppBundleSpec {
+            app_name: "Decisions",
+            bundle_id: "com.getzeny.decisions",
+            version: "0.3.0",
+            binary_path: "/usr/local/bin/decisions",
+            icon_svg: "",
+            port: 7740u16,
+            env: [(bad_k.clone(), bad_v.clone())],
+        }
+        assert validate_bundle_spec(bad).is_err()
+        let rendered = render_launcher_script(bad)
+        assert !rendered.contains("export ")
+    }
+}
+
+test "LaunchAgentSpec renders full plist with FREEWILL_URL env and respects defaults" {
+    let full = LaunchAgentSpec {
+        label: "com.getzeny.decisions",
+        program_args: [
+            "/usr/local/bin/decisions",
+            "serve",
+            "--port",
+            "7740",
+            "--freewill",
+            "http://127.0.0.1:7741",
+        ],
+        working_dir: "/Users/demo/Library/Application Support/Decisions",
+        env: [
+            ("FREEWILL_URL", "http://127.0.0.1:7741"),
+            ("DECISIONS_MODE", "desktop"),
+        ],
+        run_at_load: true,
+        keep_alive: true,
+        stdout_path: "/tmp/decisions-logs/decisions.out.log",
+        stderr_path: "/tmp/decisions-logs/decisions.err.log",
+    }
+    let res = render_launch_agent_plist(full)
+    assert res.is_ok()
+    let xml = res.ok() ?? ""
+    assert xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist")
+    assert xml.contains("<key>Label</key><string>com.getzeny.decisions</string>")
+    assert xml.contains("<key>ProgramArguments</key>\n    <array>\n")
+    assert xml.contains("        <string>/usr/local/bin/decisions</string>\n")
+    assert xml.contains("        <string>--freewill</string>\n        <string>http://127.0.0.1:7741</string>\n")
+    assert xml.contains("<key>WorkingDirectory</key><string>/Users/demo/Library/Application Support/Decisions</string>")
+    assert xml.contains("<key>EnvironmentVariables</key>\n    <dict>\n")
+    assert xml.contains("        <key>FREEWILL_URL</key><string>http://127.0.0.1:7741</string>\n")
+    assert xml.contains("        <key>DECISIONS_MODE</key><string>desktop</string>\n")
+    assert xml.contains("<key>RunAtLoad</key><true/>\n")
+    assert xml.contains("<key>KeepAlive</key><true/>\n")
+    assert xml.contains("<key>StandardOutPath</key><string>/tmp/decisions-logs/decisions.out.log</string>")
+    assert xml.contains("<key>StandardErrorPath</key><string>/tmp/decisions-logs/decisions.err.log</string>")
+    assert xml.ends_with("</dict>\n</plist>\n")
+
+    // Defaults: working_dir, env, stdout_path, stderr_path omitted; run_at_load and keep_alive default true.
+    let minimal = LaunchAgentSpec {
+        label: "com.getzeny.minimal",
+        program_args: ["/usr/local/bin/minimal"],
+    }
+    let min_res = render_launch_agent_plist(minimal)
+    assert min_res.is_ok()
+    let min_xml = min_res.ok() ?? ""
+    assert min_xml.contains("<key>RunAtLoad</key><true/>\n")
+    assert min_xml.contains("<key>KeepAlive</key><true/>\n")
+    assert !min_xml.contains("WorkingDirectory")
+    assert !min_xml.contains("EnvironmentVariables")
+    assert !min_xml.contains("StandardOutPath")
+    assert !min_xml.contains("StandardErrorPath")
+
+    // Explicit false booleans.
+    let manual = LaunchAgentSpec {
+        label: "com.getzeny.manual",
+        program_args: ["/usr/local/bin/manual"],
+        run_at_load: false,
+        keep_alive: false,
+    }
+    let man_xml = render_launch_agent_plist(manual).ok() ?? ""
+    assert man_xml.contains("<key>RunAtLoad</key><false/>\n")
+    assert man_xml.contains("<key>KeepAlive</key><false/>\n")
+}
+
+test "LaunchAgentSpec validation rejects empty label, empty args, bad env keys, and control bytes" {
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "", program_args: ["/bin/app"] }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "   ", program_args: ["/bin/app"] }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.bad\n.label", program_args: ["/bin/app"] }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.bad\0.label", program_args: ["/bin/app"] }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.ok", program_args: [] }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.ok", program_args: [""] }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.ok", program_args: ["/bin/app", "arg\nline"] }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.ok", program_args: ["/bin/app"], working_dir: "/tmp/a\rb" }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.ok", program_args: ["/bin/app"], stdout_path: "/tmp/out\0.log" }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.ok", program_args: ["/bin/app"], stderr_path: "/tmp/err\n.log" }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.ok", program_args: ["/bin/app"], env: [("1INVALID", "v")] }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.ok", program_args: ["/bin/app"], env: [("BAD</key>", "v")] }).is_err()
+    assert render_launch_agent_plist(LaunchAgentSpec { label: "com.ok", program_args: ["/bin/app"], env: [("FREEWILL_URL", "http://127.0.0.1:7741\n")] }).is_err()
+}
+
+test "install_app_bundle writes multi-scheme Info.plist and env exports into launcher" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("getzeny-p3-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+
+        let installed = install_app_bundle(decidy_bundle_spec(), dir)
+        assert installed.is_ok()
+        let res = installed.ok() ?? BundleInstallResult { app_dir: "", plist_path: "", launcher_path: "", icon_path: "", ok: false }
+        let plist_txt = try { std.sys.Fs.read_text(res.plist_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        let launcher_txt = try { std.sys.Fs.read_text(res.launcher_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+
+        assert count_occurrences(plist_txt, "<string>decidy</string>") == 1u64
+        assert count_occurrences(plist_txt, "<string>decisions</string>") == 1u64
+        assert launcher_txt.contains("export FREEWILL_URL='http://127.0.0.1:7741'\n")
+        assert launcher_txt.contains("export DECISIONS_ENV='desktop'\n")
+    }
+}

@@ -1,0 +1,389 @@
+namespace spine.cli
+
+// ---------------------------------------------------------------------------
+// `spine check-dag` for the flat layout: every layer lives in one namespace as
+// `src/<tier>.blood` or `src/<tier>_*.blood` (`main.blood` is the App root), so
+// files never import each other. Edges come from symbols instead: a file that
+// uses a top-level name declared in another file depends on that file.
+// A file whose name maps to no tier may declare it in its header comment:
+// `// Tier 3 (Surfaces · MCP)`. Anything else is reported, never skipped.
+// ---------------------------------------------------------------------------
+
+pub struct FlatScan {
+    pub modules: Vec<getzeny.guard.ModuleSpec> = []
+    pub edges: Vec<getzeny.guard.ImportEdge> = []
+    pub tier_of: Vec<(str, str)> = []
+    pub unmapped: Vec<str> = []
+}
+
+priv fn flat_tier_names() -> Vec<str> {
+    ["contracts", "generated", "domain", "data", "surfaces", "app"]
+}
+
+priv fn tier_for_stem(stem: str) -> str {
+    if stem == "main" { return "app" }
+    for t in flat_tier_names() {
+        if stem == t || stem.starts_with("${t}_") { return t.clone() }
+    }
+    ""
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let raw: [u8] = s
+    for b in raw {
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reads `Tier N (<Name>` from the leading `//` comment lines of a file.
+pub fn tier_from_header(source: str) -> str {
+    for line in source.split("\n") {
+        let t = line.trim()
+        if !t.starts_with("//") { return "" }
+        let at = index_or_len(t, "Tier ")
+        if at < t.len() {
+            let rest = t[at..t.len()].clone()
+            let open = index_or_len(rest, "(")
+            let j = open + 1u64
+            while j < rest.len() && is_ident_byte(rest.byte(j)) {
+                j += 1u64
+            }
+            if open < rest.len() && j > open + 1u64 {
+                let name = lower_ascii(rest[(open + 1u64)..j].clone())
+                if flat_tier_names().contains(name) { return name }
+            }
+        }
+    }
+    ""
+}
+
+/// Byte index of the first `pat` in `s`, or `s.len()` when absent.
+priv fn index_or_len(s: str, pat: str) -> u64 {
+    try { s.find(pat)? } catch { std.NotFound { .. } => s.len() }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn decl_prefixes() -> Vec<str> {
+    ["pub fn ", "priv fn ", "fn ", "pub struct ", "priv struct ", "struct ",
+     "pub enum ", "priv enum ", "enum ", "pub const ", "priv const ", "const ",
+     "pub type ", "priv type ", "type ", "pub trait ", "priv trait ", "trait "]
+}
+
+/// Name declared by a top-level (unindented) line, or "" when the line declares nothing.
+pub fn top_level_decl_name(raw_line: str) -> str {
+    if raw_line.is_empty() || raw_line.byte(0u64) == ' ' || raw_line.byte(0u64) == '\t' {
+        return ""
+    }
+    let line = raw_line.clone()
+    if line.starts_with("@") {
+        let close = index_or_len(line, ") ")
+        if close >= line.len() { return "" }
+        line = line[(close + 2u64)..line.len()].clone()
+    }
+    for p in decl_prefixes() {
+        if line.starts_with(p) {
+            let i = p.len()
+            let j = i
+            while j < line.len() && is_ident_byte(line.byte(j)) {
+                j += 1u64
+            }
+            return if j > i { line[i..j].clone() } else { "" }
+        }
+    }
+    ""
+}
+
+priv fn interp_depth_after(b: u8, depth: u64) -> u64 {
+    if b == '{' { return depth + 1u64 }
+    if b == '}' { return depth - 1u64 }
+    depth
+}
+
+/// Removes `//` comments and string text but keeps code inside `${...}` so
+/// calls made from string templates still count as uses.
+pub fn strip_keep_interpolation(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let n = line.len()
+    let in_str = false
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if depth > 0u64 {
+            depth = interp_depth_after(b, depth)
+            out.push_byte(if depth == 0u64 { ' ' } else { b })
+        } else if in_str && b == '\\' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if in_str && b == '$' && i + 1u64 < n && line.byte(i + 1u64) == '{' {
+            depth = 1u64
+            out.push_byte(' ')
+            out.push_byte(' ')
+            i += 1u64
+        } else if b == '"' {
+            in_str = !in_str
+            out.push_byte(' ')
+        } else if !in_str && b == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+            break
+        } else {
+            out.push_byte(if in_str { ' ' } else { b })
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn note_symbol_owner(mut owner: std.Map<str, str>, name: str, rel: str) {
+    if owner.contains(name) {
+        let prev = try { owner.get(name)? } catch { std.NotFound { .. } => "" }
+        if prev != rel {
+            owner.insert(name.clone(), "")
+        }
+        return
+    }
+    owner.insert(name.clone(), rel.clone())
+}
+
+priv fn collect_symbols(rel: str, source: str, mut owner: std.Map<str, str>) {
+    for raw_line in source.split("\n") {
+        let name = top_level_decl_name(raw_line)
+        if !name.is_empty() {
+            note_symbol_owner(mut owner, name, rel)
+        }
+    }
+}
+
+priv fn push_symbol_edges(
+    rel: str,
+    source: str,
+    owner: std.Map<str, str>,
+    mut edges: Vec<getzeny.guard.ImportEdge>,
+) {
+    let seen: std.Map<str, bool> = std.Map.new()
+    let line_no: u64 = 1u64
+    for raw_line in source.split("\n") {
+        let code = strip_keep_interpolation(raw_line)
+        let n = code.len()
+        let i: u64 = 0u64
+        while i < n {
+            let b = code.byte(i)
+            if !is_ident_start(b) || (i > 0u64 && (is_ident_byte(code.byte(i - 1u64)) || code.byte(i - 1u64) == '.')) {
+                i += 1u64
+                continue
+            }
+            let j = i
+            while j < n && is_ident_byte(code.byte(j)) {
+                j += 1u64
+            }
+            let token = code[i..j].clone()
+            let target = try { owner.get(token)? } catch { std.NotFound { .. } => "" }
+            if !target.is_empty() && target != rel && !seen.contains(target) {
+                seen.insert(target.clone(), true)
+                edges.push(getzeny.guard.ImportEdge { from_module: rel.clone(), to_module: target, line: line_no })
+            }
+            i = j
+        }
+        line_no += 1u64
+    }
+}
+
+priv fn push_live_and_tier_edges(
+    rel: str,
+    source: str,
+    mut edges: Vec<getzeny.guard.ImportEdge>,
+) {
+    let line_no: u64 = 1u64
+    for raw_line in source.split("\n") {
+        let code = strip_keep_interpolation(raw_line)
+        let pos: u64 = 0u64
+        while pos < code.len() {
+            let sub = code[pos..code.len()].clone()
+            let off = index_or_len(sub, "std.sys.")
+            if off >= sub.len() { break }
+            let at = pos + off
+            let j = at
+            while j < code.len() && (is_ident_byte(code.byte(j)) || code.byte(j) == '.') {
+                j += 1u64
+            }
+            let token = code[at..j].clone()
+            if token.ends_with(".Live") {
+                edges.push(getzeny.guard.ImportEdge { from_module: rel.clone(), to_module: token, line: line_no })
+            }
+            pos = if j > at { j } else { at + 8u64 }
+        }
+        line_no += 1u64
+    }
+}
+
+priv fn is_any_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn strip_source_comments_and_strings(source: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let first = true
+    for raw_line in source.split("\n") {
+        if !first { out.push_byte('\n') }
+        first = false
+        out.push_str(strip_keep_interpolation(raw_line))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn collect_caps_from_braces(inner: str, mut caps: Vec<str>) {
+    for part in inner.split(",") {
+        let cap = part.trim()
+        if !cap.is_empty() && !caps.contains(cap) { caps.push(cap.clone()) }
+    }
+}
+
+/// Host capabilities a file asks for in `needs { ... }` clauses (pure tiers must ask for none).
+/// Supports arbitrary whitespace between `needs` and `{` as well as multiline `needs { ... }`.
+pub fn declared_caps(source: str) -> Vec<str> {
+    let caps: Vec<str> = []
+    let code = strip_source_comments_and_strings(source)
+    let n = code.len()
+    let i: u64 = 0u64
+    while i + 5u64 <= n {
+        let left_ok = i == 0u64 || !is_ident_byte(code.byte(i - 1u64))
+        let right_ok = i + 5u64 == n || !is_ident_byte(code.byte(i + 5u64))
+        if left_ok && right_ok && code[i..(i + 5u64)] == "needs" {
+            let p = i + 5u64
+            while p < n && is_any_ws(code.byte(p)) { p += 1u64 }
+            if p < n && code.byte(p) == '{' {
+                let close_off = index_or_len(code[(p + 1u64)..n].clone(), "}")
+                let end = p + 1u64 + close_off
+                if end <= n {
+                    collect_caps_from_braces(code[(p + 1u64)..end].clone(), mut caps)
+                    i = if end < n { end + 1u64 } else { n }
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    caps
+}
+
+pub fn line_skips_qualified_scan(source: str, line_start: u64, line_end: u64) -> bool {
+    let i = line_start
+    while i < line_end && (source.byte(i) == ' ' || source.byte(i) == '\t') { i += 1u64 }
+    if i >= line_end { return true }
+    let rest = source[i..line_end]
+    rest.starts_with("//")
+        || rest.starts_with("namespace ")
+        || rest.starts_with("import ")
+        || rest.starts_with("pub import ")
+        || rest.starts_with("use ")
+}
+
+priv fn push_unique_prefix(mut prefixes: Vec<str>, pfx: str) {
+    let clean = pfx.trim()
+    if !clean.is_empty() && !prefixes.contains(clean) {
+        prefixes.push(clean)
+    }
+}
+
+priv fn extract_pkg_name_from_manifest(pkg_txt: str) -> str {
+    let marker = "name: \""
+    let at = index_or_len(pkg_txt, marker)
+    if at >= pkg_txt.len() { return "" }
+    let start = at + marker.len()
+    let rest = pkg_txt[start..pkg_txt.len()].clone()
+    let end = index_or_len(rest, "\"")
+    if end >= rest.len() { return "" }
+    rest[0u64..end].clone()
+}
+
+priv fn extract_ns_prefix(ns: str) -> str {
+    let segs = ns.trim().split(".")
+    let out = ""
+    for seg in segs {
+        if flat_tier_names().contains(seg) { break }
+        out = if out.is_empty() { seg.clone() } else { "${out}.${seg}" }
+    }
+    out
+}
+
+pub fn collect_namespace_prefixes(pkg_txt: str, file_texts: [(str, str)]) -> Vec<str> {
+    let prefixes: Vec<str> = []
+    push_unique_prefix(mut prefixes, extract_pkg_name_from_manifest(pkg_txt))
+    for entry in file_texts {
+        for raw_line in entry.1.split("\n") {
+            let trimmed = raw_line.trim()
+            if trimmed.starts_with("namespace ") {
+                let ns = trimmed[10u64..trimmed.len()].trim()
+                push_unique_prefix(mut prefixes, extract_ns_prefix(ns))
+                break
+            }
+        }
+    }
+    prefixes
+}
+
+pub fn token_is_pkg_tier_ref(token: str, known_prefixes: [str]) -> bool {
+    for pfx in known_prefixes {
+        let head = "${pfx}."
+        if token.starts_with(head) && token.len() > head.len() {
+            let rest = token[head.len()..token.len()].clone()
+            let segs = rest.split(".")
+            if segs.len() >= 2u64 && flat_tier_names().contains(segs[0u64]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn flat_surface_group(stem: str) -> str {
+    if stem == "surfaces" || stem.starts_with("surfaces_") { "surfaces" } else { stem.clone() }
+}
+
+/// Scans `<src_rel>/*.blood` (tests skipped) and returns modules, symbol edges and unmapped files.
+pub fn scan_flat_layout(dir: str, src_rel: str) -> FlatScan needs { std.sys.Fs } {
+    let scan = FlatScan {}
+    let rels: Vec<str> = []
+    let texts: Vec<str> = []
+    let names = list_dir_files_quiet(std.path.join(dir, src_rel))
+    names.sort()
+    for name in names {
+        if !name.ends_with(".blood") || name.ends_with("_tests.blood") { continue }
+        let rel = "${src_rel}/${name}"
+        let txt = read_text_quiet(std.path.join(dir, rel))
+        let stem = name[0u64..(name.len() - 6u64)].clone()
+        let by_name = tier_for_stem(stem)
+        let tier = if by_name.is_empty() { tier_from_header(txt) } else { by_name }
+        if tier.is_empty() {
+            scan.unmapped.push(rel)
+            continue
+        }
+        scan.modules.push(getzeny.guard.ModuleSpec {
+            name: rel.clone(),
+            tier: tier_folder_to_enum(tier),
+            surface_group: if tier == "surfaces" { flat_surface_group(stem) } else { "" },
+            caps: declared_caps(txt),
+            source: "",
+        })
+        scan.tier_of.push((rel.clone(), tier))
+        rels.push(rel)
+        texts.push(txt)
+    }
+    let owner: std.Map<str, str> = std.Map.new()
+    for k in 0u64..rels.len() {
+        collect_symbols(rels[k], texts[k], mut owner)
+    }
+    for k in 0u64..rels.len() {
+        push_symbol_edges(rels[k], texts[k], owner, mut scan.edges)
+        push_live_and_tier_edges(rels[k], texts[k], mut scan.edges)
+    }
+    scan
+}

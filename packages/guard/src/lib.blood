@@ -1,0 +1,80 @@
+/// Spine compile-time safety, strict 5-tier import DAG verifier, and pure source anti-slop guard.
+/// Strictly zero host capabilities (`caps: []`, `deps: []`) so Tier 0/1 packages can import with zero grants.
+namespace getzeny.guard
+
+pub const GUARD_VERSION: str = "0.3.0"
+
+/// Returns the canonical Spine guard package name.
+pub fn package_name() -> str {
+    "getzeny.guard"
+}
+
+/// Returns the semantic version of `getzeny.guard`.
+pub fn package_version() -> str {
+    GUARD_VERSION
+}
+
+/// Declarative summary of `getzeny.guard` guarantees for CLI doctor / MCP manifests.
+@derive(Eq, Show)
+pub struct GuardManifest {
+    pub package_name: str
+    pub version: str
+    pub zero_io: bool
+    pub tier_count: u64
+    pub default_max_file_lines: u64
+    pub default_max_fn_branches: u64
+    pub guards: Vec<str>
+}
+
+/// Builds the canonical `getzeny.guard` manifest.
+pub fn guard_manifest() -> GuardManifest {
+    let lim = AntiSlopLimits {}
+    GuardManifest {
+        package_name: package_name(),
+        version: package_version(),
+        zero_io: true,
+        tier_count: 5u64,
+        default_max_file_lines: lim.max_file_lines,
+        default_max_fn_branches: lim.max_fn_branches,
+        guards: [
+            "branded-types",
+            "redacted-secrets",
+            "tenant-scope",
+            "money-gate",
+            "spine-error",
+            "5-tier-dag",
+            "anti-slop",
+        ],
+    }
+}
+
+/// Serializes the `getzeny.guard` manifest as compact JSON.
+pub fn guard_manifest_json() -> str {
+    let m = guard_manifest()
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("package", m.package_name)
+    w.field_str("version", m.version)
+    w.field_bool("zero_io", m.zero_io)
+    w.field_i64("tier_count", m.tier_count.to_i64())
+    w.field_i64("default_max_file_lines", m.default_max_file_lines.to_i64())
+    w.field_i64("default_max_fn_branches", m.default_max_fn_branches.to_i64())
+    w.field_i64("guard_count", m.guards.len().to_i64())
+    w.end_object()
+    w.finish()
+}
+
+/// Facade helper: runs the anti-slop scanner with default Spine limits.
+pub fn audit_project_source(path: str, source: str) -> AntiSlopReport {
+    audit_source(path, source, AntiSlopLimits {})
+}
+
+/// Facade helper: returns true when `source` passes default anti-slop rules with zero findings.
+pub fn check_source_clean(path: str, source: str) -> bool {
+    audit_project_source(path, source).ok
+}
+
+/// Facade helper: verifies a module graph against the 5-tier strict one-way DAG rules.
+pub fn verify_architecture_dag(modules: [ModuleSpec], edges: [ImportEdge]) -> DagReport {
+    check_dag(modules, edges)
+}

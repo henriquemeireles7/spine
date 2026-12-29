@@ -1,0 +1,184 @@
+namespace getzeny.auth
+
+pub fn package_name() -> str {
+    "getzeny.auth"
+}
+
+// Compact DDL ordered by increasing bytes/stmt (Smith's Rule) to minimize bsqlite O(N^2) sqlite_master re-parsing.
+priv const AUTH_SCHEMA_DDL: str = "CREATE TABLE IF NOT EXISTS auth_sessions(project_id TEXT NOT NULL,session_id TEXT NOT NULL,user_id TEXT NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,session_id));CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(project_id,user_id);CREATE TABLE IF NOT EXISTS auth_erasure_receipts(id TEXT NOT NULL,project_id TEXT NOT NULL,user_id TEXT NOT NULL,sha256_proof TEXT NOT NULL,erased_s INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,id));CREATE INDEX IF NOT EXISTS idx_auth_erasure_user ON auth_erasure_receipts(project_id,user_id);CREATE TABLE IF NOT EXISTS auth_memberships(project_id TEXT NOT NULL,workspace_id TEXT NOT NULL,user_id TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('owner','admin','member','viewer')),created_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,workspace_id,user_id));CREATE INDEX IF NOT EXISTS idx_auth_memberships_user ON auth_memberships(project_id,user_id);CREATE TABLE IF NOT EXISTS auth_api_keys(project_id TEXT NOT NULL,key_id TEXT NOT NULL,workspace_id TEXT NOT NULL,key_prefix TEXT NOT NULL,key_hash TEXT NOT NULL,scopes TEXT NOT NULL,revoked_at INTEGER NOT NULL DEFAULT 0,last_used_at INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,key_id));CREATE INDEX IF NOT EXISTS idx_auth_api_keys_prefix ON auth_api_keys(project_id,key_prefix,key_hash,key_id,workspace_id,scopes,revoked_at,last_used_at);CREATE INDEX IF NOT EXISTS idx_auth_api_keys_workspace ON auth_api_keys(project_id,workspace_id);CREATE TABLE IF NOT EXISTS auth_magic_links(project_id TEXT NOT NULL,token_hash TEXT NOT NULL,email_norm TEXT NOT NULL,workspace_id TEXT NOT NULL DEFAULT '',expires_at INTEGER NOT NULL,used_at INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,token_hash));CREATE INDEX IF NOT EXISTS idx_auth_magic_rate ON auth_magic_links(project_id,email_norm,created_at);CREATE TABLE IF NOT EXISTS auth_workspaces(project_id TEXT NOT NULL,workspace_id TEXT NOT NULL,slug TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL DEFAULT 'team',created_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,workspace_id),UNIQUE(project_id,slug));CREATE TABLE IF NOT EXISTS auth_users(project_id TEXT NOT NULL,user_id TEXT NOT NULL,email_norm TEXT NOT NULL,display_name TEXT NOT NULL DEFAULT '',verified_at INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,user_id),UNIQUE(project_id,email_norm));CREATE TABLE IF NOT EXISTS auth_consents(project_id TEXT NOT NULL,user_id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('terms','privacy','marketing_email','marketing_whatsapp','cookies_analytics')),version TEXT NOT NULL,granted INTEGER NOT NULL DEFAULT 0,ip_hash TEXT NOT NULL DEFAULT '',updated_s INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,user_id,kind));"
+
+priv const AUTH_SCHEMA_CHECK_SQL: str = "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('auth_users','auth_workspaces','auth_memberships','idx_auth_memberships_user','auth_magic_links','idx_auth_magic_rate','auth_api_keys','idx_auth_api_keys_prefix','idx_auth_api_keys_workspace','auth_sessions','idx_auth_sessions_user','auth_consents','auth_erasure_receipts','idx_auth_erasure_user')"
+priv const AUTH_SCHEMA_OBJECT_COUNT: i64 = 14i64
+
+pub fn init_auth_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chk = db.query(AUTH_SCHEMA_CHECK_SQL)?
+    if !chk.rows.is_empty() && bloodkit.sqlite.row_i64(chk.rows[0u64], 0u64) == AUTH_SCHEMA_OBJECT_COUNT {
+        return
+    }
+    let _ = db.exec(AUTH_SCHEMA_DDL)?
+}
+
+pub fn open_auth_memory() -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_memory_db()?
+    let res = try db.exec(AUTH_SCHEMA_DDL)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+priv fn is_lower_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_email_local_byte(b: u8) -> bool {
+    is_lower_alnum(b) || b == '.' || b == '_' || b == '-' || b == '+'
+}
+
+priv fn is_valid_email_local(local: str) -> bool {
+    if local.is_empty() || local.len() > 64u64 { return false }
+    if local.byte(0u64) == '.' || local.byte(local.len() - 1u64) == '.' { return false }
+    let prev_dot = false
+    for i in 0u64..local.len() {
+        let b = local.byte(i)
+        if !is_email_local_byte(b) { return false }
+        if b == '.' && prev_dot { return false }
+        prev_dot = b == '.'
+    }
+    true
+}
+
+priv fn is_valid_domain_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 63u64 { return false }
+    if !is_lower_alnum(label.byte(0u64)) || !is_lower_alnum(label.byte(label.len() - 1u64)) {
+        return false
+    }
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        if !is_lower_alnum(b) && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_valid_tld(tld: str) -> bool {
+    if tld.len() < 2u64 || tld.len() > 63u64 { return false }
+    for i in 0u64..tld.len() {
+        let b = tld.byte(i)
+        if b < 'a' || b > 'z' { return false }
+    }
+    true
+}
+
+priv fn is_valid_email_domain(domain: str) -> bool {
+    if domain.len() < 3u64 || domain.len() > 253u64 { return false }
+    let labels = domain.split(".")
+    if labels.len() < 2u64 { return false }
+    let last_idx = labels.len() - 1u64
+    for i in 0u64..labels.len() {
+        if !is_valid_domain_label(labels[i]) { return false }
+    }
+    is_valid_tld(labels[last_idx])
+}
+
+pub fn normalize_email(raw: str) -> Result<str, str> {
+    let clean = getzeny.web_core.ascii_lower_str(raw.trim())
+    if clean.is_empty() || clean.len() > 254u64 {
+        return .Err("Invalid email length")
+    }
+    let parts = clean.split("@")
+    if parts.len() != 2u64 {
+        return .Err("Email must contain a single @ separator")
+    }
+    if !is_valid_email_local(parts[0u64]) {
+        return .Err("Invalid email local part")
+    }
+    if !is_valid_email_domain(parts[1u64]) {
+        return .Err("Invalid email domain")
+    }
+    .Ok(clean)
+}
+
+pub fn validate_workspace_slug(raw: str) -> Result<str, str> {
+    let clean = getzeny.web_core.ascii_lower_str(raw.trim())
+    if clean.len() < 2u64 || clean.len() > 64u64 {
+        return .Err("Workspace slug must be 2..64 characters")
+    }
+    if !is_lower_alnum(clean.byte(0u64)) || !is_lower_alnum(clean.byte(clean.len() - 1u64)) {
+        return .Err("Workspace slug must start and end with ASCII letter or digit")
+    }
+    let prev_dash = false
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        if !is_lower_alnum(b) && b != '-' {
+            return .Err("Workspace slug contains illegal character")
+        }
+        if b == '-' && prev_dash {
+            return .Err("Workspace slug must not contain consecutive dashes")
+        }
+        prev_dash = b == '-'
+    }
+    .Ok(clean)
+}
+
+pub fn require_auth_tenant(project_id: str) -> Result<str, str> {
+    getzeny.web_core.require_tenant(project_id)
+}
+
+priv fn is_safe_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn sha256_hex(input: str) -> str {
+    clot.lib.authcrypto.hash_token_sha256(input)
+}
+
+priv fn random_hex(n_bytes: u64) -> Result<str, str> needs { std.sys.Random } {
+    let res: Result<Vec<u8>, std.os.Errno> = try {
+        .Ok(std.sys.Random.bytes(n_bytes)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(raw) => .Ok(std.enc.hex_str(raw.view_of()))
+        .Err(_) => .Err("CSPRNG entropy generation failed")
+    }
+}
+
+priv fn auth_tx_open(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    if db.is_in_transaction() { return false }
+    let r = try db.exec("BEGIN IMMEDIATE")
+    r.is_ok()
+}
+
+priv fn auth_tx_close(mut db: bsqlite.Database, owned: bool, commit: bool) needs { std.sys.Fs } {
+    if !owned || !db.is_in_transaction() { return }
+    if commit {
+        let r = try db.exec("COMMIT")
+        if r.is_ok() { return }
+    }
+    if db.is_in_transaction() {
+        let _ = try db.exec("ROLLBACK")
+    }
+}
+
+priv fn emit_auth_span(project_id: str, op_name: str, status: str, attrs: str, now_s: i64) -> str {
+    let ts_ms = if now_s > 0i64 { now_s.to_u64() * 1000u64 } else { 0u64 }
+    let seed = "${project_id}|${op_name}|${now_s}"
+    getzeny.otel.format_span_jsonl(getzeny.otel.OtelSpan {
+        trace_id: clot.lib.deterministic_trace_id(seed),
+        span_id: clot.lib.deterministic_span_id(seed),
+        project_id: project_id.clone(),
+        name: op_name.clone(),
+        start_ms: ts_ms,
+        duration_ms: 0u64,
+        status: status.clone(),
+        attrs: attrs.clone(),
+    })
+}

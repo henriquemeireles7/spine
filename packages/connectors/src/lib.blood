@@ -1,0 +1,425 @@
+namespace getzeny.connectors
+
+// ---------------------------------------------------------------------------
+// Audited Outbound HTTPS Client (Fail-Closed SSRF + Dry-Run + Retries)
+// ---------------------------------------------------------------------------
+
+priv const DEFAULT_TIMEOUT_S: u64 = 15u64
+priv const MAX_TIMEOUT_S: u64 = 120u64
+priv const MAX_RETRIES_CAP: u64 = 5u64
+priv const MAX_HEADER_NAME_LEN: u64 = 128u64
+priv const MAX_HEADER_VAL_LEN: u64 = 8192u64
+
+pub fn package_name() -> str {
+    "getzeny.connectors"
+}
+
+@derive(Eq, Show)
+pub struct OutboundRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: str = ""
+    pub timeout_s: u64 = 15u64
+    pub max_retries: u64 = 0u64
+    pub dry_run: bool = true
+    pub idempotency_key: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OutboundResponse {
+    pub ok: bool
+    pub status: u16 = 0u16
+    pub body: str = ""
+    pub dry_run: bool = true
+    pub attempts: u64 = 0u64
+    pub error: str = ""
+}
+
+priv fn normalize_method(method: str) -> Result<str, str> {
+    let m = method.trim().upper()
+    if m == "GET" || m == "POST" || m == "PUT" || m == "PATCH" || m == "DELETE" || m == "HEAD" {
+        return .Ok(m)
+    }
+    .Err("unsupported HTTP method")
+}
+
+priv fn is_header_token_byte(b: u8) -> bool {
+    let is_alnum = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+    is_alnum || b == 45u8 || b == 95u8 || b == 46u8
+}
+
+priv fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_HEADER_NAME_LEN { return false }
+    let i: u64 = 0u64
+    while i < name.len() {
+        if !is_header_token_byte(name.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_crlf_or_ctl(val: str) -> bool {
+    let i: u64 = 0u64
+    while i < val.len() {
+        let b = val.byte(i)
+        if (b < 32u8 && b != 9u8) || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn validate_headers(headers: [(str, str)], idempotency_key: str) -> Result<(), str> {
+    if !idempotency_key.is_empty() && (idempotency_key.len() > 256u64 || has_crlf_or_ctl(idempotency_key)) {
+        return .Err("idempotency_key contains illegal control bytes or exceeds 256 bytes")
+    }
+    for pair in headers {
+        if !is_valid_header_name(pair.0) {
+            return .Err("invalid HTTP header name")
+        }
+        if pair.1.len() > MAX_HEADER_VAL_LEN || has_crlf_or_ctl(pair.1) {
+            return .Err("HTTP header value contains CRLF/control bytes or exceeds limit")
+        }
+    }
+    .Ok(())
+}
+
+priv fn is_sensitive_header_name(name: str) -> bool {
+    let low = name.lower()
+    low == "authorization"
+        || low == "proxy-authorization"
+        || low == "cookie"
+        || low == "x-api-key"
+        || low == "x-postmark-server-token"
+        || low == "x-zeny-signature"
+        || low.contains("token")
+        || low.contains("secret")
+        || low.contains("key")
+}
+
+priv fn format_dry_run_preview(method: str, parsed: ParsedUrl, req: OutboundRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + req.body.len())
+    out.push_str("{\"dry_run\":true,\"method\":\"")
+    getzeny.otel.push_json_escaped(mut out, method)
+    out.push_str("\",\"url\":\"")
+    getzeny.otel.push_json_escaped(mut out, getzeny.otel.redact_sensitive(parsed.raw))
+    out.push_str("\",\"host\":\"")
+    getzeny.otel.push_json_escaped(mut out, parsed.host)
+    out.push_str("\",\"headers\":{")
+    let first = true
+    for pair in req.headers {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_byte(34u8)
+        getzeny.otel.push_json_escaped(mut out, pair.0)
+        out.push_str("\":\"")
+        let safe_val = if is_sensitive_header_name(pair.0) {
+            "[REDACTED]"
+        } else {
+            getzeny.otel.redact_sensitive(pair.1)
+        }
+        getzeny.otel.push_json_escaped(mut out, safe_val)
+        out.push_byte(34u8)
+    }
+    out.push_str("},\"idempotency_key\":\"")
+    getzeny.otel.push_json_escaped(mut out, req.idempotency_key)
+    out.push_str("\",\"body_preview\":\"")
+    let body_redacted = getzeny.otel.redact_sensitive(req.body)
+    let preview = if body_redacted.len() > 512u64 { body_redacted[0u64..512u64].clone() } else { body_redacted }
+    getzeny.otel.push_json_escaped(mut out, preview)
+    out.push_str("\"}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{}" }
+}
+
+priv fn fs_path_exists(p: str) -> bool needs { std.sys.Fs } {
+    if p.is_empty() { return false }
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn resolve_curl_binary() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            let clean = dir.trim()
+            if clean.is_empty() { continue }
+            let cand = std.path.join(clean, "curl")
+            if fs_path_exists(cand) { return cand }
+        }
+    }
+    if fs_path_exists("/usr/bin/curl") { return "/usr/bin/curl" }
+    if fs_path_exists("/bin/curl") { return "/bin/curl" }
+    ""
+}
+
+priv fn has_header_ci(headers: [(str, str)], target_lower: str) -> bool {
+    for pair in headers {
+        if pair.0.lower() == target_lower { return true }
+    }
+    false
+}
+
+priv fn build_curl_argv(curl_bin: str, method: str, parsed: ParsedUrl, req: OutboundRequest) -> Vec<str> {
+    let timeout = if req.timeout_s == 0u64 {
+        DEFAULT_TIMEOUT_S
+    } else if req.timeout_s > MAX_TIMEOUT_S {
+        MAX_TIMEOUT_S
+    } else {
+        req.timeout_s
+    }
+    let connect_to = if timeout < 10u64 { timeout } else { 10u64 }
+    let argv: Vec<str> = [
+        curl_bin.clone(),
+        "-sS",
+        "-g",
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--tlsv1.2",
+        "--max-redirs", "0",
+        "--max-time", "${timeout}",
+        "--connect-timeout", "${connect_to}",
+        "-X", method.clone(),
+        "-w", "\n%{http_code}",
+    ]
+    for pair in req.headers {
+        argv.push("-H")
+        argv.push("${pair.0}: ${pair.1}")
+    }
+    if !req.idempotency_key.is_empty() && !has_header_ci(req.headers.view_of(), "idempotency-key") {
+        argv.push("-H")
+        argv.push("Idempotency-Key: ${req.idempotency_key}")
+    }
+    if !req.body.is_empty() {
+        argv.push("--data-raw")
+        argv.push(req.body.clone())
+    }
+    argv.push("--")
+    argv.push(parsed.raw.clone())
+    argv
+}
+
+priv fn parse_curl_status_and_body(stdout: str) -> (u16, str) {
+    let n = stdout.len()
+    if n < 3u64 { return (0u16, stdout.clone()) }
+    let split_pos = n
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if stdout.byte(i) == 10u8 {
+            split_pos = i
+            break
+        }
+    }
+    let code_str = if split_pos < n { stdout[(split_pos + 1u64)..n].trim() } else { stdout.trim() }
+    let body = if split_pos < n { stdout[0u64..split_pos].clone() } else { "" }
+    let parsed_code = try {
+        std.num.parse_u64(code_str)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0u64
+    }
+    if parsed_code > 599u64 { return (0u16, body) }
+    (parsed_code.to_u16(), body)
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn can_retry_request(method: str, idempotency_key: str) -> bool {
+    if method == "GET" || method == "HEAD" || method == "PUT" || method == "DELETE" {
+        return true
+    }
+    !idempotency_key.trim().is_empty()
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code(c) => c == 0u8
+        .Signal(_) | .Unknown => false
+    }
+}
+
+priv fn run_curl_once(argv: Vec<str>, timeout_s: u64) -> (bool, u16, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let hard_to = if timeout_s == 0u64 { DEFAULT_TIMEOUT_S } else if timeout_s > MAX_TIMEOUT_S { MAX_TIMEOUT_S } else { timeout_s }
+    std.sys.timeout(mut cmd, (hard_to + 5u64) * 1_000_000_000u64)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out {
+            return (false, 0u16, "", "outbound HTTPS request timed out")
+        }
+        let (code, body) = parse_curl_status_and_body(out.stdout)
+        if !exit_ok(out.status) {
+            let err_msg = getzeny.otel.redact_sensitive(out.stderr.trim())
+            return (false, code, body, if err_msg.is_empty() { "curl execution failed" } else { err_msg })
+        }
+        let ok = code >= 200u16 && code < 300u16
+        let err = if ok { "" } else { getzeny.otel.redact_sensitive("HTTP ${code}: ${out.stderr.trim()}") }
+        (ok, code, body, err)
+    } catch {
+        std.sys.IoError { kind, path } => (
+            false,
+            0u16,
+            "",
+            getzeny.otel.redact_sensitive("process error: ${kind} ${path}"),
+        )
+    }
+}
+
+/// Fail-closed outbound HTTPS executor. Enforces strict SSRF validation and header CRLF guards,
+/// supports deterministic zero-network dry-run previews, retries transient 429/5xx statuses
+/// for idempotent calls, and redacts secrets from all errors.
+pub fn execute_outbound(req: OutboundRequest) -> OutboundResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    let method = match normalize_method(req.method) {
+        .Ok(m) => m
+        .Err(e) => return OutboundResponse { ok: false, dry_run: req.dry_run, error: getzeny.otel.redact_sensitive(e) }
+    }
+    let parsed = match validate_outbound_url(req.url, false) {
+        .Ok(p) => p
+        .Err(e) => return OutboundResponse { ok: false, dry_run: req.dry_run, error: getzeny.otel.redact_sensitive(e) }
+    }
+    if validate_headers(req.headers.view_of(), req.idempotency_key) is .Err(e) {
+        return OutboundResponse { ok: false, dry_run: req.dry_run, error: getzeny.otel.redact_sensitive(e) }
+    }
+    if req.dry_run {
+        let preview = format_dry_run_preview(method, parsed, req)
+        return OutboundResponse { ok: true, status: 200u16, body: preview, dry_run: true, attempts: 0u64, error: "" }
+    }
+    let curl_bin = resolve_curl_binary()
+    if curl_bin.is_empty() {
+        return OutboundResponse { ok: false, status: 0u16, dry_run: false, attempts: 0u64, error: "curl binary not found" }
+    }
+    let retries_allowed = if can_retry_request(method, req.idempotency_key) {
+        if req.max_retries > MAX_RETRIES_CAP { MAX_RETRIES_CAP } else { req.max_retries }
+    } else {
+        0u64
+    }
+    let max_attempts = 1u64 + retries_allowed
+    let attempt: u64 = 0u64
+    let last_status: u16 = 0u16
+    let last_body: str = ""
+    let last_err: str = ""
+    while attempt < max_attempts {
+        if attempt > 0u64 {
+            let backoff_ms = bloodkit.resilience.backoff_delay_ms((attempt - 1u64).to_u32(), 100u64, 1600u64, attempt).to_i64()
+            std.time.sleep(std.time.millis(backoff_ms))
+        }
+        attempt += 1u64
+        let argv = build_curl_argv(curl_bin, method, parsed, req)
+        let (ok, status, body, err) = run_curl_once(argv, req.timeout_s)
+        last_status = status
+        last_body = body
+        last_err = err
+        if ok {
+            return OutboundResponse { ok: true, status: status, body: last_body, dry_run: false, attempts: attempt, error: "" }
+        }
+        if status != 0u16 && !is_retryable_status(status) {
+            break
+        }
+    }
+    OutboundResponse {
+        ok: false,
+        status: last_status,
+        body: last_body,
+        dry_run: false,
+        attempts: attempt,
+        error: getzeny.otel.redact_sensitive(last_err),
+    }
+}
+
+/// Executes an outbound request guarded by a per-host `CircuitBreaker`.
+pub fn execute_outbound_with_breaker(
+    mut cb: CircuitBreaker,
+    req: OutboundRequest,
+    now_ms: i64,
+) -> OutboundResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    let parsed = match validate_outbound_url(req.url, false) {
+        .Ok(p) => p
+        .Err(e) => return OutboundResponse { ok: false, dry_run: req.dry_run, error: getzeny.otel.redact_sensitive(e) }
+    }
+    let allowed = if req.dry_run {
+        would_allow(cb, parsed.host, now_ms)
+    } else {
+        can_attempt(mut cb, parsed.host, now_ms)
+    }
+    if !allowed {
+        return OutboundResponse {
+            ok: false,
+            status: 503u16,
+            dry_run: req.dry_run,
+            attempts: 0u64,
+            error: "circuit breaker open for host: ${parsed.host}",
+        }
+    }
+    let resp = execute_outbound(req)
+    if !req.dry_run {
+        if resp.ok {
+            record_success(mut cb, parsed.host)
+        } else {
+            record_failure(mut cb, parsed.host, now_ms)
+        }
+    }
+    resp
+}
+
+priv fn derive_push_idem(prefix: str, endpoint: str, payload: str) -> str {
+    let raw = "${prefix}|${endpoint}|${payload}"
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw).view_of()))
+    "idem_${prefix}_${digest[0u64..20u64]}"
+}
+
+/// Builds an audited HTTPS POST request to push OTel JSONL telemetry to `freewill`.
+pub fn build_freewill_otel_push(
+    endpoint: str,
+    bearer_token: str,
+    jsonl_payload: str,
+    dry_run: bool,
+) -> OutboundRequest {
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/x-ndjson"),
+        ("Accept", "application/json"),
+    ]
+    let tok = bearer_token.trim()
+    if !tok.is_empty() {
+        headers.push(("Authorization", "Bearer ${tok}"))
+    }
+    OutboundRequest {
+        method: "POST",
+        url: endpoint.clone(),
+        headers: headers,
+        body: jsonl_payload.clone(),
+        timeout_s: DEFAULT_TIMEOUT_S,
+        max_retries: 2u64,
+        dry_run: dry_run,
+        idempotency_key: derive_push_idem("otel", endpoint, jsonl_payload),
+    }
+}
+
+/// Builds an audited HTTPS POST request to push a support MCP JSON ticket to `freewill`.
+pub fn build_freewill_support_push(
+    endpoint: str,
+    bearer_token: str,
+    mcp_json: str,
+    dry_run: bool,
+) -> OutboundRequest {
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+    ]
+    let tok = bearer_token.trim()
+    if !tok.is_empty() {
+        headers.push(("Authorization", "Bearer ${tok}"))
+    }
+    OutboundRequest {
+        method: "POST",
+        url: endpoint.clone(),
+        headers: headers,
+        body: mcp_json.clone(),
+        timeout_s: DEFAULT_TIMEOUT_S,
+        max_retries: 2u64,
+        dry_run: dry_run,
+        idempotency_key: derive_push_idem("support", endpoint, mcp_json),
+    }
+}

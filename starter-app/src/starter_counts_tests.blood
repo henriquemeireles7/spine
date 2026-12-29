@@ -1,0 +1,116 @@
+namespace starter_app
+
+// Speed round 4: dashboard totals come from trigger-kept counters. They must always equal a
+// fresh COUNT(*) per tenant, through inserts, upserts, state changes, deletes and migration.
+
+priv fn exact_counts(mut db: bsqlite.Database, project_id: str) -> Vec<i64> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [getzeny.web_core.sql_text(project_id)]
+    let sql = "SELECT (SELECT COUNT(*) FROM auth_users WHERE project_id = ?1), (SELECT COUNT(*) FROM storage_objects WHERE project_id = ?1), (SELECT COUNT(*) FROM notify_outbox WHERE project_id = ?1), (SELECT COUNT(*) FROM spine_jobs WHERE project_id = ?1 AND queue = 'default' AND state = 'queued'), (SELECT COUNT(*) FROM spine_jobs WHERE project_id = ?1 AND queue = 'default' AND state = 'done'), (SELECT COUNT(*) FROM observe_errors WHERE tenant_id = ?1 AND resolved = 0)"
+    let out: Vec<i64> = []
+    let rs = match try db.query_params(sql, params) {
+        .Ok(r) => r
+        .Err(_) => return out
+    }
+    for k in 0u64..6u64 { out.push(getzeny.web_core.row_i64(rs.rows[0u64], k)) }
+    out
+}
+
+priv fn stored_counts(mut db: bsqlite.Database, project_id: str) -> Vec<i64> needs { std.sys.Fs } {
+    let (a, b, c, d, e, f) = read_dash_counts(mut db, project_id)
+    [a, b, c, d, e, f]
+}
+
+priv fn counts_match(mut db: bsqlite.Database, project_id: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let exact = exact_counts(mut db, project_id)
+    let stored = stored_counts(mut db, project_id)
+    if exact != stored {
+        std.sys.Stdio.eprintln("counts drift for ${project_id}: exact=${exact} stored=${stored}")
+    }
+    exact == stored
+}
+
+priv fn put_rows(mut db: bsqlite.Database, pid: str, tag: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [getzeny.web_core.sql_text(pid), getzeny.web_core.sql_text(tag)]
+    let _ = db.exec_params("INSERT INTO auth_users (project_id, user_id, email_norm) VALUES (?1, 'u_' || ?2, ?2 || '@example.test')", p)?
+    let _ = db.exec_params("INSERT INTO storage_objects (project_id, object_id, sha256, content_type, size_bytes, filename, rel_path, created_ms) VALUES (?1, 'o_' || ?2, 'h', 'text/plain', 1, 'f.txt', 'x/f.txt', 1)", p)?
+    let _ = db.exec_params("INSERT INTO notify_outbox (project_id, idempotency_key, provider, to_email_norm, from_email, subject, status) VALUES (?1, 'n_' || ?2, 'dry', 'a@example.test', 'b@example.test', 's', 'queued')", p)?
+}
+
+priv fn tracked(tenant: str, code: str) -> getzeny.observe.TrackedError {
+    getzeny.observe.TrackedError {
+        code: code.clone(), kind: "runtime", message: "m", surface: "http", action: "GET /",
+        trace_id: "", tenant_id: tenant.clone(), count: 1i64, first_seen_ms: 1i64, last_seen_ms: 1i64, sample_fix: "",
+    }
+}
+
+test "dashboard totals stay equal to COUNT(*) through writes, state changes and deletes" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        for t in ["a1", "a2", "a3"] { put_rows(mut db, "p_a", t)? }
+        put_rows(mut db, "p_b", "b1")?
+        assert counts_match(mut db, "p_a") && counts_match(mut db, "p_b")
+
+        let del: Vec<bsqlite.OwnedVal> = [getzeny.web_core.sql_text("p_a")]
+        let _ = db.exec_params("DELETE FROM storage_objects WHERE project_id = ?1 AND object_id = 'o_a2'", del)?
+        let _ = db.exec_params("UPDATE auth_users SET project_id = 'p_b' WHERE project_id = ?1 AND user_id = 'u_a3'", del)?
+        assert counts_match(mut db, "p_a") && counts_match(mut db, "p_b")
+
+        for i in 0u64..5u64 {
+            let q = if i == 4u64 { "other" } else { "default" }
+            let r = getzeny.jobs.enqueue_job(mut db, getzeny.jobs.EnqueueRequest { project_id: "p_a", job_id: "j${i}", queue: q, kind: "k" }, 10i64)
+            assert r.is_ok()
+        }
+        assert counts_match(mut db, "p_a")
+        let claimed = getzeny.jobs.claim_next_job(mut db, "p_a", "default", "w1", 60000i64, 20i64)
+        assert claimed is .Some(_)
+        if claimed is .Some(job) {
+            assert getzeny.jobs.complete_job(mut db, "p_a", job.job_id, "w1", "{}", 30i64).is_ok()
+        }
+        let _ = db.exec("UPDATE spine_jobs SET queue = 'default' WHERE job_id = 'j4'")?
+        assert counts_match(mut db, "p_a")
+        let _ = db.exec("DELETE FROM spine_jobs WHERE state = 'done'")?
+        assert counts_match(mut db, "p_a")
+
+        assert getzeny.observe.record_error_db(mut db, tracked("p_a", "E1")).is_ok()
+        assert getzeny.observe.record_error_db(mut db, tracked("p_a", "E1")).is_ok()
+        assert getzeny.observe.record_error_db(mut db, tracked("p_a", "E2")).is_ok()
+        assert counts_match(mut db, "p_a")
+        let fp = getzeny.observe.fingerprint_error("E1", "http", "GET /")
+        assert getzeny.observe.resolve_error_db(mut db, "p_a", fp).is_ok()
+        assert counts_match(mut db, "p_a")
+        // A resolved error that happens again reopens through the upsert path.
+        assert getzeny.observe.record_error_db(mut db, tracked("p_a", "E1")).is_ok()
+        assert counts_match(mut db, "p_a") && counts_match(mut db, "p_b")
+        assert stored_counts(mut db, "p_a")[5u64] == 2i64
+
+        // Moving rows to a tenant with no totals yet; one statement changes owner and state together.
+        let _ = db.exec("UPDATE observe_errors SET tenant_id = 'p_c' WHERE tenant_id = 'p_a' AND resolved = 0")?
+        let _ = db.exec("UPDATE spine_jobs SET project_id = 'p_c', state = 'done' WHERE project_id = 'p_a' AND state = 'queued'")?
+        let _ = db.exec("UPDATE notify_outbox SET project_id = 'p_c' WHERE project_id = 'p_b'")?
+        assert counts_match(mut db, "p_a") && counts_match(mut db, "p_b") && counts_match(mut db, "p_c")
+        assert stored_counts(mut db, "p_c")[5u64] == 2i64
+    }
+}
+
+test "dashboard totals are rebuilt when an older database is migrated" {
+    provide { std.sys.Host } {
+        // A temp folder, not a bare /tmp file: closing the db writes -wal/-shm files after any remove.
+        let dir = std.r#test.TempDir.with_prefix("spine-counts-migrate")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(dir.path(), "migrate.db"))?
+        defer bsqlite.Database.close(move db)
+        put_rows(mut db, "p_m", "m1")?
+        // Simulate a database from before the counters existed, with rows the triggers never saw.
+        let drops = std.bytes.Bytes.with_capacity(1024u64)
+        for name in ["users", "objects", "outbox", "jobs", "errors"] {
+            for kind in ["ins", "del", "own", "upd"] { drops.push_str("DROP TRIGGER IF EXISTS trg_dash_${name}_${kind}; ") }
+        }
+        drops.push_str("DROP TABLE starter_dash_counts; PRAGMA user_version = 1")
+        let _ = db.exec(std.text.from_utf8_lossy(drops.view_of()))?
+        put_rows(mut db, "p_m", "m2")?
+        init_all_schemas(mut db)?
+        assert counts_match(mut db, "p_m")
+        assert stored_counts(mut db, "p_m")[0u64] == 2i64
+    }
+}

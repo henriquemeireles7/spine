@@ -1,0 +1,498 @@
+namespace getzeny.web_core
+
+priv fn open_fd_count() -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/proc/self/fd")? } catch { std.sys.IoError { .. } => [] }
+    if !entries.is_empty() { return entries.len() }
+    let mac = try { std.sys.Fs.list("/dev/fd")? } catch { std.sys.IoError { .. } => [] }
+    mac.len()
+}
+
+priv fn drain_nb_fd(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        scratch.clear()
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut scratch, 4096u64)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(0u64) => break
+            .Ok(_) => ()
+            .Err(_) => break
+        }
+    }
+    let _r = std.os.into_raw(move fd)
+}
+
+priv fn send_raw_str(raw: i32, data: str) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    try { std.sys.Net.send(fd, std.bytes.of_str(data).view_of())? } catch { std.sys.IoError { .. } => () }
+    let _r = std.os.into_raw(move fd)
+}
+
+test "polled server: 1-byte stalled client does not stall concurrent /healthz and times out with 408" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-10wh-hol")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "hol.db"))?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE hits (path TEXT NOT NULL, dt_ms INTEGER NOT NULL)")?
+
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        let c_slow = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_slow)
+        std.sys.Net.send(c_slow, std.bytes.of_str("G").view_of())?
+
+        let c_fast = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_fast)
+        std.sys.Net.send(c_fast, std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c_fast)?
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 400i64,
+            idle_max_ms: 1_000i64,
+            max_requests: 2u64,
+            security: default_security_policy(),
+        }
+        let t0 = now_ms()
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_listener_db(listener, mut db, cfg, { mut hdb, req =>
+                let _ = try hdb.exec_params("INSERT INTO hits(path, dt_ms) VALUES (?1, ?2)", [sql_text(req.path), sql_int(now_ms() - t0)])
+                json_response(200u16, "{\"ok\":true}")
+            })
+        }
+        assert served == .Ok(2u64)
+
+        let fast_resp = v3_text(v3_recv_all(c_fast)?)
+        assert fast_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        let slow_resp = v3_text(v3_recv_all(c_slow)?)
+        assert slow_resp.starts_with("HTTP/1.1 408 ")
+
+        let rs = db.query("SELECT dt_ms FROM hits WHERE path = '/healthz'")?
+        assert rs.rows.len() == 1u64
+        // Must complete well before the 400ms slow-client timeout.
+        assert row_i64(rs.rows[0u64], 0u64) < 200i64
+    }
+}
+
+priv fn drip_pull(s: SseStream, drip_raw: i32) -> SseTick needs { std.sys.Net } {
+    if s.cursor == 0u64 {
+        send_raw_str(drip_raw, " HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r")
+        return SseTick { cursor: 1u64 }
+    }
+    if s.cursor == 1u64 {
+        send_raw_str(drip_raw, "\nhello")
+        return SseTick { cursor: 2u64 }
+    }
+    if s.cursor == 2u64 {
+        send_raw_str(drip_raw, "world")
+        return sse_tick_done()
+    }
+    sse_tick_done()
+}
+
+test "polled server: incremental reader reassembles split headers across CRLFCRLF and split body" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-10wh-drip")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "drip.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        let c_drip = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_drip)
+        std.sys.Net.send(c_drip, std.bytes.of_str("POST /echo").view_of())?
+        let drip_raw = c_drip.borrow().raw_fd()
+
+        let c_sse = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_sse)
+        std.sys.Net.send(c_sse, std.bytes.of_str("GET /drive HTTP/1.1\r\nHost: t\r\n\r\n").view_of())?
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 2_000i64,
+            idle_max_ms: 2_000i64,
+            max_requests: 2u64,
+            sse_tick_ms: 10i64,
+            keep_alive: false,
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_streaming_db(
+                listener,
+                mut db,
+                cfg,
+                { _hdb, req =>
+                    if req.path == "/drive" { return sse_stream_response("drip", 0u64) }
+                    json_response(200u16, "{\"body\":\"${req.body}\"}")
+                },
+                { _hdb, s => drip_pull(s, drip_raw) },
+            )
+        }
+        assert served == .Ok(2u64)
+        let drip_resp = v3_text(v3_recv_all(c_drip)?)
+        assert drip_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert drip_resp.contains("{\"body\":\"helloworld\"}")
+    }
+}
+
+test "polled server: rejects oversized headers with 431 and oversized body with 413" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-10wh-bounds")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "bounds.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        // Oversized header (> 64 KB without CRLFCRLF) -> 431
+        let c_hdr = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_hdr)
+        let big_hdr = std.bytes.Bytes.with_capacity(MAX_HTTP_HEADER_BYTES + 256u64)
+        big_hdr.push_bytes("GET / HTTP/1.1\r\nX-Pad: ")
+        let i = 0u64
+        while i < MAX_HTTP_HEADER_BYTES + 64u64 {
+            big_hdr.push_byte('a')
+            i += 1u64
+        }
+        let _nb = std.sys.Net.set_nonblocking(c_hdr, true)?
+        let _w = try std.sys.Net.send(c_hdr, big_hdr.view_of())
+
+        // Oversized Content-Length -> 413
+        let c_body = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_body)
+        std.sys.Net.send(c_body, std.bytes.of_str("POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 500\r\n\r\nhi").view_of())?
+        std.sys.Net.shutdown_write(c_body)?
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 1_000i64,
+            idle_max_ms: 1_000i64,
+            max_requests: 2u64,
+            max_body_bytes: 64u64,
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_listener_db(listener, mut db, cfg, { _hdb, _req => json_response(200u16, "{}") })
+        }
+        assert served == .Ok(2u64)
+
+        let _blk = std.sys.Net.set_nonblocking(c_hdr, false)?
+        let hdr_resp = v3_text(v3_recv_all(c_hdr)?)
+        assert hdr_resp.starts_with("HTTP/1.1 431 ")
+        let body_resp = v3_text(v3_recv_all(c_body)?)
+        assert body_resp.starts_with("HTTP/1.1 413 ")
+    }
+}
+
+test "polled server: max_conns evicts oldest idle without evicting active reading requests" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-10wh-cap")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "cap.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        // 1 idle conn + 1 active partial reader + 1 healthy request under max_conns=2
+        let c_idle = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_idle)
+
+        let c_active = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_active)
+        std.sys.Net.send(c_active, std.bytes.of_str("G").view_of())?
+        let active_raw = c_active.borrow().raw_fd()
+
+        let c_ok = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_ok)
+        std.sys.Net.send(c_ok, std.bytes.of_str("GET /ok HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c_ok)?
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 1_500i64,
+            idle_max_ms: 2_000i64,
+            idle_cap: 2u64,
+            max_conns: 2u64,
+            max_requests: 2u64,
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_listener_db(listener, mut db, cfg, { _hdb, req =>
+                if req.path == "/ok" {
+                    // Complete the active reader; it must still be alive (only c_idle was evicted).
+                    send_raw_str(active_raw, "ET /active HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                }
+                json_response(200u16, "{\"p\":\"${req.path}\"}")
+            })
+        }
+        assert served == .Ok(2u64)
+
+        let ok_resp = v3_text(v3_recv_all(c_ok)?)
+        assert ok_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert ok_resp.contains("{\"p\":\"/ok\"}")
+
+        let act_resp = v3_text(v3_recv_all(c_active)?)
+        assert act_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert act_resp.contains("{\"p\":\"/active\"}")
+
+        // c_idle was evicted -> receives clean EOF (0 bytes)
+        let idle_resp = v3_recv_all(c_idle)?
+        assert idle_resp.is_empty()
+    }
+}
+
+test "polled server: max_conns rejects overload with 503 when all slots are active reading" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-10wh-sat")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "sat.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        // Fill max_conns=2 with 2 active partial readers; 3rd client must get 503 without evicting them.
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        std.sys.Net.send(c1, std.bytes.of_str("G").view_of())?
+
+        let c2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        std.sys.Net.send(c2, std.bytes.of_str("G").view_of())?
+
+        let c_over = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_over)
+        std.sys.Net.send(c_over, std.bytes.of_str("GET /over HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c_over)?
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 150i64,
+            idle_max_ms: 1_000i64,
+            idle_cap: 2u64,
+            max_conns: 2u64,
+            max_requests: 2u64,
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_listener_db(listener, mut db, cfg, { _hdb, _req => json_response(200u16, "{}") })
+        }
+        assert served == .Ok(2u64)
+
+        let over_resp = v3_text(v3_recv_all(c_over)?)
+        assert over_resp.starts_with("HTTP/1.1 503 ")
+        // Both active readers survived until their read_timeout_ms and received 408 (not evicted).
+        assert v3_text(v3_recv_all(c1)?).starts_with("HTTP/1.1 408 ")
+        assert v3_text(v3_recv_all(c2)?).starts_with("HTTP/1.1 408 ")
+    }
+}
+
+test "polled server stress: 60 mixed slow/dropped/partial/keep-alive clients leak 0 FDs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-10wh-stress")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "stress.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        let fds_before = open_fd_count()
+        {
+            // 15 clean EOF clients (0 bytes, immediate close -> not counted in served)
+            let i = 0u64
+            while i < 15u64 {
+                let c = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c)
+                i += 1u64
+            }
+
+            // 15 dropped mid-header clients (15 served as 400)
+            i = 0u64
+            while i < 15u64 {
+                let c = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c)
+                std.sys.Net.send(c, std.bytes.of_str("GET /partial HTTP/1.1\r\nHost:").view_of())?
+                i += 1u64
+            }
+
+            // 15 dropped mid-body clients (15 served as 400)
+            i = 0u64
+            while i < 15u64 {
+                let c = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c)
+                std.sys.Net.send(c, std.bytes.of_str("POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 2048\r\n\r\nhalf").view_of())?
+                i += 1u64
+            }
+
+            // 5 stalled 1-byte clients (5 served as 408)
+            let s0 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move s0)
+            let s1 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move s1)
+            let s2 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move s2)
+            let s3 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move s3)
+            let s4 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move s4)
+            std.sys.Net.send(s0, std.bytes.of_str("G").view_of())?
+            std.sys.Net.send(s1, std.bytes.of_str("P").view_of())?
+            std.sys.Net.send(s2, std.bytes.of_str("H").view_of())?
+            std.sys.Net.send(s3, std.bytes.of_str("D").view_of())?
+            std.sys.Net.send(s4, std.bytes.of_str("G").view_of())?
+
+            // 10 healthy clients (10 requests) + 1 keep-alive client doing 10 sequential requests = 20 healthy requests
+            let c_ka = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c_ka)
+            let _nb = std.sys.Net.set_nonblocking(c_ka, true)?
+            let ka_raw = c_ka.borrow().raw_fd()
+            std.sys.Net.send(c_ka, std.bytes.of_str("GET /ka/0 HTTP/1.1\r\nHost: t\r\n\r\n").view_of())?
+
+            let ok_conns = 0u64
+            while ok_conns < 10u64 {
+                let c = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c)
+                std.sys.Net.send(c, std.bytes.of_str("GET /ok/${ok_conns} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+                std.sys.Net.shutdown_write(c)?
+                ok_conns += 1u64
+            }
+
+            // Total served: 15 (mid-hdr) + 15 (mid-body) + 5 (408) + 10 (ka) + 10 (ok) = 55
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: 120i64,
+                idle_max_ms: 1_000i64,
+                max_conns: 128u64,
+                keep_alive: true,
+                keep_alive_max: 50u64,
+                max_requests: 55u64,
+                security: default_security_policy(),
+            }
+            let served = provide { std.sys.Poll.Live } {
+                serve_polled_listener_db(listener, mut db, cfg, { _hdb, req =>
+                    if req.path.starts_with("/ka/") {
+                        drain_nb_fd(ka_raw)
+                        let idx_s = req.path[4u64..req.path.len()].clone()
+                        let cur: i64 = try { std.text.parse_i64(idx_s)? } catch { _ => 0i64 }
+                        let nxt = cur + 1i64
+                        if nxt < 10i64 {
+                            let wire = if nxt == 9i64 {
+                                "GET /ka/${nxt} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+                            } else {
+                                "GET /ka/${nxt} HTTP/1.1\r\nHost: t\r\n\r\n"
+                            }
+                            send_raw_str(ka_raw, wire)
+                        }
+                    }
+                    json_response(200u16, "{\"ok\":true}")
+                })
+            }
+            assert served == .Ok(55u64)
+            drain_nb_fd(ka_raw)
+            assert v3_text(v3_recv_all(s0)?).starts_with("HTTP/1.1 408 ")
+            assert v3_text(v3_recv_all(s4)?).starts_with("HTTP/1.1 408 ")
+        }
+        let fds_after = open_fd_count()
+        assert fds_after == fds_before
+    }
+}
+
+test "CompiledRouter matches match_route with 100% parity across static, dynamic, wildcard ties, HEAD->GET and 405 Allow" {
+    let routes: Vec<Route> = [
+        route("GET", "/", "root"),
+        route("GET", "/api/jobs/{id}", "job_show"),
+        route("GET", "/api/jobs/latest", "job_latest"),
+        route("POST", "/api/jobs", "job_create"),
+        route("DELETE", "/api/jobs/{id}", "job_delete"),
+        route("GET", "/files/*", "files_wild"),
+        route("GET", "/files", "files_exact_after_wild"),
+        route("GET", "/docs", "docs_exact_before_wild"),
+        route("GET", "/docs/*", "docs_wild_after_exact"),
+        route("*", "/any/{slug}", "any_slug"),
+        route("POST", "/login", "login_post"),
+        route("GET", "/login", "login_get"),
+    ]
+    let compiled = CompiledRouter.from_routes(routes.view_of())
+
+    let cases: Vec<(str, str)> = [
+        ("GET", "/"),
+        ("GET", ""),
+        ("GET", "///"),
+        ("HEAD", "/"),
+        ("GET", "/api/jobs/latest"),
+        ("GET", "/api/jobs/latest/"),
+        ("GET", "//api//jobs//latest"),
+        ("HEAD", "/api/jobs/latest"),
+        ("DELETE", "/api/jobs/latest"),
+        ("PUT", "/api/jobs/latest"),
+        ("GET", "/api/jobs/j%2042"),
+        ("HEAD", "/api/jobs/7"),
+        ("PUT", "/api/jobs/7"),
+        ("POST", "/api/jobs"),
+        ("GET", "/api/jobs"),
+        ("GET", "/files"),
+        ("GET", "/files/"),
+        ("GET", "/files/a/b%20c/d.png"),
+        ("GET", "/docs"),
+        ("GET", "/docs/"),
+        ("GET", "/docs/intro"),
+        ("PATCH", "/any/hello%20world"),
+        ("GET", "/login"),
+        ("HEAD", "/login"),
+        ("POST", "/login"),
+        ("DELETE", "/login"),
+        ("GET", "/nope/missing"),
+        ("GET", "/api/jobs/7/extra"),
+    ]
+    for c in cases {
+        let expected = match_route(routes.view_of(), c.0, c.1)
+        let actual = compiled.match_route(c.0, c.1)
+        assert actual == expected
+    }
+    // Verify specific edge semantics explicitly
+    let f_tie = compiled.match_route("GET", "/files")
+    assert f_tie.id == "files_wild" && route_param(f_tie, "*") == ""
+    let d_tie = compiled.match_route("GET", "/docs")
+    assert d_tie.id == "docs_exact_before_wild" && d_tie.params.is_empty()
+    let del_latest = compiled.match_route("DELETE", "/api/jobs/latest")
+    assert del_latest.id == "job_delete" && route_param(del_latest, "id") == "latest"
+    let put_latest = compiled.match_route("PUT", "/api/jobs/latest")
+    assert put_latest.id == "" && put_latest.allow == "GET, DELETE"
+}

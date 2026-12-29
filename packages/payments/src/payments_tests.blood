@@ -1,0 +1,762 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit, Twin-Replay, Security & Tenant-Isolation Tests
+// ---------------------------------------------------------------------------
+
+priv fn mk_checkout_req(project_id: str, nonce: str) -> CheckoutRequest {
+    CheckoutRequest {
+        project_id: project_id.clone(),
+        customer_ref: "usr_01",
+        plan_code: "pro_monthly",
+        billing_mode: "subscription",
+        amount_cents: 2900i64,
+        currency: "USD",
+        success_url: "https://app.example.com/welcome",
+        cancel_url: "https://app.example.com/pricing",
+        affiliate_code: "aff_creator_1",
+        ad_key: "ad_meta_01",
+        trial_days: 7i64,
+        nonce: nonce.clone(),
+    }
+}
+
+priv fn mk_event(
+    project_id: str,
+    event_id: str,
+    event_type: str,
+    created: i64,
+    sub_id: str,
+) -> WebhookEvent {
+    WebhookEvent {
+        project_id: project_id.clone(),
+        event_id: event_id.clone(),
+        event_type: event_type.clone(),
+        event_created: created,
+        subscription_id: sub_id.clone(),
+        charge_id: "ch_${event_id}",
+        customer_ref: "usr_01",
+        plan_code: "pro_monthly",
+        payload_hash: sha256_hex_str("${project_id}|${event_id}"),
+    }
+}
+
+priv fn mk_split(
+    project_id: str,
+    split_id: str,
+    charge_id: str,
+    gross: i64,
+    tax: i64,
+    fee: i64,
+    bps: i64,
+) -> SplitInput {
+    SplitInput {
+        project_id: project_id.clone(),
+        split_id: split_id.clone(),
+        charge_id: charge_id.clone(),
+        affiliate_code: "aff_jane",
+        ad_key: "ad_ig_01",
+        currency: "USD",
+        gross_cents: gross,
+        tax_cents: tax,
+        stripe_fee_cents: fee,
+        creator_bps: bps,
+        created_at: 1_750_000_000i64,
+    }
+}
+
+test "payments defaults to test mode and opens ledger" {
+    assert package_name() == "getzeny.payments"
+    assert is_test_mode_only("test")
+    assert !is_test_mode_only("live")
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        bsqlite.Database.close(move db)
+    }
+}
+
+test "checkout defaults to test mode with deterministic idempotency and blocks live keys" {
+    let cfg = default_payment_config("eddy")
+    assert cfg.mode == "test"
+    assert cfg.money_gated
+    let req = mk_checkout_req("eddy", "n1")
+    let m1 = build_checkout_manifest(cfg, req)
+    let m2 = build_checkout_manifest(cfg, req)
+    assert m1.ok
+    assert m1.live_network_blocked
+    assert m1.money_gated
+    assert m1.idempotency_key == m2.idempotency_key
+    assert m1.session_id == m2.session_id
+    assert m1.session_id.starts_with("cs_test_")
+    assert m1.payload_json.contains("\"project_id\":\"eddy\"")
+    assert m1.payload_json.contains("\"affiliate_code\":\"aff_creator_1\"")
+
+    // Negative security: live key without founder approval token is blocked.
+    let live_key_cfg = default_payment_config("eddy")
+    live_key_cfg.api_key = "${"sk_live_"}testblocked"
+    let blocked_key = build_checkout_manifest(live_key_cfg, req)
+    assert !blocked_key.ok
+    assert blocked_key.error_code == "LIVE_KEY_BLOCKED"
+
+    // Negative security: live mode without founder approval token is blocked.
+    let live_mode_cfg = default_payment_config("eddy")
+    live_mode_cfg.mode = "live"
+    let blocked_mode = build_checkout_manifest(live_mode_cfg, req)
+    assert !blocked_mode.ok
+    assert blocked_mode.error_code == "LIVE_MODE_BLOCKED"
+
+    // Negative security: live key paired with test mode is still rejected even with token.
+    let mix_cfg = default_payment_config("eddy")
+    mix_cfg.api_key = "${"sk_live_"}testblocked"
+    mix_cfg.founder_approval_token = "Founder-Confirm-9472-apr_founder_2026_ok"
+    mix_cfg.expected_founder_approval_token = "Founder-Confirm-9472-apr_founder_2026_ok"
+    let blocked_mix = build_checkout_manifest(mix_cfg, req)
+    assert !blocked_mix.ok
+    assert blocked_mix.error_code == "LIVE_KEY_IN_TEST_MODE"
+
+    // Explicit founder approval token allows live manifest generation (still zero HTTP).
+    let approved_cfg = default_payment_config("eddy")
+    approved_cfg.mode = "live"
+    approved_cfg.api_key = "${"sk_live_"}testapproved"
+    approved_cfg.founder_approval_token = "Founder-Confirm-9472-apr_founder_2026_ok"
+    approved_cfg.expected_founder_approval_token = "Founder-Confirm-9472-apr_founder_2026_ok"
+    let ok_live = build_checkout_manifest(approved_cfg, req)
+    assert ok_live.ok
+    assert ok_live.live_network_blocked
+    assert ok_live.session_id.starts_with("cs_gated_")
+
+    // Negative security: cross-project mismatch and unsafe URL rejected.
+    let other_req = mk_checkout_req("scaly", "n1")
+    let mismatch = build_checkout_manifest(cfg, other_req)
+    assert !mismatch.ok
+    assert mismatch.error_code == "PROJECT_MISMATCH"
+
+    let bad_url_req = mk_checkout_req("eddy", "n1")
+    bad_url_req.success_url = "javascript:alert(1)"
+    let bad_url = build_checkout_manifest(cfg, bad_url_req)
+    assert !bad_url.ok
+    assert bad_url.error_code == "INVALID_URLS"
+}
+
+test "canonical states and has_access contract" {
+    assert is_canonical_state("trial") && has_access("trial")
+    assert is_canonical_state("active") && has_access("active")
+    assert is_canonical_state("cancel_scheduled") && has_access("cancel_scheduled")
+    assert is_canonical_state("past_due") && has_access("past_due")
+    assert is_canonical_state("canceled") && !has_access("canceled")
+    assert is_canonical_state("refunded") && !has_access("refunded")
+    assert is_canonical_state("disputed") && !has_access("disputed")
+    assert !is_canonical_state("unknown") && !has_access("unknown")
+    assert !has_access("")
+}
+
+test "stripe webhook signature verification accepts valid and rejects forged or stale" {
+    let secret = "whsec_unit_test_secret"
+    let payload = "{\"id\":\"evt_1\",\"type\":\"invoice.paid\"}"
+    let now: i64 = 1_750_000_000i64
+    let hdr = sign_stripe_sig_header(payload, secret, now - 30i64)
+    let ok = verify_stripe_sig_header(payload, hdr, secret, now, DEFAULT_WEBHOOK_TOLERANCE_SECS)
+    assert ok.ok
+    assert ok.timestamp == now - 30i64
+
+    // Tampered payload fails.
+    let tampered = verify_stripe_sig_header("{\"id\":\"evt_2\"}", hdr, secret, now, DEFAULT_WEBHOOK_TOLERANCE_SECS)
+    assert !tampered.ok
+    assert tampered.reason == "signature_mismatch"
+
+    // Wrong secret fails.
+    let wrong_sec = verify_stripe_sig_header(payload, hdr, "whsec_wrong", now, DEFAULT_WEBHOOK_TOLERANCE_SECS)
+    assert !wrong_sec.ok
+
+    // Expired timestamp fails (> 300s old).
+    let old_hdr = sign_stripe_sig_header(payload, secret, now - 600i64)
+    let expired = verify_stripe_sig_header(payload, old_hdr, secret, now, DEFAULT_WEBHOOK_TOLERANCE_SECS)
+    assert !expired.ok
+    assert expired.reason == "timestamp_out_of_tolerance"
+
+    // Future timestamp fails (> 300s ahead).
+    let fut_hdr = sign_stripe_sig_header(payload, secret, now + 600i64)
+    let future = verify_stripe_sig_header(payload, fut_hdr, secret, now, DEFAULT_WEBHOOK_TOLERANCE_SECS)
+    assert !future.ok
+    assert future.reason == "timestamp_out_of_tolerance"
+
+    // Empty secret or malformed header fails closed.
+    assert !verify_stripe_sig_header(payload, hdr, "", now, DEFAULT_WEBHOOK_TOLERANCE_SECS).ok
+    assert !verify_stripe_sig_header(payload, "t=abc,v1=deadbeef", secret, now, DEFAULT_WEBHOOK_TOLERANCE_SECS).ok
+}
+
+test "webhook twin replay deduplicates events and ignores out-of-order stale events" {
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let now: i64 = 1_750_001_000i64
+
+        // 1. Checkout trial -> active -> past_due (enqueues dunning) -> recovered via invoice.paid (cancels dunning)
+        let ev1 = mk_event("stucky", "evt_01", "checkout.session.completed", 1_750_000_100i64, "sub_1")
+        ev1.is_trial = true
+        let r1 = apply_webhook_event(mut db, ev1, now)?
+        assert r1.accepted && r1.applied && r1.state == "trial" && r1.has_access
+
+        // Replayed exact same event is a no-op duplicate.
+        let r1_dup = apply_webhook_event(mut db, ev1, now + 5i64)?
+        assert r1_dup.accepted && r1_dup.duplicate && !r1_dup.applied && r1_dup.state == "trial"
+
+        // Newer invoice.paid -> active.
+        let ev2 = mk_event("stucky", "evt_02", "invoice.paid", 1_750_000_200i64, "sub_1")
+        let r2 = apply_webhook_event(mut db, ev2, now + 10i64)?
+        assert r2.applied && r2.state == "active" && r2.has_access
+
+        // Out-of-order older event (created 1_750_000_150 < 200) must NOT downgrade active to canceled!
+        let stale = mk_event("stucky", "evt_02_stale", "customer.subscription.deleted", 1_750_000_150i64, "sub_1")
+        let r_stale = apply_webhook_event(mut db, stale, now + 15i64)?
+        assert r_stale.accepted && r_stale.stale && !r_stale.applied && r_stale.state == "active"
+        assert get_entitlement_access(mut db, "stucky", "sub_1")?
+
+        // Payment failure -> past_due + dunning queue populated (Day 0, 2, 5).
+        let ev3 = mk_event("stucky", "evt_03", "invoice.payment_failed", 1_750_000_300i64, "sub_1")
+        let r3 = apply_webhook_event(mut db, ev3, now + 20i64)?
+        assert r3.applied && r3.state == "past_due" && r3.has_access && r3.dunning_enqueued
+
+        // Day 0 due immediately; Day 2 not due yet.
+        let due0 = poll_due_dunning(mut db, "stucky", 1_750_000_300i64, 10i64)?
+        assert due0.len() == 1u64
+        assert due0[0u64].attempt_no == 1i64
+        assert mark_dunning_attempt(mut db, "stucky", due0[0u64].dunning_id, "sent", "", 1_750_000_310i64)?
+
+        // Day 2 due at +172800.
+        let due2 = poll_due_dunning(mut db, "stucky", 1_750_000_300i64 + DUNNING_DAY2_OFFSET_SECS, 10i64)?
+        assert due2.len() == 1u64
+        assert due2[0u64].attempt_no == 2i64
+
+        // Recovery invoice.paid cancels remaining pending dunning rows.
+        let ev4 = mk_event("stucky", "evt_04", "invoice.paid", 1_750_000_500i64, "sub_1")
+        let r4 = apply_webhook_event(mut db, ev4, now + 30i64)?
+        assert r4.applied && r4.state == "active" && r4.dunning_canceled
+        let due_after = poll_due_dunning(mut db, "stucky", 1_750_999_999i64, 10i64)?
+        assert due_after.is_empty()
+
+        // Refund revokes access.
+        let ev5 = mk_event("stucky", "evt_05", "charge.refunded", 1_750_000_600i64, "sub_1")
+        let r5 = apply_webhook_event(mut db, ev5, now + 40i64)?
+        assert r5.applied && r5.state == "refunded" && !r5.has_access
+        assert !get_entitlement_access(mut db, "stucky", "sub_1")?
+
+        // Millisecond timestamp rejected fail-closed.
+        let bad_ts = mk_event("stucky", "evt_ms", "invoice.paid", 1_750_000_600_000i64, "sub_1")
+        let r_bad = apply_webhook_event(mut db, bad_ts, now + 50i64)?
+        assert !r_bad.accepted && r_bad.reason == "invalid_event_created"
+    }
+}
+
+test "refund guard blocks duplicates, over-gross, and missing approval token" {
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+
+        // Missing approval token blocked.
+        let no_tok = RefundRequest {
+            project_id: "yaptocash", refund_id: "rf_1", charge_id: "ch_100",
+            gross_cents: 4900i64, refund_cents: 4900i64, reason: "requested",
+            approval_token: "", created_at: 1_750_000_000i64,
+        }
+        let d_no_tok = request_refund(mut db, no_tok)?
+        assert !d_no_tok.allowed && !d_no_tok.auto_heal_allowed
+        assert d_no_tok.error_code == "APPROVAL_TOKEN_REQUIRED"
+
+        // Over-gross blocked.
+        let over = RefundRequest {
+            project_id: "yaptocash", refund_id: "rf_2", charge_id: "ch_100",
+            gross_cents: 4900i64, refund_cents: 4901i64, reason: "oops",
+            approval_token: "Founder-Confirm-9472-apr_founder_rf", expected_approval_token: "Founder-Confirm-9472-apr_founder_rf", created_at: 1_750_000_000i64,
+        }
+        let d_over = request_refund(mut db, over)?
+        assert !d_over.allowed && d_over.error_code == "REFUND_EXCEEDS_GROSS"
+
+        // Valid refund succeeds with auto_heal_allowed == false.
+        let valid = RefundRequest {
+            project_id: "yaptocash", refund_id: "rf_3", charge_id: "ch_100",
+            gross_cents: 4900i64, refund_cents: 2500i64, reason: "partial",
+            approval_token: "Founder-Confirm-9472-apr_founder_rf", expected_approval_token: "Founder-Confirm-9472-apr_founder_rf", created_at: 1_750_000_000i64,
+        }
+        let d_ok = request_refund(mut db, valid)?
+        assert d_ok.allowed && !d_ok.auto_heal_allowed && !d_ok.approval_hash.is_empty()
+        assert has_refund_for_charge(mut db, "yaptocash", "ch_100")?
+
+        // Duplicate refund on same charge_id blocked even with a new refund_id!
+        let dup = RefundRequest {
+            project_id: "yaptocash", refund_id: "rf_4", charge_id: "ch_100",
+            gross_cents: 4900i64, refund_cents: 1000i64, reason: "dup",
+            approval_token: "Founder-Confirm-9472-apr_founder_rf", expected_approval_token: "Founder-Confirm-9472-apr_founder_rf", created_at: 1_750_000_010i64,
+        }
+        let d_dup = request_refund(mut db, dup)?
+        assert !d_dup.allowed && d_dup.error_code == "DUPLICATE_REFUND_BLOCKED"
+    }
+}
+
+test "vamp dispute monitor returns None on zero charges and hard-stops at 0.50 percent" {
+    // Unknown stays None, NEVER 0.0!
+    let zero = evaluate_vamp_status("scaly", 0i64, 0i64)
+    assert zero.ratio is .None
+    assert !zero.hard_stop
+    assert zero.level == "unknown"
+
+    // 1 / 500 = 0.20% -> healthy
+    let healthy = evaluate_vamp_status("scaly", 500i64, 1i64)
+    assert healthy.ratio is .Some(_) && !healthy.hard_stop && healthy.level == "healthy"
+
+    // 2 / 500 = 0.40% -> watch
+    let watch = evaluate_vamp_status("scaly", 500i64, 2i64)
+    assert watch.ratio is .Some(_) && !watch.hard_stop && watch.level == "watch"
+
+    // 1 / 200 = 0.50% -> hard stop!
+    let boundary = evaluate_vamp_status("scaly", 200i64, 1i64)
+    assert boundary.ratio is .Some(r) && r >= VAMP_HARD_STOP_RATIO
+    assert boundary.hard_stop && boundary.level == "halt_scale"
+
+    // DB-backed VAMP calculation via webhooks + splits.
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let empty_db = compute_project_vamp_status(mut db, "scaly")?
+        assert empty_db.ratio is .None && !empty_db.hard_stop
+
+        // 100 charges + 1 dispute => 1.00% >= 0.50% => hard stop!
+        let i: i64 = 0i64
+        while i < 100i64 {
+            let sp = mk_split("scaly", "sp_${i}", "ch_v_${i}", 1999i64, 100i64, 88i64, 3000i64)
+            let _ = record_affiliate_split(mut db, sp)?
+            i += 1i64
+        }
+        let disp = mk_event("scaly", "evt_disp_1", "charge.dispute.created", 1_750_000_900i64, "sub_v1")
+        disp.charge_id = "ch_v_0"
+        let _ = apply_webhook_event(mut db, disp, 1_750_000_905i64)?
+        let live_vamp = compute_project_vamp_status(mut db, "scaly")?
+        assert live_vamp.charges == 100i64 && live_vamp.disputes == 1i64
+        assert live_vamp.hard_stop && live_vamp.level == "halt_scale"
+    }
+}
+
+test "affiliate split ledger guarantees integer-cent zero rounding drift and attribution rollups" {
+    // Odd prime cents & odd bps: 999 - 83 - 59 = 857; 857 * 3333 / 10000 = 285; platform = 572; 285 + 572 = 857!
+    let odd = compute_affiliate_split(mk_split("yaptocash", "sp_odd", "ch_odd", 999i64, 83i64, 59i64, 3333i64))
+    assert odd.ok
+    assert odd.record is .Some(r)
+        && r.net_cents == 857i64
+        && r.creator_cents == 285i64
+        && r.platform_cents == 572i64
+        && (r.creator_cents + r.platform_cents == r.net_cents)
+
+    // Deductions exceeding gross rejected.
+    let bad = compute_affiliate_split(mk_split("yaptocash", "sp_bad", "ch_bad", 500i64, 300i64, 250i64, 2000i64))
+    assert !bad.ok && bad.error_code == "DEDUCTIONS_EXCEED_GROSS"
+
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let s1 = mk_split("yaptocash", "sp_1", "ch_1", 2999i64, 240i64, 117i64, 3000i64)
+        let s2 = mk_split("yaptocash", "sp_2", "ch_2", 4999i64, 400i64, 175i64, 2500i64)
+        s2.affiliate_code = "aff_bob"
+        s2.ad_key = "ad_ig_01"
+        let r1 = record_affiliate_split(mut db, s1)?
+        let r1_dup = record_affiliate_split(mut db, s1)?
+        let r2 = record_affiliate_split(mut db, s2)?
+        assert r1.ok && !r1.duplicate
+        assert r1_dup.ok && r1_dup.duplicate
+        assert r2.ok && !r2.duplicate
+
+        let rec = reconcile_project_ledger(mut db, "yaptocash")?
+        assert rec.balanced && rec.drift_cents == 0i64 && rec.row_count == 2i64
+        assert rec.total_gross_cents == 7998i64
+        assert rec.total_net_cents == 7998i64 - 640i64 - 292i64
+        assert rec.total_creator_cents + rec.total_platform_cents == rec.total_net_cents
+
+        let aff = sum_splits_by_affiliate(mut db, "yaptocash", "aff_jane")?
+        assert aff.split_count == 1i64 && aff.gross_cents == 2999i64
+        let ad = sum_splits_by_ad_key(mut db, "yaptocash", "ad_ig_01")?
+        assert ad.split_count == 2i64 && ad.gross_cents == 7998i64
+    }
+}
+
+test "strict cross-project tenant isolation across all payment tables" {
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let now: i64 = 1_750_002_000i64
+
+        // Same event_id, subscription_id, charge_id, refund_id, split_id in two different projects must remain isolated.
+        let ev_eddy = mk_event("eddy", "evt_shared", "checkout.session.completed", 1_750_000_100i64, "sub_shared")
+        let ev_scaly = mk_event("scaly", "evt_shared", "invoice.payment_failed", 1_750_000_100i64, "sub_shared")
+        let re = apply_webhook_event(mut db, ev_eddy, now)?
+        let rs = apply_webhook_event(mut db, ev_scaly, now)?
+        assert re.applied && re.state == "active"
+        assert rs.applied && rs.state == "past_due" && rs.dunning_enqueued
+
+        // Dunning in scaly is invisible to eddy.
+        assert poll_due_dunning(mut db, "eddy", now, 10i64)?.is_empty()
+        assert poll_due_dunning(mut db, "scaly", now, 10i64)?.len() == 1u64
+
+        // Refund in eddy does NOT block or appear in scaly.
+        let rf_eddy = RefundRequest {
+            project_id: "eddy", refund_id: "rf_shared", charge_id: "ch_shared",
+            gross_cents: 1000i64, refund_cents: 1000i64, approval_token: "Founder-Confirm-9472-apr_eddy", expected_approval_token: "Founder-Confirm-9472-apr_eddy", created_at: now,
+        }
+        let rf_scaly = RefundRequest {
+            project_id: "scaly", refund_id: "rf_shared", charge_id: "ch_shared",
+            gross_cents: 1000i64, refund_cents: 500i64, approval_token: "Founder-Confirm-9472-apr_scaly", expected_approval_token: "Founder-Confirm-9472-apr_scaly", created_at: now,
+        }
+        assert request_refund(mut db, rf_eddy)?.allowed
+        assert !has_refund_for_charge(mut db, "scaly", "ch_shared")?
+        assert request_refund(mut db, rf_scaly)?.allowed
+
+        // Splits & reconciliation strictly scoped by project_id.
+        let _ = record_affiliate_split(mut db, mk_split("eddy", "sp_shared", "ch_shared", 5000i64, 500i64, 200i64, 2000i64))?
+        let _ = record_affiliate_split(mut db, mk_split("scaly", "sp_shared", "ch_shared", 1000i64, 100i64, 50i64, 5000i64))?
+        let rec_eddy = reconcile_project_ledger(mut db, "eddy")?
+        let rec_scaly = reconcile_project_ledger(mut db, "scaly")?
+        assert rec_eddy.total_gross_cents == 5000i64 && rec_eddy.row_count == 1i64
+        assert rec_scaly.total_gross_cents == 1000i64 && rec_scaly.row_count == 1i64
+        assert count_project_events(mut db, "eddy")? == 1i64
+        assert count_project_events(mut db, "scaly")? == 1i64
+    }
+}
+
+test "perf benchmark webhook replay ledger reconciliation and sig verify" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pay-bench")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "bench.db")
+        let db = open_ledger_file(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        // Build 400 webhook events: 200 fresh, 100 exact duplicates, 100 stale out-of-order.
+        let events: Vec<WebhookEvent> = []
+        let i: i64 = 0i64
+        while i < 200i64 {
+            let sub = "sub_${i % 40i64}"
+            let etype = if (i % 5i64) == 0i64 { "checkout.session.completed" } else { "invoice.paid" }
+            events.push(mk_event("eddy", "evt_f_${i}", etype, 1_750_000_000i64 + i * 10i64, sub))
+            i += 1i64
+        }
+        let j: i64 = 0i64
+        while j < 100i64 {
+            events.push(mk_event("eddy", "evt_f_${j}", "invoice.paid", 1_750_000_000i64 + j * 10i64, "sub_${j % 40i64}"))
+            j += 1i64
+        }
+        let k: i64 = 0i64
+        while k < 100i64 {
+            events.push(mk_event("eddy", "evt_stale_${k}", "customer.subscription.deleted", 1_749_999_000i64 + k, "sub_${k % 40i64}"))
+            k += 1i64
+        }
+        let t_wh0 = std.sys.Clock.now()
+        let wh_out = apply_webhook_batch(mut db, events, 1_750_010_000i64)?
+        let wh_us = (std.sys.Clock.now() - t_wh0) / 1000u64
+        assert wh_out.len() == 400u64
+
+        // Build 400 affiliate splits (300 unique + 100 duplicate charges).
+        let splits: Vec<SplitInput> = []
+        let s: i64 = 0i64
+        while s < 300i64 {
+            let sp = mk_split("eddy", "sp_b_${s}", "ch_b_${s}", 2900i64 + (s % 17i64), 200i64, 114i64, 2500i64)
+            sp.affiliate_code = "aff_${s % 10i64}"
+            sp.ad_key = "ad_${s % 5i64}"
+            splits.push(sp)
+            s += 1i64
+        }
+        let d: i64 = 0i64
+        while d < 100i64 {
+            splits.push(mk_split("eddy", "sp_dup_${d}", "ch_b_${d}", 2900i64, 200i64, 114i64, 2500i64))
+            d += 1i64
+        }
+        let t_sp0 = std.sys.Clock.now()
+        let sp_sum = record_affiliate_splits_batch(mut db, splits)?
+        let sp_us = (std.sys.Clock.now() - t_sp0) / 1000u64
+        assert sp_sum.inserted == 300i64 && sp_sum.duplicates == 100i64
+
+        let t_rec0 = std.sys.Clock.now()
+        let r: i64 = 0i64
+        while r < 20i64 {
+            let rec = reconcile_project_ledger(mut db, "eddy")?
+            assert rec.balanced && rec.row_count == 300i64
+            let _ = sum_splits_by_affiliate(mut db, "eddy", "aff_3")?
+            let _ = sum_splits_by_ad_key(mut db, "eddy", "ad_2")?
+            r += 1i64
+        }
+        let rec_us = (std.sys.Clock.now() - t_rec0) / 1000u64
+
+        let secret = "whsec_bench_secret"
+        let payload = "{\"id\":\"evt_bench\",\"type\":\"invoice.paid\",\"data\":{\"subscription\":\"sub_1\"}}"
+        let now_s: i64 = 1_750_000_000i64
+        let hdr = sign_stripe_sig_header(payload, secret, now_s - 10i64)
+        let t_sig0 = std.sys.Clock.now()
+        let v: i64 = 0i64
+        while v < 2000i64 {
+            let res = verify_stripe_sig_header(payload, hdr, secret, now_s, DEFAULT_WEBHOOK_TOLERANCE_SECS)
+            assert res.ok
+            v += 1i64
+        }
+        let sig_us = (std.sys.Clock.now() - t_sig0) / 1000u64
+
+        let line = "BENCH webhook_batch_400_us=${wh_us} split_batch_400_us=${sp_us} reconcile_60q_us=${rec_us} sig_verify_2000_us=${sig_us}\n"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+    }
+}
+
+test "checkout security hardening rejects uppercase live key and spoofed localhost urls" {
+    let req = mk_checkout_req("eddy", "n_sec")
+    let upper_cfg = default_payment_config("eddy")
+    upper_cfg.api_key = "  SK_LIVE_uppercase_bypass  "
+    let r_upper = build_checkout_manifest(upper_cfg, req)
+    assert !r_upper.ok && r_upper.error_code == "LIVE_KEY_BLOCKED"
+
+    let cfg = default_payment_config("eddy")
+    let spoof = mk_checkout_req("eddy", "n_spoof")
+    spoof.success_url = "http://localhost.evil.example/steal"
+    let r_spoof = build_checkout_manifest(cfg, spoof)
+    assert !r_spoof.ok && r_spoof.error_code == "INVALID_URLS"
+
+    let local_ok = mk_checkout_req("eddy", "n_local")
+    local_ok.success_url = "http://localhost:3000/done"
+    local_ok.cancel_url = "http://127.0.0.1:3000/cancel"
+    assert build_checkout_manifest(cfg, local_ok).ok
+}
+
+test "webhook signature rotation accepts second v1 and rejects conflicting timestamps" {
+    let secret = "whsec_rotated_secret"
+    let payload = "{\"id\":\"evt_rot\",\"type\":\"invoice.paid\"}"
+    let now: i64 = 1_750_000_000i64
+    let good_mac = hmac_sha256_hex(secret, "${now}.${payload}")
+    let fake_mac = "0000000000000000000000000000000000000000000000000000000000000000"
+    let rotated_hdr = "t=${now},v1=${fake_mac},v1=${good_mac}"
+    let res = verify_stripe_sig_header(payload, rotated_hdr, secret, now + 5i64, DEFAULT_WEBHOOK_TOLERANCE_SECS)
+    assert res.ok && res.timestamp == now
+
+    // Conflicting duplicate t= values must be rejected fail-closed.
+    let conflict_hdr = "t=${now},t=${now - 10i64},v1=${good_mac}"
+    let bad = verify_stripe_sig_header(payload, conflict_hdr, secret, now, DEFAULT_WEBHOOK_TOLERANCE_SECS)
+    assert !bad.ok && bad.reason == "malformed_header"
+}
+
+test "dispute closed transitions won to cancel_scheduled and ignores warning_closed" {
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let now: i64 = 1_750_005_000i64
+
+        let ev_open = mk_event("eddy", "evt_d0", "checkout.session.completed", 1_750_000_100i64, "sub_d")
+        assert apply_webhook_event(mut db, ev_open, now)?.state == "active"
+
+        let ev_disp = mk_event("eddy", "evt_d1", "charge.dispute.created", 1_750_000_200i64, "sub_d")
+        let r_disp = apply_webhook_event(mut db, ev_disp, now)?
+        assert r_disp.applied && r_disp.state == "disputed" && !r_disp.has_access
+
+        // Inquiry closure (warning_closed) must NOT grant access or modify state.
+        let ev_warn = mk_event("eddy", "evt_d2", "charge.dispute.closed", 1_750_000_300i64, "sub_d")
+        ev_warn.dispute_status = "warning_closed"
+        let r_warn = apply_webhook_event(mut db, ev_warn, now)?
+        assert !r_warn.applied && r_warn.state == "disputed" && !r_warn.has_access
+
+        // Won dispute restores access as cancel_scheduled.
+        let ev_won = mk_event("eddy", "evt_d3", "charge.dispute.closed", 1_750_000_400i64, "sub_d")
+        ev_won.dispute_status = "won"
+        let r_won = apply_webhook_event(mut db, ev_won, now)?
+        assert r_won.applied && r_won.state == "cancel_scheduled" && r_won.has_access
+
+        // Subscription updated with cancel_at_period_end keeps access; canceled revokes it.
+        let ev_cancel = mk_event("eddy", "evt_d4", "customer.subscription.updated", 1_750_000_500i64, "sub_d")
+        ev_cancel.provider_status = "canceled"
+        let r_can = apply_webhook_event(mut db, ev_cancel, now)?
+        assert r_can.applied && r_can.state == "canceled" && !r_can.has_access
+    }
+}
+
+test "file ledger persists webhooks refunds and splits across WAL reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pay-wal")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "payments.db")
+        let now: i64 = 1_750_006_000i64
+
+        {
+            let db1 = open_ledger_file(db_path)?
+            defer bsqlite.Database.close(move db1)
+            let ev = mk_event("stucky", "evt_wal_1", "checkout.session.completed", 1_750_000_100i64, "sub_wal")
+            assert apply_webhook_event(mut db1, ev, now)?.applied
+            let sp = mk_split("stucky", "sp_wal_1", "ch_wal_1", 1900i64, 150i64, 85i64, 4000i64)
+            assert record_affiliate_split(mut db1, sp)?.ok
+            let rf = RefundRequest {
+                project_id: "stucky", refund_id: "rf_wal_1", charge_id: "ch_wal_1",
+                gross_cents: 1900i64, refund_cents: 500i64, approval_token: "Founder-Confirm-9472-apr_wal", expected_approval_token: "Founder-Confirm-9472-apr_wal", created_at: now,
+            }
+            assert request_refund(mut db1, rf)?.allowed
+        }
+
+        // Reopen and verify full durability + duplicate guards still hold.
+        let db2 = open_ledger_file(db_path)?
+        defer bsqlite.Database.close(move db2)
+        assert get_entitlement_access(mut db2, "stucky", "sub_wal")?
+        assert count_project_events(mut db2, "stucky")? == 1i64
+        assert has_refund_for_charge(mut db2, "stucky", "ch_wal_1")?
+        let dup_rf = request_refund(mut db2, RefundRequest {
+            project_id: "stucky", refund_id: "rf_wal_2", charge_id: "ch_wal_1",
+            gross_cents: 1900i64, refund_cents: 100i64, approval_token: "Founder-Confirm-9472-apr_wal", expected_approval_token: "Founder-Confirm-9472-apr_wal", created_at: now + 5i64,
+        })?
+        assert !dup_rf.allowed && dup_rf.error_code == "DUPLICATE_REFUND_BLOCKED"
+        let rec = reconcile_project_ledger(mut db2, "stucky")?
+        assert rec.balanced && rec.row_count == 1i64 && rec.total_gross_cents == 1900i64
+    }
+}
+
+test "hardening: split deductions, dunning timestamps, and refund gross bounds resist i64 overflow" {
+    let max_i64 = 9_223_372_036_854_775_807i64
+    let ovf_split = compute_affiliate_split(mk_split("yaptocash", "sp_ovf", "ch_ovf", 1000i64, max_i64, 1i64, 2000i64))
+    assert !ovf_split.ok && ovf_split.error_code == "DEDUCTIONS_EXCEED_GROSS"
+
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let bad_dun = enqueue_dunning_schedule(mut db, "eddy", "sub_1", "c_1", "ev_1", max_i64 - 10i64, 1000i64)?
+        assert bad_dun.is_empty()
+        let huge_rf = request_refund(mut db, RefundRequest {
+            project_id: "eddy", refund_id: "rf_big", charge_id: "ch_big",
+            gross_cents: max_i64, refund_cents: 100i64, approval_token: "Founder-Confirm-9472-apr_ok", expected_approval_token: "Founder-Confirm-9472-apr_ok", created_at: 1000i64,
+        })?
+        assert !huge_rf.allowed && huge_rf.error_code == "INVALID_AMOUNT"
+    }
+}
+
+test "attack: checkout blocks userinfo and backslash authority smuggling in redirect URLs" {
+    let cfg = default_payment_config("eddy")
+    let req_at = CheckoutRequest {
+        project_id: "eddy",
+        customer_ref: "usr_1",
+        plan_code: "pro",
+        amount_cents: 1900i64,
+        success_url: "https://app.getzeny.com@evil.example/steal",
+        cancel_url: "https://app.getzeny.com/cancel",
+    }
+    let m1 = build_checkout_manifest(cfg, req_at)
+    assert !m1.ok && m1.error_code == "INVALID_URLS"
+
+    let req_bs = CheckoutRequest {
+        project_id: "eddy",
+        customer_ref: "usr_1",
+        plan_code: "pro",
+        amount_cents: 1900i64,
+        success_url: "https://app.getzeny.com\\@evil.example/steal",
+        cancel_url: "https://app.getzeny.com/cancel",
+    }
+    let m2 = build_checkout_manifest(cfg, req_bs)
+    assert !m2.ok && m2.error_code == "INVALID_URLS"
+
+    // Loopback URLs must also reject userinfo smuggling and non-digit / out-of-range ports.
+    let bad_loopbacks: Vec<str> = [
+        "http://localhost:80@evil.example/steal",
+        "http://127.0.0.1:secret@evil.example/steal",
+        "http://localhost:evil/steal",
+        "http://localhost:/steal",
+        "http://localhost:0/steal",
+        "http://localhost:70000/steal",
+        "http://127.0.0.1:99999/steal",
+    ]
+    for bad in bad_loopbacks {
+        let r = mk_checkout_req("eddy", "n_lb")
+        r.success_url = bad.clone()
+        let m = build_checkout_manifest(cfg, r)
+        assert !m.ok && m.error_code == "INVALID_URLS"
+    }
+}
+
+test "attack: checkout enforces money_gated and test-mode key prefix allowlist" {
+    let req = mk_checkout_req("eddy", "n_gate")
+    let ungated = default_payment_config("eddy")
+    ungated.money_gated = false
+    let r_ungated = build_checkout_manifest(ungated, req)
+    assert !r_ungated.ok && r_ungated.error_code == "MONEY_GATE_REQUIRED"
+
+    let unknown_key_cfg = default_payment_config("eddy")
+    unknown_key_cfg.api_key = "sk_prod_unknown_prefix_123"
+    let r_unk = build_checkout_manifest(unknown_key_cfg, req)
+    assert !r_unk.ok && r_unk.error_code == "TEST_KEY_REQUIRED"
+
+    let rk_test_cfg = default_payment_config("eddy")
+    rk_test_cfg.api_key = "${"rk_test_"}allowed_key_123"
+    assert build_checkout_manifest(rk_test_cfg, req).ok
+}
+
+test "attack: terminal subscription states refunded disputed canceled cannot be resurrected" {
+    provide { std.sys.Host } {
+        let db = open_ledger_memory()?
+        defer bsqlite.Database.close(move db)
+        let now: i64 = 1_750_010_000i64
+
+        // 1. Refunded stays refunded against same-second and later resurrection events.
+        assert apply_webhook_event(mut db, mk_event("eddy", "ev_r0", "checkout.session.completed", 1_750_001_000i64, "sub_ref"), now)?.state == "active"
+        assert apply_webhook_event(mut db, mk_event("eddy", "ev_r1", "charge.refunded", 1_750_001_100i64, "sub_ref"), now)?.state == "refunded"
+        let r_same = apply_webhook_event(mut db, mk_event("eddy", "ev_r2", "invoice.paid", 1_750_001_100i64, "sub_ref"), now)?
+        assert !r_same.applied && r_same.state == "refunded" && !r_same.has_access
+        let r_late_ck = apply_webhook_event(mut db, mk_event("eddy", "ev_r3", "checkout.session.completed", 1_750_001_200i64, "sub_ref"), now)?
+        assert !r_late_ck.applied && r_late_ck.state == "refunded" && !r_late_ck.has_access
+        let ev_r_upd = mk_event("eddy", "ev_r4", "customer.subscription.updated", 1_750_001_300i64, "sub_ref")
+        ev_r_upd.provider_status = "active"
+        let r_upd = apply_webhook_event(mut db, ev_r_upd, now)?
+        assert !r_upd.applied && r_upd.state == "refunded" && !r_upd.has_access
+        let ev_r_won = mk_event("eddy", "ev_r5", "charge.dispute.closed", 1_750_001_400i64, "sub_ref")
+        ev_r_won.dispute_status = "won"
+        let r_won = apply_webhook_event(mut db, ev_r_won, now)?
+        assert !r_won.applied && r_won.state == "refunded" && !r_won.has_access
+
+        // 2. Canceled stays canceled against same-second and later resurrection events.
+        assert apply_webhook_event(mut db, mk_event("eddy", "ev_c0", "checkout.session.completed", 1_750_002_000i64, "sub_can"), now)?.state == "active"
+        assert apply_webhook_event(mut db, mk_event("eddy", "ev_c1", "customer.subscription.deleted", 1_750_002_100i64, "sub_can"), now)?.state == "canceled"
+        let c_paid = apply_webhook_event(mut db, mk_event("eddy", "ev_c2", "invoice.paid", 1_750_002_100i64, "sub_can"), now)?
+        assert !c_paid.applied && c_paid.state == "canceled" && !c_paid.has_access
+        let ev_c_won = mk_event("eddy", "ev_c3", "charge.dispute.closed", 1_750_002_200i64, "sub_can")
+        ev_c_won.dispute_status = "won"
+        let c_won = apply_webhook_event(mut db, ev_c_won, now)?
+        assert !c_won.applied && c_won.state == "canceled" && !c_won.has_access
+
+        // 3. Disputed cannot be resurrected by invoice.paid / subscription.updated, only by dispute.closed won.
+        assert apply_webhook_event(mut db, mk_event("eddy", "ev_d0", "checkout.session.completed", 1_750_003_000i64, "sub_dsp"), now)?.state == "active"
+        assert apply_webhook_event(mut db, mk_event("eddy", "ev_d1", "charge.dispute.created", 1_750_003_100i64, "sub_dsp"), now)?.state == "disputed"
+        let d_paid = apply_webhook_event(mut db, mk_event("eddy", "ev_d2", "invoice.paid", 1_750_003_100i64, "sub_dsp"), now)?
+        assert !d_paid.applied && d_paid.state == "disputed" && !d_paid.has_access
+        let ev_d_upd = mk_event("eddy", "ev_d3", "customer.subscription.updated", 1_750_003_200i64, "sub_dsp")
+        ev_d_upd.provider_status = "active"
+        let d_upd = apply_webhook_event(mut db, ev_d_upd, now)?
+        assert !d_upd.applied && d_upd.state == "disputed" && !d_upd.has_access
+        assert !get_entitlement_access(mut db, "eddy", "sub_dsp")?
+    }
+}
+
+test "parity: open_ledger_memory uses bloodkit.sqlite hardening and isolates concurrent handles" {
+    provide { std.sys.Host } {
+        let db1 = open_ledger_memory()?
+        defer bsqlite.Database.close(move db1)
+        let db2 = open_ledger_memory()?
+        defer bsqlite.Database.close(move db2)
+
+        let fk1 = db1.query("PRAGMA foreign_keys")?
+        assert bloodkit.sqlite.row_i64(fk1.rows[0u64], 0u64) == 1i64
+        let bt1 = db1.query("PRAGMA busy_timeout")?
+        assert bloodkit.sqlite.row_i64(bt1.rows[0u64], 0u64) == bloodkit.sqlite.DEFAULT_BUSY_TIMEOUT_MS
+        let fk2 = db2.query("PRAGMA foreign_keys")?
+        assert bloodkit.sqlite.row_i64(fk2.rows[0u64], 0u64) == 1i64
+
+        let tbls = db1.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'pay_%'")?
+        assert bloodkit.sqlite.row_i64(tbls.rows[0u64], 0u64) == 10i64
+
+        let now: i64 = 1_750_010_000i64
+        assert apply_webhook_event(mut db1, mk_event("eddy", "ev_iso", "checkout.session.completed", 1_750_001_000i64, "sub_iso"), now)?.state == "active"
+        assert get_entitlement_access(mut db1, "eddy", "sub_iso")?
+        assert !get_entitlement_access(mut db2, "eddy", "sub_iso")?
+
+        // Idempotent re-init preserves rows, and partial-schema drop is repaired automatically.
+        init_payments_schema(mut db1)?
+        let _ = db1.exec("DROP INDEX idx_pay_dunning_cases_acct")?
+        init_payments_schema(mut db1)?
+        let idx = db1.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_pay_dunning_cases_acct'")?
+        assert bloodkit.sqlite.row_i64(idx.rows[0u64], 0u64) == 1i64
+    }
+}

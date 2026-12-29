@@ -1,0 +1,112 @@
+namespace getzeny.support
+
+/// Returns the canonical package name.
+pub fn package_name() -> str {
+    "getzeny.support"
+}
+
+/// Validation failure variants for `SupportTicket`.
+@derive(Copy, Eq, Show)
+pub enum TicketError {
+    EmptyId,
+    EmptyProjectId,
+    InvalidCategory,
+    InvalidSeverity,
+    EmptySummary,
+    SummaryTooLong,
+    InvalidTimestamp,
+}
+
+/// Customer support ticket routed into `freewill` MCP ingestion.
+pub struct SupportTicket {
+    pub id: str,
+    pub project_id: str,
+    pub category: str,
+    pub severity: str,
+    pub summary: str,
+    pub created_ms: u64,
+}
+
+/// Returns true if `category` is an accepted support ticket category.
+pub fn is_valid_category(category: str) -> bool {
+    category == "bug"
+        || category == "billing"
+        || category == "feature"
+        || category == "account"
+        || category == "other"
+}
+
+/// Returns true if `severity` is an accepted support ticket severity.
+pub fn is_valid_severity(severity: str) -> bool {
+    severity == "low"
+        || severity == "normal"
+        || severity == "high"
+        || severity == "urgent"
+}
+
+/// Returns true when the category touches payments/billing (Four-Stops Money Lock).
+pub fn is_money_gated_category(category: str) -> bool {
+    category == "billing"
+}
+
+/// Validates a `SupportTicket` before routing or MCP serialization.
+pub fn validate_ticket(t: SupportTicket) fails { TicketError } {
+    if t.id.trim().is_empty() {
+        fail .EmptyId
+    }
+    if t.project_id.trim().is_empty() {
+        fail .EmptyProjectId
+    }
+    if !is_valid_category(t.category) {
+        fail .InvalidCategory
+    }
+    if !is_valid_severity(t.severity) {
+        fail .InvalidSeverity
+    }
+    if t.summary.trim().is_empty() {
+        fail .EmptySummary
+    }
+    if t.summary.len() > 2000u64 {
+        fail .SummaryTooLong
+    }
+    if t.created_ms == 0u64 {
+        fail .InvalidTimestamp
+    }
+}
+
+priv fn push_redacted_arg(mut out: std.bytes.Bytes, key: str, value: str, comma: bool) {
+    if comma {
+        out.push_byte(44u8)
+    }
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\":\"")
+    let clean = getzeny.otel.redact_sensitive(value)
+    getzeny.otel.push_json_escaped(mut out, clean)
+    out.push_byte(34u8)
+}
+
+/// Validates, redacts secrets/PII, and serializes a `SupportTicket` as a JSON-RPC 2.0
+/// MCP `tools/call` payload targeting `freewill.support.ingest`.
+pub fn ticket_to_freewill_mcp_json(t: SupportTicket) -> str fails { TicketError } {
+    validate_ticket(t)?
+    let money_gated = is_money_gated_category(t.category)
+    let out = std.bytes.Bytes.with_capacity(320u64 + t.summary.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":\"")
+    let safe_id = getzeny.otel.redact_sensitive(t.id)
+    getzeny.otel.push_json_escaped(mut out, safe_id)
+    out.push_str("\",\"method\":\"tools/call\",\"params\":{\"name\":\"freewill.support.ingest\",\"arguments\":{")
+    push_redacted_arg(mut out, "id", t.id, false)
+    push_redacted_arg(mut out, "project_id", t.project_id, true)
+    push_redacted_arg(mut out, "category", t.category, true)
+    push_redacted_arg(mut out, "severity", t.severity, true)
+    push_redacted_arg(mut out, "summary", t.summary, true)
+    out.push_str(",\"created_ms\":")
+    out.push_u64(t.created_ms)
+    out.push_str(",\"money_gated\":")
+    out.push_str(if money_gated { "true" } else { "false" })
+    out.push_str(",\"auto_heal_allowed\":")
+    out.push_str(if money_gated { "false" } else { "true" })
+    out.push_str("}}}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}

@@ -1,0 +1,81 @@
+namespace getzeny.jobs
+
+// ---------------------------------------------------------------------------
+// Durable SQLite WAL Queue Bridge (backed by bloodkit.queue)
+// ---------------------------------------------------------------------------
+
+/// Initializes the durable `bk_jobs` SQLite WAL queue schema idempotently.
+pub fn init_durable_queue(mut db: bsqlite.Database) -> Result<bool, str> needs { std.sys.Fs } {
+    bloodkit.queue.init_queue(mut db)
+}
+
+/// Atomically enqueues a durable job with optional idempotency-key deduplication.
+pub fn enqueue_durable(
+    mut db: bsqlite.Database,
+    spec: bloodkit.queue.JobSpec,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    bloodkit.queue.enqueue(mut db, spec, now_ms)
+}
+
+/// Atomically leases the highest-priority runnable job (or expired lease with retries left).
+pub fn lease_durable(
+    mut db: bsqlite.Database,
+    queue: str,
+    worker_id: str,
+    lease_ms: i64,
+    now_ms: i64,
+) -> Result<Option<bloodkit.queue.JobRecord>, str> needs { std.sys.Fs } {
+    bloodkit.queue.lease_next(mut db, queue, worker_id, lease_ms, now_ms)
+}
+
+/// Extends an active durable lease fenced by `worker_id`.
+pub fn heartbeat_durable(
+    mut db: bsqlite.Database,
+    job_id: str,
+    worker_id: str,
+    extend_ms: i64,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    bloodkit.queue.heartbeat(mut db, job_id, worker_id, extend_ms, now_ms)
+}
+
+/// Marks a leased durable job `'done'`, fenced by `worker_id` so stale workers cannot ack.
+pub fn ack_durable(
+    mut db: bsqlite.Database,
+    job_id: str,
+    worker_id: str,
+    result_json: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    bloodkit.queue.ack_done(mut db, job_id, worker_id, result_json, now_ms)
+}
+
+/// Records a fenced worker failure: requeues with exponential backoff or dead-letters at max_attempts.
+pub fn fail_durable(
+    mut db: bsqlite.Database,
+    job_id: str,
+    worker_id: str,
+    error_msg: str,
+    base_backoff_ms: i64,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    bloodkit.queue.fail_job(mut db, job_id, worker_id, error_msg, base_backoff_ms, now_ms)
+}
+
+/// Reclaims expired leases in `queue` for crash recovery (requeues or dead-letters).
+pub fn reclaim_durable_expired(
+    mut db: bsqlite.Database,
+    queue: str,
+    now_ms: i64,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    bloodkit.queue.reclaim_expired(mut db, queue, now_ms)
+}
+
+/// Returns per-status durable queue counts (`queued`, `leased`, `done`, `dead`, `total`).
+pub fn durable_queue_stats(
+    mut db: bsqlite.Database,
+    queue: str,
+) -> Result<bloodkit.queue.QueueStats, str> needs { std.sys.Fs } {
+    bloodkit.queue.queue_stats(mut db, queue)
+}

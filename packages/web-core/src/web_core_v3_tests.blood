@@ -1,0 +1,290 @@
+namespace getzeny.web_core
+
+// web-core v3 proofs: short writes resume, binary bodies survive, per-route body caps, keep-alive,
+// live SSE streams, file streaming with ranges, and the path router.
+
+priv fn v3_recv_all(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 65_536u64)?
+        if n == 0u64 { break }
+    }
+    buf
+}
+
+priv fn v3_text(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+priv fn v3_pattern_bytes(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n { out.push_byte(((i * 7u64 + 3u64) % 251u64).to_u8()) }
+    out
+}
+
+priv fn v3_header_end(b: std.bytes.Bytes) -> u64 {
+    let v = b.view_of()
+    for i in 0u64..(v.len() - 3u64) {
+        if v[i] == 13u8 && v[i + 1u64] == 10u8 && v[i + 2u64] == 13u8 && v[i + 3u64] == 10u8 { return i + 4u64 }
+    }
+    0u64
+}
+
+priv fn v3_body_matches(got: std.bytes.Bytes, start: u64, want: std.bytes.Bytes, want_from: u64, len: u64) -> bool {
+    if got.len() != start + len { return false }
+    let g = got.view_of()
+    let w = want.view_of()
+    for i in 0u64..len {
+        if g[start + i] != w[want_from + i] { return false }
+    }
+    true
+}
+
+test "router picks the most specific route, captures params, HEAD falls back to GET, 405 lists Allow" {
+    let routes: Vec<Route> = [
+        route("GET", "/api/jobs/{id}", "job_show"),
+        route("GET", "/api/jobs/latest", "job_latest"),
+        route("POST", "/api/jobs", "job_create"),
+        route("GET", "/files/*", "files"),
+        route("DELETE", "/api/jobs/{id}", "job_delete"),
+    ]
+    let a = match_route(routes.view_of(), "GET", "/api/jobs/latest")
+    assert a.id == "job_latest"
+    let b = match_route(routes.view_of(), "GET", "/api/jobs/j%2042")
+    assert b.id == "job_show"
+    assert route_param(b, "id") == "j 42"
+    let h = match_route(routes.view_of(), "HEAD", "/api/jobs/7")
+    assert h.id == "job_show"
+    let f = match_route(routes.view_of(), "GET", "/files/a/b/c.png")
+    assert f.id == "files"
+    assert route_param(f, "*") == "a/b/c.png"
+    let wrong = match_route(routes.view_of(), "PUT", "/api/jobs/7")
+    assert wrong.id == ""
+    assert wrong.allow == "GET, DELETE"
+    let miss = route_miss_response(wrong)
+    assert miss.status == 405u16
+    assert miss.extra_headers == "Allow: GET, DELETE\r\n"
+    let none = match_route(routes.view_of(), "GET", "/nope")
+    assert none.id == ""
+    assert route_miss_response(none).status == 404u16
+    assert match_route(routes.view_of(), "GET", "/api/jobs/7/extra").id == ""
+}
+
+test "response headers announce keep-alive, streamed SSE and file lengths" {
+    let ka = json_response(200u16, "{}")
+    ka.keep_alive = true
+    let wire = encode_http_headers(ka)
+    assert wire.contains("Connection: keep-alive\r\nKeep-Alive: timeout=10\r\n\r\n")
+    assert encode_http_headers(json_response(200u16, "{}")).ends_with("Connection: close\r\n\r\n")
+    let sse = encode_http_headers(sse_stream_response("job-1", 4u64))
+    assert sse.contains("X-Accel-Buffering: no\r\nConnection: keep-alive\r\n")
+    assert !sse.contains("Content-Length")
+    let file = HttpResponse { body_file: "/tmp/x", body_file_len: 1234u64 }
+    assert encode_http_headers(file).contains("Content-Length: 1234\r\n")
+    assert wants_keep_alive("HTTP/1.1", "")
+    assert !wants_keep_alive("HTTP/1.1", "Close")
+    assert wants_keep_alive("HTTP/1.0", "Keep-Alive")
+    assert !wants_keep_alive("HTTP/1.0", "")
+    let caps: Vec<RouteBodyCap> = [RouteBodyCap { prefix: "/up", max_bytes: 9u64 }, RouteBodyCap { prefix: "/upload/big", max_bytes: 99u64 }]
+    assert body_cap_for_path(caps.view_of(), "/upload/big/x", 5u64) == 99u64
+    assert body_cap_for_path(caps.view_of(), "/upx", 5u64) == 9u64
+    let no_caps: Vec<RouteBodyCap> = []
+    assert body_cap_for_path(no_caps.view_of(), "/x", 5u64) == 5u64
+    assert body_limit_message(8_388_608u64) == "Request body exceeds 8 MB limit"
+}
+
+test "flush_step resumes short writes: a 24 MB body arrives complete and in order" {
+    provide { std.sys.Host } {
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: bound.1 }, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let _nb = std.sys.Net.set_nonblocking(server, true)?
+
+        let total = 24u64 * 1_048_576u64
+        let body = v3_pattern_bytes(total)
+        let ob = out_for_response(HttpResponse { content_type: "application/octet-stream", body_bytes: body.clone().into_vec() }, false)
+        let got = std.bytes.Bytes.with_capacity(total + 1024u64)
+        let saw_pending = false
+        let rounds = 0u64
+        loop {
+            let st = flush_step(server, mut ob)
+            assert !(st is .Failed)
+            if st is .Done { break }
+            saw_pending = true
+            let _n = std.sys.Net.recv_upto(client, mut got, 1_048_576u64)?
+            rounds += 1u64
+            assert rounds < 100_000u64
+        }
+        assert saw_pending
+        std.sys.Net.shutdown_write(server)?
+        loop {
+            let n = std.sys.Net.recv_upto(client, mut got, 1_048_576u64)?
+            if n == 0u64 { break }
+        }
+        let start = v3_header_end(got)
+        assert start > 0u64
+        assert v3_text(got).starts_with("HTTP/1.1 200 OK\r\n")
+        assert v3_body_matches(got, start, body, 0u64, total)
+    }
+}
+
+test "file_response streams a multi-chunk file and honors byte ranges" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-file")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(root, "blob.bin")
+        let total = 300_000u64
+        let data = v3_pattern_bytes(total)
+        let wf = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        let wrote = try { std.sys.Fs.write_all(wf, data.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move wf)?
+        assert wrote
+
+        assert file_response(std.path.join(root, "missing.bin"), "image/png", "").status == 404u16
+        let full = file_response(path, "image/png", "")
+        assert full.status == 200u16
+        assert full.body_file_len == total
+        let part = file_response(path, "image/png", "bytes=100000-170000")
+        assert part.status == 206u16
+        assert part.extra_headers.contains("Content-Range: bytes 100000-170000/300000\r\n")
+        assert file_response(path, "image/png", "bytes=999999-").status == 416u16
+
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: bound.1 }, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let _nb = std.sys.Net.set_nonblocking(server, true)?
+        let ob = out_for_response(part, false)
+        let got = std.bytes.Bytes.with_capacity(80_000u64)
+        loop {
+            let st = flush_step(server, mut ob)
+            assert !(st is .Failed)
+            if st is .Done { break }
+            let _n = std.sys.Net.recv_upto(client, mut got, 65_536u64)?
+        }
+        std.sys.Net.shutdown_write(server)?
+        loop {
+            let n = std.sys.Net.recv_upto(client, mut got, 65_536u64)?
+            if n == 0u64 { break }
+        }
+        let start = v3_header_end(got)
+        assert v3_text(got).starts_with("HTTP/1.1 206 Partial Content\r\n")
+        assert v3_body_matches(got, start, data, 100_000u64, 70_001u64)
+    }
+}
+
+priv fn v3_handler(mut _db: bsqlite.Database, req: HttpRequest, client_raw: i32) -> HttpResponse needs { std.sys.Net } {
+    if req.path == "/echo-bytes" {
+        let sum = 0u64
+        for b in req.body_bytes { sum += b.to_u64() }
+        return json_response(200u16, "{\"len\":${req.body_bytes.len()},\"sum\":${sum}}")
+    }
+    if req.path == "/one" {
+        // Send the second request only now, after the server read the first one: real keep-alive.
+        let fd = std.os.from_raw(client_raw)
+        try { std.sys.Net.send(fd, std.bytes.of_str("GET /two HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())? } catch { std.sys.IoError { .. } => () }
+        let _r = std.os.into_raw(move fd)
+        return json_response(200u16, "{\"n\":1}")
+    }
+    if req.path == "/two" { return json_response(200u16, "{\"n\":2}") }
+    if req.path == "/events" { return sse_stream_response("job-7", 0u64) }
+    json_response(200u16, "{\"len\":${req.body.len()}}")
+}
+
+priv fn v3_pull(s: SseStream) -> SseTick {
+    if s.key != "job-7" || s.cursor >= 3u64 { return sse_tick_done() }
+    SseTick { frames: format_sse_frame("progress", "{\"step\":${s.cursor}}"), cursor: s.cursor + 1u64, done: s.cursor + 1u64 >= 3u64 }
+}
+
+test "polled server: binary bodies, per-route caps, keep-alive reuse and live SSE stream" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-v3")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "v3.db"))?
+        defer bsqlite.Database.close(move db)
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        // 1. Binary body with invalid UTF-8 (0xFF, 0x80, NUL) must arrive byte-exact.
+        let bin = std.bytes.Bytes.with_capacity(64u64)
+        bin.push_bytes("POST /echo-bytes HTTP/1.1\r\nHost: t\r\nContent-Length: 6\r\n\r\n")
+        for b in [255u8, 128u8, 0u8, 192u8, 65u8, 254u8] { bin.push_byte(b) }
+        let c_bin = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_bin)
+        std.sys.Net.send(c_bin, bin.view_of())?
+        std.sys.Net.shutdown_write(c_bin)?
+
+        // 2. Per-route cap: /upload allows 16 bytes, everything else 8.
+        let c_up = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_up)
+        std.sys.Net.send(c_up, std.bytes.of_str("POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: 12\r\n\r\nhello world!").view_of())?
+        std.sys.Net.shutdown_write(c_up)?
+        let c_big = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_big)
+        std.sys.Net.send(c_big, std.bytes.of_str("POST /other HTTP/1.1\r\nHost: t\r\nContent-Length: 12\r\n\r\nhello world!").view_of())?
+        std.sys.Net.shutdown_write(c_big)?
+
+        // 3. Keep-alive: /one then /two on the same socket.
+        let c_ka = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_ka)
+        std.sys.Net.send(c_ka, std.bytes.of_str("GET /one HTTP/1.1\r\nHost: t\r\n\r\n").view_of())?
+        let ka_raw = c_ka.borrow().raw_fd()
+
+        // 4. Live SSE stream fed by the pull tick.
+        let c_sse = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_sse)
+        std.sys.Net.send(c_sse, std.bytes.of_str("GET /events HTTP/1.1\r\nHost: t\r\n\r\n").view_of())?
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 2_000i64,
+            idle_max_ms: 2_000i64,
+            max_requests: 6u64,
+            max_body_bytes: 8u64,
+            body_caps: [RouteBodyCap { prefix: "/upload", max_bytes: 16u64 }],
+            sse_tick_ms: 10i64,
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_streaming_db(listener, mut db, cfg, { mut hdb, req => v3_handler(mut hdb, req, ka_raw) }, { _hdb, s => v3_pull(s) })
+        }
+        assert served == .Ok(6u64)
+
+        let bin_resp = v3_text(v3_recv_all(c_bin)?)
+        assert bin_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert bin_resp.contains("{\"len\":6,\"sum\":${255u64 + 128u64 + 0u64 + 192u64 + 65u64 + 254u64}}")
+
+        let up_resp = v3_text(v3_recv_all(c_up)?)
+        assert up_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert up_resp.contains("{\"len\":12}")
+        let big_resp = v3_text(v3_recv_all(c_big)?)
+        assert big_resp.starts_with("HTTP/1.1 413 ")
+        assert big_resp.contains("Request body exceeds 8 byte limit")
+
+        let ka_resp = v3_text(v3_recv_all(c_ka)?)
+        assert ka_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert ka_resp.contains("Connection: keep-alive\r\n")
+        assert ka_resp.contains("{\"n\":1}HTTP/1.1 200 OK\r\n")
+        assert ka_resp.ends_with("{\"n\":2}")
+
+        let sse_resp = v3_text(v3_recv_all(c_sse)?)
+        assert sse_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert sse_resp.contains("text/event-stream")
+        assert sse_resp.contains("retry: 3000\n\n")
+        assert sse_resp.contains("event: progress\ndata: {\"step\":0}\n\n")
+        assert sse_resp.contains("event: progress\ndata: {\"step\":1}\n\n")
+        assert sse_resp.contains("event: progress\ndata: {\"step\":2}\n\n")
+        assert !sse_resp.contains("{\"step\":3}")
+    }
+}

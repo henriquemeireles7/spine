@@ -1,0 +1,103 @@
+/// Pure (`caps: []`) runtime auth gate compiled from the contract.
+/// The contract is the only place that says who may call a route; surfaces ask this
+/// module instead of re-deciding per handler, so a forgotten check cannot fail open.
+namespace getzeny.contract
+
+/// Rank for a role name outside the known set: never satisfied, never satisfies.
+pub const UNKNOWN_ROLE_RANK: u64 = 99u64
+
+/// One compiled route: `method` is upper-case, `action` is the contract action name
+/// (or `"custom"` for a contract custom route, which is always public).
+@derive(Eq, Show)
+pub struct RouteGate {
+    pub method: str
+    pub path: str
+    pub action: str
+    pub auth_role: str
+}
+
+/// Outcome of asking the gate about one request.
+@derive(Eq, Show)
+pub enum GateDecision {
+    /// Route is declared and the caller's role is enough.
+    Allow,
+    /// Route is declared, needs a signed-in caller, and the caller is anonymous.
+    Unauthenticated,
+    /// Route is declared and the caller is signed in but below the required role.
+    Forbidden,
+    /// Route is not declared in the contract at all.
+    Undeclared,
+}
+
+/// Known contract roles, lowest to highest. `public` means anonymous.
+pub fn is_known_contract_role(role: str) -> bool {
+    contract_role_rank(role) != UNKNOWN_ROLE_RANK
+}
+
+pub fn contract_role_rank(role: str) -> u64 {
+    if role == "public" { return 0u64 }
+    if role == "member" { return 1u64 }
+    if role == "agent" || role == "service" { return 2u64 }
+    if role == "admin" { return 3u64 }
+    if role == "owner" { return 4u64 }
+    UNKNOWN_ROLE_RANK
+}
+
+/// Fail-closed role check: unknown required or actual roles never pass.
+pub fn contract_role_allows(required: str, actual: str) -> bool {
+    if required == "public" { return true }
+    let need = contract_role_rank(required)
+    let have = contract_role_rank(actual)
+    if need == UNKNOWN_ROLE_RANK || have == UNKNOWN_ROLE_RANK { return false }
+    have >= need
+}
+
+priv fn split_custom_route(raw: str) -> (str, str) {
+    let clean = raw.trim()
+    let bytes: [u8] = clean
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n && bytes[i] != 32u8 {
+        i += 1u64
+    }
+    if i >= n { return ("GET", clean) }
+    (ascii_upper(clean[0u64..i].trim()), clean[i + 1u64..n].trim())
+}
+
+/// Compiles every contract action and custom route into a flat gate table.
+/// Build it once at boot; `find_route_gate` is a short linear scan.
+pub fn compile_route_gates(spec: ContractSpec) -> Vec<RouteGate> {
+    let out = Vec.with_capacity<RouteGate>(spec.actions.len() + spec.custom_routes.len())
+    for a in spec.actions {
+        out.push(RouteGate {
+            method: ascii_upper(a.method.trim()),
+            path: a.path.trim(),
+            action: a.name.clone(),
+            auth_role: a.auth_role.trim(),
+        })
+    }
+    for cr in spec.custom_routes {
+        let parsed = split_custom_route(cr)
+        out.push(RouteGate { method: parsed.0, path: parsed.1, action: "custom", auth_role: "public" })
+    }
+    out
+}
+
+/// Looks up the gate for a request. `HEAD` resolves to the `GET` route.
+pub fn find_route_gate(gates: [RouteGate], method: str, path: str) -> Option<RouteGate> {
+    let m = if method == "HEAD" { "GET" } else { method }
+    for g in gates {
+        if g.path == path && g.method == m { return .Some(g.clone()) }
+    }
+    .None
+}
+
+/// Decides one request. `caller_role` is `"public"` for an anonymous caller.
+pub fn decide_route(gates: [RouteGate], method: str, path: str, caller_role: str) -> GateDecision {
+    let gate = match find_route_gate(gates, method, path) {
+        .Some(g) => g
+        .None => return .Undeclared
+    }
+    if contract_role_allows(gate.auth_role, caller_role) { return .Allow }
+    if caller_role == "public" { .Unauthenticated } else { .Forbidden }
+}

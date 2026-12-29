@@ -1,0 +1,243 @@
+/// Pure (`caps: []`) Spine Contract-First Codegen orchestrator:
+/// deterministic 8-target generation, FNV-1a 64-bit content hashing, and fail-closed drift detection.
+namespace getzeny.contract
+
+priv const FNV64_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
+priv const FNV64_PRIME: u64 = 0x00000100000001b3u64
+
+/// Single deterministically generated contract artifact and its 64-bit FNV-1a hex digest.
+@derive(Eq, Show)
+pub struct GeneratedFile {
+    pub path: str
+    pub content: str
+    pub fnv64_hex: str
+}
+
+/// Classification of a generated-artifact drift failure.
+@derive(Copy, Eq, Show)
+pub enum DriftKind {
+    Missing,
+    Stale,
+    HandEdited,
+    Unexpected,
+    InvalidContract,
+}
+
+/// Structured `violation / why / fix` diagnostic for one drifted artifact.
+@derive(Eq, Show)
+pub struct DriftDiagnostic {
+    pub path: str
+    pub kind: DriftKind
+    pub expected_fnv64: str
+    pub actual_fnv64: str
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+/// Result of `check_drift`, passing only when all 8 artifacts match byte-for-byte with zero extras.
+@derive(Eq, Show)
+pub struct DriftReport {
+    pub ok: bool
+    pub checked_count: u64
+    pub drift_count: u64
+    pub diagnostics: Vec<DriftDiagnostic>
+}
+
+/// Computes the deterministic 16-character lowercase hex FNV-1a 64-bit hash of `content`.
+pub fn fnv64_hex(content: str) -> str {
+    let raw: [u8] = content
+    let h: u64 = FNV64_OFFSET_BASIS
+    for b in raw {
+        h = (h ^ b.to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    let shift: u64 = 60u64
+    let step: u64 = 0u64
+    while step < 16u64 {
+        let nibble = ((h >> shift) & 15u64).to_u8()
+        buf[step] = hex_nibble_lower(nibble)
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+        step += 1u64
+    }
+    std.text.from_utf8_lossy(buf[0u64..16u64])
+}
+
+priv fn make_generated_file(path: str, content: str) -> GeneratedFile {
+    let digest = fnv64_hex(content)
+    GeneratedFile {
+        path: path.clone(),
+        content: content.clone(),
+        fnv64_hex: digest,
+    }
+}
+
+priv fn make_unhashed_file(path: str, content: str) -> GeneratedFile {
+    GeneratedFile {
+        path: path.clone(),
+        content: content.clone(),
+        fnv64_hex: "",
+    }
+}
+
+/// Validates `spec` fail-closed and generates all 8 contract artifacts without computing FNV-1a digests.
+/// Intended for scaffolding hot paths that write generated files directly without digest comparison.
+pub fn generate_all_unhashed(spec: ContractSpec) -> Result<Vec<GeneratedFile>, Vec<str>> {
+    let _ = validate_contract(spec)?
+    .Ok([
+        make_unhashed_file("generated/http_routes.blood", gen_http_routes(spec)),
+        make_unhashed_file("generated/cli_dispatch.blood", gen_cli_dispatch(spec)),
+        make_unhashed_file("generated/mcp_tools.blood", gen_mcp_tools(spec)),
+        make_unhashed_file("generated/sdk_blood.blood", gen_sdk_blood(spec)),
+        make_unhashed_file("generated/sdk_ts.ts", gen_sdk_ts(spec)),
+        make_unhashed_file("generated/openapi.json", gen_openapi(spec)),
+        make_unhashed_file("generated/contract_tests.blood", gen_contract_tests(spec)),
+        make_unhashed_file("AGENT-MAP.json", gen_agent_map(spec)),
+    ])
+}
+
+/// Validates `spec` fail-closed and generates all 8 contract artifacts deterministically.
+pub fn generate_all(spec: ContractSpec) -> Result<Vec<GeneratedFile>, Vec<str>> {
+    let _ = validate_contract(spec)?
+    .Ok([
+        make_generated_file("generated/http_routes.blood", gen_http_routes(spec)),
+        make_generated_file("generated/cli_dispatch.blood", gen_cli_dispatch(spec)),
+        make_generated_file("generated/mcp_tools.blood", gen_mcp_tools(spec)),
+        make_generated_file("generated/sdk_blood.blood", gen_sdk_blood(spec)),
+        make_generated_file("generated/sdk_ts.ts", gen_sdk_ts(spec)),
+        make_generated_file("generated/openapi.json", gen_openapi(spec)),
+        make_generated_file("generated/contract_tests.blood", gen_contract_tests(spec)),
+        make_generated_file("AGENT-MAP.json", gen_agent_map(spec)),
+    ])
+}
+
+priv fn find_existing_file(existing: [GeneratedFile], path: str) -> Option<GeneratedFile> {
+    for f in existing {
+        if f.path == path {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_expected_path(expected: [GeneratedFile], path: str) -> bool {
+    for f in expected {
+        if f.path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn classify_mismatch(expected: GeneratedFile, found: GeneratedFile, actual_hash: str) -> DriftDiagnostic {
+    let hash_tampered = !found.fnv64_hex.is_empty() && found.fnv64_hex != actual_hash
+    let is_code_file = expected.path.ends_with(".blood") || expected.path.ends_with(".ts")
+    let banner_stripped = is_code_file && !found.content.contains("AUTO-GENERATED BY getzeny.contract")
+    if hash_tampered || banner_stripped {
+        return DriftDiagnostic {
+            path: expected.path.clone(),
+            kind: .HandEdited,
+            expected_fnv64: expected.fnv64_hex.clone(),
+            actual_fnv64: actual_hash.clone(),
+            violation: "Generated file '${expected.path}' was hand-edited or has a mismatched content digest.",
+            why: "Hand-editing generated contract artifacts breaks single-source-of-truth parity across HTTP, CLI, MCP, SDKs, and OpenAPI.",
+            fix: "Move custom logic into domain/handler files or custom_routes, then regenerate via getzeny.contract.generate_all.",
+        }
+    }
+    DriftDiagnostic {
+        path: expected.path.clone(),
+        kind: .Stale,
+        expected_fnv64: expected.fnv64_hex.clone(),
+        actual_fnv64: actual_hash.clone(),
+        violation: "Generated file '${expected.path}' is stale (expected ${expected.fnv64_hex}, got ${actual_hash}).",
+        why: "The contract AST changed without regenerating all 8 target artifacts.",
+        fix: "Re-run contract codegen and commit all regenerated files together.",
+    }
+}
+
+/// Checks `existing` generated artifacts against `spec`, reporting missing, stale,
+/// hand-edited, unexpected, or invalid-contract violations with exact `violation / why / fix`.
+pub fn check_drift(spec: ContractSpec, existing: [GeneratedFile]) -> DriftReport {
+    let expected = match generate_all(spec) {
+        .Ok(files) => files
+        .Err(errs) => {
+            let diags: Vec<DriftDiagnostic> = []
+            for e in errs {
+                diags.push(DriftDiagnostic {
+                    path: "<contract>",
+                    kind: .InvalidContract,
+                    expected_fnv64: "",
+                    actual_fnv64: "",
+                    violation: e.clone(),
+                    why: "Contract validation failed before drift comparison could run.",
+                    fix: "Fix the contract spec error and re-run validate_contract / generate_all.",
+                })
+            }
+            return DriftReport {
+                ok: false,
+                checked_count: 0u64,
+                drift_count: diags.len(),
+                diagnostics: diags,
+            }
+        }
+    }
+
+    let diagnostics: Vec<DriftDiagnostic> = []
+    for exp in expected {
+        match find_existing_file(existing, exp.path) {
+            .None => diagnostics.push(DriftDiagnostic {
+                path: exp.path.clone(),
+                kind: .Missing,
+                expected_fnv64: exp.fnv64_hex.clone(),
+                actual_fnv64: "",
+                violation: "Required generated artifact '${exp.path}' is missing.",
+                why: "All 8 contract targets must stay present and synchronized with the contract AST.",
+                fix: "Run contract codegen to generate '${exp.path}' and commit it.",
+            })
+            .Some(found) => {
+                if found.content == exp.content && (found.fnv64_hex.is_empty() || found.fnv64_hex == exp.fnv64_hex) {
+                    continue
+                }
+                let actual_hash = fnv64_hex(found.content)
+                diagnostics.push(classify_mismatch(exp, found, actual_hash))
+            }
+        }
+    }
+
+    let seen_existing: Vec<str> = []
+    for f in existing {
+        if str_vec_contains(seen_existing, f.path) {
+            diagnostics.push(DriftDiagnostic {
+                path: f.path.clone(),
+                kind: .Unexpected,
+                expected_fnv64: "",
+                actual_fnv64: fnv64_hex(f.content),
+                violation: "Duplicate generated artifact entry '${f.path}' provided to check_drift.",
+                why: "Duplicate paths can mask stale or hand-edited artifacts behind an earlier valid entry.",
+                fix: "Pass each generated artifact path at most once to check_drift.",
+            })
+            continue
+        }
+        seen_existing.push(f.path.clone())
+        if !has_expected_path(expected, f.path) {
+            diagnostics.push(DriftDiagnostic {
+                path: f.path.clone(),
+                kind: .Unexpected,
+                expected_fnv64: "",
+                actual_fnv64: fnv64_hex(f.content),
+                violation: "Unexpected extra generated artifact '${f.path}' is not declared by the contract.",
+                why: "Orphaned generated files confuse agents and drift from the active contract surface.",
+                fix: "Delete '${f.path}' or register its source in the contract.",
+            })
+        }
+    }
+
+    DriftReport {
+        ok: diagnostics.is_empty(),
+        checked_count: expected.len(),
+        drift_count: diagnostics.len(),
+        diagnostics: diagnostics,
+    }
+}

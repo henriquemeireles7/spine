@@ -1,0 +1,248 @@
+namespace getzeny.web_core
+
+pub const WAL_BUSY_TIMEOUT_MS: i64 = bloodkit.sqlite.DEFAULT_BUSY_TIMEOUT_MS
+
+/// Default attempt count for `open_wal_db_retry`: 8x1 ms + 16x4 ms + 3x10 ms (~100 ms total).
+pub const WAL_OPEN_DEFAULT_TRIES: i64 = 28i64
+/// Default cumulative sleep budget (ms) for short capped `open_rw` Busy retries.
+pub const WAL_OPEN_BUSY_BUDGET_MS: i64 = 100i64
+
+/// Short capped Busy backoff schedule (1 ms x8, 4 ms x16, then 10 ms).
+/// Rides out brief SQLite commit/checkpoint contention without long stalls.
+pub fn wal_open_backoff_ms(attempt: i64) -> i64 {
+    if attempt < 8i64 {
+        1i64
+    } else if attempt < 24i64 {
+        4i64
+    } else {
+        10i64
+    }
+}
+
+pub fn sql_text(s: str) -> bsqlite.OwnedVal {
+    bloodkit.sqlite.sql_text(s)
+}
+
+pub fn sql_int(v: i64) -> bsqlite.OwnedVal {
+    bloodkit.sqlite.sql_int(v)
+}
+
+pub fn sql_bool(v: bool) -> bsqlite.OwnedVal {
+    bloodkit.sqlite.sql_bool(v)
+}
+
+pub fn row_str(row: bsqlite.OutRow, idx: u64) -> str {
+    bloodkit.sqlite.row_str(row, idx)
+}
+
+pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
+    bloodkit.sqlite.row_i64(row, idx)
+}
+
+pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool {
+    bloodkit.sqlite.row_bool(row, idx)
+}
+
+pub fn open_memory_db() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    bsqlite.Database.open_memory_rw()?
+}
+
+/// Closes a SQLite database handle opened via `open_memory_db` or `open_wal_db`.
+pub fn close_db(move db: bsqlite.Database) needs { std.sys.Fs } {
+    bsqlite.Database.close(move db)
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        let dir = std.path.parent(path)?
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        true
+    } catch {
+        std.NotFound { .. } | std.sys.IoError { .. } => false
+    }
+}
+
+priv fn enable_wal_mode(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = db.query("PRAGMA journal_mode")?
+    let already_wal = !cur.rows.is_empty() && {
+        let mode = row_str(cur.rows[0u64], 0u64)
+        mode == "wal" || mode == "WAL"
+    }
+    if !already_wal {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+    }
+    let _ = try db.exec("PRAGMA synchronous=NORMAL")
+}
+
+pub fn open_wal_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    if path.trim() == ":memory:" {
+        fail bsqlite.Error.Usage
+    }
+    let db = match move try bsqlite.Database.open_rw(path) {
+        .Ok(opened) => move opened
+        .Err(.Busy) => fail bsqlite.Error.Busy
+        .Err(_) => {
+            ensure_parent_dir(path)
+            bsqlite.Database.open_rw(path)?
+        }
+    }
+    db.set_busy_timeout(std.time.millis(WAL_BUSY_TIMEOUT_MS))
+    let res = try enable_wal_mode(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+priv fn default_retry_budget_ms(max_tries: i64) -> i64 {
+    if max_tries <= WAL_OPEN_DEFAULT_TRIES {
+        return WAL_OPEN_BUSY_BUDGET_MS
+    }
+    let extra = max_tries - WAL_OPEN_DEFAULT_TRIES
+    let max_extra = (WAL_BUSY_TIMEOUT_MS - WAL_OPEN_BUSY_BUDGET_MS) / 10i64
+    if extra >= max_extra {
+        return WAL_BUSY_TIMEOUT_MS
+    }
+    WAL_OPEN_BUSY_BUDGET_MS + extra * 10i64
+}
+
+priv fn wal_retry_step(attempt: i64, limit: i64, slept_ms: i64, budget: i64) -> Option<i64> {
+    if attempt + 1i64 >= limit || slept_ms >= budget {
+        return .None
+    }
+    let step = wal_open_backoff_ms(attempt)
+    let rem = budget - slept_ms
+    .Some(if step > rem { rem } else { step })
+}
+
+/// Opens an application-owned SQLite DB in WAL mode, retrying `bsqlite.Error.Busy` on both
+/// `open_rw` and WAL setup with short capped sleeps (`wal_open_backoff_ms`: 1/4/10 ms)
+/// up to `max_tries` attempts and `max_wait_ms` cumulative sleep time.
+pub fn open_wal_db_retry_budget(
+    path: str,
+    max_tries: i64,
+    max_wait_ms: i64,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if path.trim() == ":memory:" {
+        fail bsqlite.Error.Usage
+    }
+    let limit = if max_tries <= 0i64 { 1i64 } else { max_tries }
+    let budget = if max_wait_ms < 0i64 { 0i64 } else { max_wait_ms }
+    let slept_ms = 0i64
+    let attempt = 0i64
+    loop {
+        match move try open_wal_db(path) {
+            .Ok(db) => return move db
+            .Err(.Busy) => {
+                let .Some(sleep_ms) = wal_retry_step(attempt, limit, slept_ms, budget) else {
+                    fail bsqlite.Error.Busy
+                }
+                attempt += 1i64
+                std.time.sleep(std.time.millis(sleep_ms))
+                slept_ms += sleep_ms
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Opens an application-owned SQLite DB in WAL mode, retrying `Busy` on `open_rw` and WAL setup
+/// with short capped sleeps (1 ms x8, 4 ms x16, then 10 ms; ~100 ms default budget).
+/// Passing `max_tries <= 1` performs a single non-sleeping attempt; values >= 2 ride out at
+/// least `WAL_OPEN_BUSY_BUDGET_MS` (~100 ms) of transient open contention.
+pub fn open_wal_db_retry(path: str, max_tries: i64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if max_tries <= 1i64 {
+        return open_wal_db_retry_budget(path, 1i64, 0i64)?
+    }
+    let tries = if max_tries < WAL_OPEN_DEFAULT_TRIES { WAL_OPEN_DEFAULT_TRIES } else { max_tries }
+    open_wal_db_retry_budget(path, tries, default_retry_budget_ms(tries))?
+}
+
+priv fn migrations_fingerprint(migrations: [(str, str)]) -> i64 {
+    let h = 0x517c_c1b7_2722_0a95u64
+    for mig in migrations {
+        let mid = mig.0.trim()
+        if !mid.is_empty() {
+            h = std.hash.xxh64(mid, h)
+        }
+    }
+    ((h & 0x3FFF_FFFFu64) | 0x4000_0000u64).to_i64()
+}
+
+priv fn migration_already_applied(applied: [str], id: str) -> bool {
+    for item in applied {
+        if item == id { return true }
+    }
+    false
+}
+
+priv fn load_applied_migrations(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let probe = try db.query("SELECT id FROM _schema_migrations")
+    let rs = match probe {
+        .Ok(rows) => rows
+        .Err(_) => {
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS _schema_migrations (id TEXT PRIMARY KEY, applied_seq INTEGER NOT NULL DEFAULT 0)")?
+            db.query("SELECT id FROM _schema_migrations")?
+        }
+    }
+    let applied = Vec.with_capacity<str>(rs.rows.len())
+    for row in rs.rows {
+        applied.push(row_str(row, 0u64))
+    }
+    applied
+}
+
+priv fn apply_pending_migrations(
+    mut db: bsqlite.Database,
+    migrations: [(str, str)],
+    mut applied: Vec<str>,
+    fp: i64,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pending: Vec<u64> = []
+    let i = 0u64
+    while i < migrations.len() {
+        let mid = migrations[i].0.trim()
+        if !mid.is_empty() && !migration_already_applied(applied.view_of(), mid) {
+            pending.push(i)
+        }
+        i += 1u64
+    }
+    if pending.is_empty() {
+        let _ = db.exec("PRAGMA user_version = ${fp}")?
+        return 0u64
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let batch_res = try {
+        for idx in pending {
+            let mig = migrations[idx]
+            let mid = mig.0.trim()
+            let _ = db.exec(mig.1)?
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(mid), sql_int(applied.len().to_i64() + 1i64)]
+            let _ = db.exec_params("INSERT INTO _schema_migrations (id, applied_seq) VALUES (?, ?)", params)?
+            applied.push(mid)
+        }
+        let _ = db.exec("PRAGMA user_version = ${fp}")?
+        let _ = db.exec("COMMIT")?
+    }
+    if batch_res is .Err(e) {
+        let _rb = try db.exec("ROLLBACK")
+        fail e
+    }
+    pending.len()
+}
+
+pub fn exec_migrations(
+    mut db: bsqlite.Database,
+    migrations: [(str, str)],
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if migrations.is_empty() { return 0u64 }
+    let fp = migrations_fingerprint(migrations)
+    if bloodkit.sqlite.current_user_version(mut db)? == fp {
+        return 0u64
+    }
+    let applied = load_applied_migrations(mut db)?
+    apply_pending_migrations(mut db, migrations, mut applied, fp)?
+}

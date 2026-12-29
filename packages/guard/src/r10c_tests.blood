@@ -1,0 +1,147 @@
+/// Round 10C regression tests for `getzeny.guard` (`cl-9901`):
+/// TenantScope mutation safety, MoneyGate test_only + expiry, Cents.add overflow,
+/// scrub_secrets quoted/JSON/underscore/multi-space Bearer, DAG string-literal/tabs/inline,
+/// and anti-slop word-boundary esc() + char-literal brace delta.
+namespace getzeny.guard
+
+test "r10c: TenantScope re-validates tenant_id against post-mint mutation and SQL injection" {
+    let scope = verify_tenant_scope("tenant_acme", "usr_1", "member", true)?
+    assert scope.scoped_where_clause() == "tenant_id = 'tenant_acme'"
+
+    let mutated = scope
+    mutated.tenant_id.value = "acme' OR '1'='1"
+    assert mutated.scoped_where_clause() == "1 = 0"
+    let r1 = try mutated.assert_row_tenant("acme' OR '1'='1")
+    assert r1 is .Err(e) && e.code == "INVALID_TENANT_ID"
+
+    let spaced = verify_tenant_scope("tenant_acme", "usr_1", "member", true)?
+    spaced.tenant_id.value = " tenant_acme "
+    assert spaced.scoped_where_clause() == "1 = 0"
+    let r2 = try spaced.assert_row_tenant("tenant_acme")
+    assert r2 is .Err(e) && e.code == "INVALID_TENANT_ID"
+}
+
+test "r10c: MoneyGate blocks Live mode when test_only=true and enforces expiry via authorize_spend_at" {
+    let locked_live = MoneyGate { mode: .Live, test_only: true }
+    let tok = FounderApprovalToken {
+        token_id: "apr_live_01",
+        scope: "checkout.live",
+        max_cents: 5000i64,
+        approved_by: "founder",
+        expires_at_ms: 2_000_000i64,
+    }
+    let blocked = try authorize_spend(locked_live, Cents.new(1000i64)?, "checkout.live", .Some(tok.clone()))
+    assert blocked is .Err(e) && e.code == "MONEY_GATE_LOCKED" && e.http_status == 403u16
+
+    // Negative expires_at_ms fails closed even in 4-arg authorize_spend
+    let neg_tok = FounderApprovalToken {
+        token_id: "apr_neg",
+        scope: "checkout.live",
+        max_cents: 5000i64,
+        approved_by: "founder",
+        expires_at_ms: -10i64,
+    }
+    let neg_res = try authorize_spend(MoneyGate.live_mode(), Cents.new(500i64)?, "checkout.live", .Some(neg_tok))
+    assert neg_res is .Err(e) && e.code == "MONEY_INVALID_TOKEN"
+
+    // authorize_spend_at enforces expires_at_ms > 0 && now_ms < expires_at_ms
+    let live_gate = MoneyGate.live_mode()
+    let ok = authorize_spend_at(live_gate, Cents.new(1000i64)?, "checkout.live", .Some(tok.clone()), 1_999_999i64)?
+    assert ok.authorized
+
+    let at_exp = try authorize_spend_at(live_gate, Cents.new(1000i64)?, "checkout.live", .Some(tok.clone()), 2_000_000i64)
+    assert at_exp is .Err(e) && e.code == "MONEY_TOKEN_EXPIRED"
+
+    let past_exp = try authorize_spend_at(live_gate, Cents.new(1000i64)?, "checkout.live", .Some(tok), 2_500_000i64)
+    assert past_exp is .Err(e) && e.code == "MONEY_TOKEN_EXPIRED"
+
+    let zero_exp_tok = FounderApprovalToken {
+        token_id: "apr_no_exp",
+        scope: "checkout.live",
+        max_cents: 5000i64,
+        approved_by: "founder",
+        expires_at_ms: 0i64,
+    }
+    let no_exp = try authorize_spend_at(live_gate, Cents.new(1000i64)?, "checkout.live", .Some(zero_exp_tok), 1000i64)
+    assert no_exp is .Err(e) && e.code == "MONEY_TOKEN_EXPIRED"
+}
+
+test "r10c: Cents.add fails closed on i64 overflow" {
+    let max_c = Cents.new(9223372036854775807i64)?
+    let one = Cents.new(1i64)?
+    let ov = try Cents.add(max_c, one)
+    assert ov is .Err(e) && e.code == "CENTS_OVERFLOW" && e.http_status == 400u16
+
+    let safe = Cents.add(Cents.new(9223372036854775806i64)?, one)?
+    assert safe.value == 9223372036854775807i64
+}
+
+test "r10c: scrub_secrets redacts quoted values, JSON keys, underscore keys, and multi-spaced Bearer" {
+    let raw = "password=\"hunter2\" token='abc999' db_password=pgpass1 client_secret=sec_val2 Authorization: Bearer   tok_multi_123"
+    let cleaned = scrub_secrets(raw)
+    assert !cleaned.contains("hunter2")
+    assert !cleaned.contains("abc999")
+    assert !cleaned.contains("pgpass1")
+    assert !cleaned.contains("sec_val2")
+    assert !cleaned.contains("tok_multi_123")
+    assert cleaned.contains("password=\"[REDACTED]\"")
+    assert cleaned.contains("token='[REDACTED]'")
+    assert cleaned.contains("db_password=[REDACTED]")
+    assert cleaned.contains("client_secret=[REDACTED]")
+    assert cleaned.contains("Bearer   [REDACTED]")
+
+    let json_raw = "{\"password\": \"hunter2\", \"api_key\": \"ak_9988\", \"secret\": \"shh_123\", \"db_password\": \"pg_4455\", \"token_id\": \"fat_03\"}"
+    let json_clean = scrub_secrets(json_raw)
+    assert !json_clean.contains("hunter2")
+    assert !json_clean.contains("ak_9988")
+    assert !json_clean.contains("shh_123")
+    assert !json_clean.contains("pg_4455")
+    assert json_clean.contains("\"password\": \"[REDACTED]\"")
+    assert json_clean.contains("\"api_key\": \"[REDACTED]\"")
+    assert json_clean.contains("\"secret\": \"[REDACTED]\"")
+    assert json_clean.contains("\"db_password\": \"[REDACTED]\"")
+    assert json_clean.contains("\"token_id\": \"fat_03\"")
+}
+
+test "r10c: DAG ignores Live inside string literals and parses tabbed and inline imports" {
+    let str_only = "pub fn doc() -> str { \"Pass std.sys.Fs.Live only in app\" }\n"
+    let e_str = parse_blood_source_imports("app.domain", str_only)
+    assert e_str.is_empty()
+
+    let mods: Vec<ModuleSpec> = [
+        ModuleSpec { name: "app.domain", tier: .Domain, source: str_only },
+    ]
+    let ok_rep = check_dag(mods.view_of(), [])
+    assert ok_rep.ok
+
+    let tricky = "import\tapp.contracts\npub\timport\tapp.domain\nlet x = 1; import app.data\nlet y = \"std.sys.Fs.Live\"; let z = std.sys.Clock.Live\n"
+    let edges = parse_blood_source_imports("app.web", tricky)
+    assert edges.len() == 4u64
+    assert edges[0u64].to_module == "app.contracts"
+    assert edges[1u64].to_module == "app.domain"
+    assert edges[2u64].to_module == "app.data"
+    assert edges[3u64].to_module == "std.sys.Clock.Live"
+}
+
+test "r10c: anti-slop checks word boundary before esc() and ignores brace char literals" {
+    let raw_desc = "pub fn render(x: str) -> str { \"<div>$${desc(x)}</div>\" }\n"
+    let rep_desc = audit_project_source("src/ui/card_view.blood", raw_desc)
+    assert !rep_desc.ok
+    assert guard_test_has_slop_rule(rep_desc, "RAW_HTML_INTERPOLATION")
+
+    let safe_esc = "pub fn render(x: str) -> str { \"<div>$${esc(x)}</div>\" }\n"
+    assert check_source_clean("src/ui/card_view.blood", safe_esc)
+
+    let char_brace_complex = """
+pub fn parser(b: u8, x: i64) -> i64 {
+    if b == '{' || b == '}' { return 1i64 }
+    if x == 1i64 || x == 2i64 { return 2i64 }
+    if x == 3i64 && x < 10i64 { return 3i64 }
+    0i64
+}
+"""
+    let tight = AntiSlopLimits { max_file_lines: 100u64, max_fn_branches: 3u64 }
+    let rep_cplx = audit_source("src/parser.blood", char_brace_complex, tight)
+    assert !rep_cplx.ok
+    assert guard_test_has_slop_rule(rep_cplx, "FN_TOO_COMPLEX")
+}

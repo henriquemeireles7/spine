@@ -1,0 +1,283 @@
+namespace getzeny.web_core
+
+// Pre-body Host allowlist and header-only request parsing for pre-100-Continue guards.
+
+priv const MAX_PRE_BODY_HEADERS: u64 = 256u64
+
+priv fn is_ascii_port_digits(buf: [u8], start: u64, end: u64) -> bool {
+    let n = end - start
+    if n == 0u64 || n > 5u64 { return false }
+    let val = 0u64
+    for i in start..end {
+        let b = buf[i]
+        if b < 48u8 || b > 57u8 { return false }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    val >= 1u64 && val <= 65_535u64
+}
+
+priv fn host_entry_has_port(entry: str) -> bool {
+    let bs: [u8] = entry
+    let i = 0u64
+    if !bs.is_empty() && bs[0u64] == '[' {
+        while i < bs.len() && bs[i] != ']' { i += 1u64 }
+        return i + 1u64 < bs.len() && bs[i + 1u64] == ':'
+    }
+    while i < bs.len() {
+        if bs[i] == ':' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn host_without_port_end(buf: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    if buf[start] == '[' {
+        let i = start + 1u64
+        while i < end && buf[i] != ']' { i += 1u64 }
+        if i >= end { return .None }
+        let after = i + 1u64
+        if after == end { return .Some(end) }
+        if buf[after] == ':' && is_ascii_port_digits(buf, after + 1u64, end) {
+            return .Some(after)
+        }
+        return .None
+    }
+    let colon = start
+    while colon < end && buf[colon] != ':' { colon += 1u64 }
+    if colon == end { return .Some(end) }
+    if is_ascii_port_digits(buf, colon + 1u64, end) { return .Some(colon) }
+    .None
+}
+
+priv fn trimmed_str_bounds(s: str) -> (u64, u64) {
+    let bs: [u8] = s
+    let lo = 0u64
+    let hi = bs.len()
+    while lo < hi && bs[lo] <= 32u8 { lo += 1u64 }
+    while hi > lo && bs[hi - 1u64] <= 32u8 { hi -= 1u64 }
+    (lo, hi)
+}
+
+priv fn slice_eq_exact_or_ci(buf: [u8], lo: u64, hi: u64, entry: str, elo: u64, ehi: u64) -> bool {
+    let n = hi - lo
+    if n != ehi - elo { return false }
+    let ebs: [u8] = entry
+    let i = 0u64
+    while i < n {
+        let a = buf[lo + i]
+        let b = ebs[elo + i]
+        if a != b && std.text.ascii_lower(a) != std.text.ascii_lower(b) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn host_slice_matches_allowed(buf: [u8], lo: u64, hi: u64, allowed_hosts: [str]) -> bool {
+    for entry in allowed_hosts {
+        let ebs: [u8] = entry
+        let elen = ebs.len()
+        if elen == 0u64 { continue }
+        let (elo, ehi) = if ebs[0u64] > 32u8 && ebs[elen - 1u64] > 32u8 { (0u64, elen) } else { trimmed_str_bounds(entry) }
+        if elo < ehi && slice_eq_exact_or_ci(buf, lo, hi, entry, elo, ehi) { return true }
+    }
+    let .Some(name_end) = host_without_port_end(buf, lo, hi) else { return false }
+    if name_end == hi { return false }
+    for entry in allowed_hosts {
+        let ebs: [u8] = entry
+        let elen = ebs.len()
+        if elen == 0u64 { continue }
+        let (elo, ehi) = if ebs[0u64] > 32u8 && ebs[elen - 1u64] > 32u8 { (0u64, elen) } else { trimmed_str_bounds(entry) }
+        if elo >= ehi { continue }
+        let et = if elo == 0u64 && ehi == elen { entry } else { entry[elo..ehi] }
+        if !host_entry_has_port(et) && slice_eq_exact_or_ci(buf, lo, name_end, entry, elo, ehi) { return true }
+    }
+    false
+}
+
+priv enum HostHeaderScan {
+    Missing
+    Duplicate
+    Found(u64, u64)
+}
+
+priv fn trim_ows_span(buf: [u8], start: u64, end: u64) -> (u64, u64) {
+    let lo = start
+    let hi = end
+    while lo < hi && (buf[lo] == 32u8 || buf[lo] == 9u8) { lo += 1u64 }
+    while hi > lo && (buf[hi - 1u64] == 32u8 || buf[hi - 1u64] == 9u8) { hi -= 1u64 }
+    (lo, hi)
+}
+
+priv fn match_host_line(buf: [u8], cur: u64, line_end: u64) -> Option<(u64, u64)> {
+    if line_end - cur < 5u64 || buf[cur + 4u64] != 58u8 { return .None }
+    let b0 = buf[cur]
+    if b0 != 72u8 && b0 != 104u8 { return .None }
+    let b1 = buf[cur + 1u64]
+    let b2 = buf[cur + 2u64]
+    let b3 = buf[cur + 3u64]
+    if (b1 | 32u8) != 111u8 || (b2 | 32u8) != 115u8 || (b3 | 32u8) != 116u8 { return .None }
+    .Some(trim_ows_span(buf, cur + 5u64, line_end))
+}
+
+priv fn next_lf_line_end(buf: [u8], start: u64, limit: u64) -> (u64, u64) {
+    let hi = if limit <= buf.len() { limit } else { buf.len() }
+    if start >= hi { return (hi, hi) }
+    let lf = std.bytes.find_byte(buf, start, hi, 10u8)
+    if lf >= hi { return (hi, hi) }
+    let end = if lf > start && buf[lf - 1u64] == 13u8 { lf - 1u64 } else { lf }
+    (end, lf + 1u64)
+}
+
+priv fn find_host_header_span(buf: [u8], pos: u64) -> HostHeaderScan {
+    let (_, cur) = next_lf_line_end(buf, 0u64, pos)
+    let seen = false
+    let host_lo = 0u64
+    let host_hi = 0u64
+    while cur < pos {
+        let (line_end, next_cur) = next_lf_line_end(buf, cur, pos)
+        if line_end > cur {
+            if match_host_line(buf, cur, line_end) is .Some((lo, hi)) {
+                if seen { return .Duplicate }
+                seen = true
+                host_lo = lo
+                host_hi = hi
+            }
+        }
+        cur = next_cur
+    }
+    if !seen || host_lo >= host_hi { return .Missing }
+    .Found(host_lo, host_hi)
+}
+
+priv fn check_head_allowed_hosts(buf: [u8], pos: u64, allowed_hosts: [str]) -> Option<HttpResponse> {
+    if allowed_hosts.is_empty() { return .None }
+    match find_host_header_span(buf, pos) {
+        .Duplicate => .Some(error_response(400u16, "Duplicate Host header"))
+        .Missing => .Some(error_response(403u16, "Forbidden: untrusted Host header"))
+        .Found(lo, hi) => {
+            if host_slice_matches_allowed(buf, lo, hi, allowed_hosts) {
+                .None
+            } else {
+                .Some(error_response(403u16, "Forbidden: untrusted Host header"))
+            }
+        }
+    }
+}
+
+priv fn split_request_line_parts(buf: [u8], req_end: u64) -> Option<(str, str, str, str)> {
+    let hi = if req_end <= buf.len() { req_end } else { buf.len() }
+    let sp1 = std.bytes.find_byte(buf, 0u64, hi, 32u8)
+    if sp1 == 0u64 || sp1 >= hi { return .None }
+    let target_start = sp1 + 1u64
+    let sp2 = std.bytes.find_byte(buf, target_start, hi, 32u8)
+    if sp2 == target_start || sp2 >= hi { return .None }
+    let ver_start = sp2 + 1u64
+    if ver_start >= hi { return .None }
+    if !eq_ascii_ci_slice(buf, ver_start, hi, b"http/1.1") && !eq_ascii_ci_slice(buf, ver_start, hi, b"http/1.0") {
+        return .None
+    }
+    let qpos = std.bytes.find_byte(buf, target_start, sp2, '?')
+    let method = std.text.from_utf8_lossy(buf[0u64..sp1])
+    let path = std.text.from_utf8_lossy(buf[target_start..qpos])
+    let query = if qpos + 1u64 < sp2 { std.text.from_utf8_lossy(buf[(qpos + 1u64)..sp2]) } else { "" }
+    let version = if eq_ascii_ci_slice(buf, ver_start, hi, b"http/1.1") { "HTTP/1.1" } else { "HTTP/1.0" }
+    .Some((method, path, query, version))
+}
+
+priv fn intern_short_hdr(buf: [u8], start: u64, end: u64, n: u64) -> Option<str> {
+    match n {
+        4u64 => if eq_ascii_ci_slice(buf, start, end, b"host") { .Some("host") } else { .None }
+        5u64 => if eq_ascii_ci_slice(buf, start, end, b"range") { .Some("range") } else { .None }
+        6u64 => {
+            if eq_ascii_ci_slice(buf, start, end, b"origin") { return .Some("origin") }
+            if eq_ascii_ci_slice(buf, start, end, b"cookie") { return .Some("cookie") }
+            if eq_ascii_ci_slice(buf, start, end, b"accept") { return .Some("accept") }
+            if eq_ascii_ci_slice(buf, start, end, b"expect") { return .Some("expect") }
+            .None
+        }
+        7u64 => if eq_ascii_ci_slice(buf, start, end, b"referer") { .Some("referer") } else { .None }
+        _ => .None
+    }
+}
+
+priv fn intern_long_hdr(buf: [u8], start: u64, end: u64, n: u64) -> Option<str> {
+    match n {
+        10u64 => {
+            if eq_ascii_ci_slice(buf, start, end, b"connection") { return .Some("connection") }
+            if eq_ascii_ci_slice(buf, start, end, b"user-agent") { return .Some("user-agent") }
+            .None
+        }
+        12u64 => if eq_ascii_ci_slice(buf, start, end, b"content-type") { .Some("content-type") } else { .None }
+        13u64 => {
+            if eq_ascii_ci_slice(buf, start, end, b"authorization") { return .Some("authorization") }
+            if eq_ascii_ci_slice(buf, start, end, b"if-none-match") { return .Some("if-none-match") }
+            .None
+        }
+        14u64 => {
+            if eq_ascii_ci_slice(buf, start, end, b"content-length") { return .Some("content-length") }
+            if eq_ascii_ci_slice(buf, start, end, b"sec-fetch-site") { return .Some("sec-fetch-site") }
+            if eq_ascii_ci_slice(buf, start, end, b"sec-fetch-mode") { return .Some("sec-fetch-mode") }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn intern_common_hdr_name(buf: [u8], start: u64, end: u64) -> str {
+    let n = end - start
+    if n <= 7u64 {
+        if intern_short_hdr(buf, start, end, n) is .Some(s) { return s }
+    } else if n <= 14u64 {
+        if intern_long_hdr(buf, start, end, n) is .Some(s) { return s }
+    }
+    ascii_lower_str(std.text.from_utf8_lossy(buf[start..end]))
+}
+
+priv fn apply_pre_body_header(mut req: HttpRequest, mut connection: str, buf: [u8], cur: u64, line_end: u64) {
+    let hi = if line_end <= buf.len() { line_end } else { buf.len() }
+    if cur >= hi { return }
+    let colon = std.bytes.find_byte(buf, cur, hi, 58u8)
+    if colon == cur || colon >= hi { return }
+    let name = intern_common_hdr_name(buf, cur, colon)
+    let val = trim_hdr_val(buf, colon + 1u64, hi)
+    let nlen = colon - cur
+    if nlen == 4u64 && name == "host" { req.host = val.clone() }
+    else if nlen == 6u64 && name == "origin" { req.origin = val.clone() }
+    else if nlen == 6u64 && name == "cookie" { req.cookie_header = val.clone() }
+    else if nlen == 10u64 && name == "connection" { connection = val.clone() }
+    else if nlen == 12u64 && name == "content-type" { req.content_type = val.clone() }
+    else if nlen == 13u64 && name == "authorization" { req.auth_header = val.clone() }
+    req.headers.push(HttpHeader { name: move name, value: move val })
+}
+
+priv fn parse_pre_body_request(buf: [u8], pos: u64, clen: u64) -> Result<HttpRequest, HttpResponse> {
+    let (req_end, cur) = next_lf_line_end(buf, 0u64, pos)
+    let .Some((method, path, query, version)) = split_request_line_parts(buf, req_end) else {
+        return .Err(error_response(400u16, "Malformed HTTP request"))
+    }
+    let req = HttpRequest {
+        method: method,
+        path: path,
+        query: query,
+        version: version,
+        content_length: clen,
+        headers: Vec.with_capacity<HttpHeader>(12u64),
+    }
+    let connection = ""
+    let hdr_count = 0u64
+    while cur < pos {
+        let (line_end, next_cur) = next_lf_line_end(buf, cur, pos)
+        if line_end > cur {
+            hdr_count += 1u64
+            if hdr_count > MAX_PRE_BODY_HEADERS {
+                return .Err(error_response(431u16, "Too many HTTP headers"))
+            }
+            apply_pre_body_header(mut req, mut connection, buf, cur, line_end)
+        }
+        cur = next_cur
+    }
+    req.keep_alive = wants_keep_alive(req.version, connection)
+    .Ok(move req)
+}
+

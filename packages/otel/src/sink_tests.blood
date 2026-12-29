@@ -1,0 +1,42 @@
+namespace getzeny.otel
+
+test "persistent sink writes a redacted span and a raw record through the same file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("otel-held")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("held.jsonl")?
+        let span = OtelSpan {
+            trace_id: "trace", span_id: "span", project_id: "app",
+            name: "GET /", start_ms: 123u64, duration_ms: 3u64,
+            status: "ok", attrs: "who=owner@example.org",
+        }
+        let sink = open_sink_rotating(path, 4096u64, 2u64)?
+        defer { sink.close() }
+        sink.emit_span(span)?
+        sink.emit_jsonl("{\"who\":\"reader@example.org\"}")?
+        assert sink.total_written() > 0u64
+        assert sink.rotations() == 0u64
+        let content = std.sys.Fs.read_text(path)?
+        assert content.lines().len() == 2u64
+        assert content.lines()[0u64] == format_span_jsonl(span)
+        assert !content.contains("example.org")
+    }
+}
+
+test "persistent sink rejects invalid paths and rotation limits before writing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("otel-bounds")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("trace.jsonl")?
+        for spec in [(dir.path(), 256u64, 2u64), ("", 256u64, 2u64), ("$path\n", 256u64, 2u64), (path.clone(), 0u64, 2u64), (path.clone(), 256u64, 0u64)] {
+            match move try open_sink_rotating(spec.0, spec.1, spec.2) {
+                .Ok(s) => {
+                    close_sink(move s)
+                    assert false
+                }
+                .Err(_) => ()
+            }
+        }
+        assert !std.sys.Fs.exists(path)?
+    }
+}

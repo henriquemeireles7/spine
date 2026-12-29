@@ -1,0 +1,222 @@
+namespace getzeny.ui
+
+@inline(always)
+priv fn trim_ascii_ws(raw: [u8]) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi = raw.len()
+    while lo < hi && raw[lo] <= 32u8 { lo += 1u64 }
+    while hi > lo && raw[hi - 1u64] <= 32u8 { hi -= 1u64 }
+    (lo, hi)
+}
+
+priv fn push_escaped_span(mut out: std.bytes.Bytes, raw: [u8], lo: u64, hi: u64) {
+    let first = lo
+    while first < hi && !is_html_special(raw[first]) {
+        first += 1u64
+    }
+    if first == hi {
+        if hi > lo { out.push_bytes(raw[lo..hi]) }
+        return
+    }
+    if first > lo { out.push_bytes(raw[lo..first]) }
+    push_html_entity(mut out, raw[first])
+    let last = first + 1u64
+    let i = last
+    while i < hi {
+        let b = raw[i]
+        if is_html_special(b) {
+            if i > last { out.push_bytes(raw[last..i]) }
+            push_html_entity(mut out, b)
+            last = i + 1u64
+        }
+        i += 1u64
+    }
+    if last < hi { out.push_bytes(raw[last..hi]) }
+}
+
+priv fn push_escaped_trimmed(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let (lo, hi) = trim_ascii_ws(raw)
+    push_escaped_span(mut out, raw, lo, hi)
+}
+
+@inline(always)
+priv fn is_safe_url_byte(b: u8) -> bool {
+    (b >= 45u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b == 126u8
+        || b == 35u8
+        || b == 63u8
+        || b == 61u8
+        || b == 38u8
+        || b == 58u8
+}
+
+priv fn is_valid_legal_url_span(raw: [u8], lo: u64, hi: u64) -> bool {
+    let len = hi - lo
+    if len == 0u64 || len > 256u64 { return false }
+    let ok_rel = raw[lo] == 47u8 && (len == 1u64 || raw[lo + 1u64] != 47u8)
+    let ok_https = len >= 8u64
+        && raw[lo] == 104u8
+        && raw[lo + 1u64] == 116u8
+        && raw[lo + 2u64] == 116u8
+        && raw[lo + 3u64] == 112u8
+        && raw[lo + 4u64] == 115u8
+        && raw[lo + 5u64] == 58u8
+        && raw[lo + 6u64] == 47u8
+        && raw[lo + 7u64] == 47u8
+    if !ok_rel && !ok_https { return false }
+    let prev_dot = false
+    let i = lo
+    while i < hi {
+        let b = raw[i]
+        if !is_safe_url_byte(b) { return false }
+        if b == 46u8 && prev_dot { return false }
+        prev_dot = b == 46u8
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+priv fn is_safe_mailto_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 64u8
+        || b == 46u8
+        || b == 45u8
+        || b == 95u8
+        || b == 43u8
+}
+
+priv fn is_safe_mailto_span(raw: [u8], lo: u64, hi: u64) -> bool {
+    let len = hi - lo
+    if len < 5u64 || len > 254u64 { return false }
+    let at_count: u64 = 0u64
+    let at_pos = lo
+    let i = lo
+    while i < hi {
+        let b = raw[i]
+        if !is_safe_mailto_char(b) { return false }
+        if b == 64u8 {
+            at_count += 1u64
+            at_pos = i
+        }
+        i += 1u64
+    }
+    at_count == 1u64 && at_pos > lo && at_pos + 3u64 < hi
+}
+
+priv fn push_contact_link(mut out: std.bytes.Bytes, contact_email: str) {
+    let raw: [u8] = contact_email
+    let (lo, hi) = trim_ascii_ws(raw)
+    if is_safe_mailto_span(raw, lo, hi) {
+        out.push_str("<a href=\"mailto:")
+        out.push_bytes(raw[lo..hi])
+        out.push_str("\">")
+        out.push_bytes(raw[lo..hi])
+        out.push_str("</a>")
+    } else {
+        out.push_str("<span>")
+        push_escaped_span(mut out, raw, lo, hi)
+        out.push_str("</span>")
+    }
+}
+
+/// Returns standalone WCAG AA CSS rules for legal documents and the consent banner,
+/// matching `getzeny.ui` CSS custom properties with light/dark parity.
+pub fn render_legal_css() -> str {
+    ".gz-legal{max-width:760px;margin:0 auto;padding:28px 24px;background:var(--gz-surface);color:var(--gz-text);border:1px solid var(--gz-border);border-radius:var(--gz-radius-md);font-family:var(--gz-font-body);}.gz-legal-meta{font-size:14px;color:var(--gz-text-muted);margin:8px 0 24px;}.gz-legal section{margin-top:22px;}.gz-legal h1,.gz-legal h2{font-family:var(--gz-font-display);color:var(--gz-text);}.gz-legal h2{font-size:20px;margin-bottom:8px;}.gz-legal p,.gz-legal li{color:var(--gz-text);line-height:1.6;}.gz-legal a{color:var(--gz-accent-text);text-decoration:underline;text-underline-offset:3px;}.gz-consent-banner{position:fixed;left:16px;right:16px;bottom:16px;z-index:300;max-width:720px;margin:0 auto;padding:14px 18px;background:var(--gz-surface);color:var(--gz-text);border:1px solid var(--gz-border);border-radius:var(--gz-radius-md);box-shadow:0 6px 24px rgba(0,0,0,0.18);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;}.gz-consent-copy{flex:1 1 260px;font-size:14px;line-height:1.45;color:var(--gz-text);margin:0;}.gz-consent-copy a{color:var(--gz-accent-text);text-decoration:underline;}.gz-consent-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;}"
+}
+
+priv fn push_legal_header(
+    mut out: std.bytes.Bytes,
+    title_id: str,
+    heading: str,
+    role_label: str,
+    app_name: str,
+    company_name: str,
+    effective_date: str,
+) {
+    out.push_str("<article class=\"gz-legal\" aria-labelledby=\"")
+    out.push_str(title_id)
+    out.push_str("\"><header><h1 id=\"")
+    out.push_str(title_id)
+    out.push_str("\">")
+    out.push_str(heading)
+    out.push_str(" &mdash; ")
+    push_escaped_trimmed(mut out, app_name)
+    out.push_str("</h1><p class=\"gz-legal-meta\">")
+    out.push_str(role_label)
+    out.push_str(": ")
+    push_escaped_trimmed(mut out, company_name)
+    out.push_str(" &middot; Effective: <time>")
+    push_escaped_trimmed(mut out, effective_date)
+    out.push_str("</time></p></header>")
+}
+
+/// Renders an accessible, XSS-escaped GDPR/LGPD-compliant Privacy Policy HTML article
+/// styled with `getzeny.ui` tokens for WCAG 2.2 AA light/dark parity.
+pub fn render_privacy_policy_html(
+    app_name: str,
+    company_name: str,
+    contact_email: str,
+    effective_date: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1792u64 + app_name.len() * 3u64 + company_name.len() * 2u64 + contact_email.len() * 2u64)
+    push_legal_header(mut out, "gz-privacy-title", "Privacy Policy", "Controller", app_name, company_name, effective_date)
+    out.push_str("<section><h2>1. Data We Collect</h2><p>")
+    push_escaped_trimmed(mut out, company_name)
+    out.push_str(" processes only the minimum account, workspace, billing metadata, and security telemetry required to operate ")
+    push_escaped_trimmed(mut out, app_name)
+    out.push_str(". Credentials, magic-link tokens, and API keys are stored strictly as cryptographic hashes.</p></section><section><h2>2. Legal Bases (GDPR &amp; LGPD)</h2><ul><li><strong>Contract performance:</strong> account authentication, workspace administration, and core service delivery.</li><li><strong>Consent:</strong> optional product analytics cookies, marketing email, and WhatsApp updates, revocable at any time.</li><li><strong>Legal obligation &amp; security:</strong> fraud prevention, billing records, and audit trails.</li></ul></section><section><h2>3. Your Privacy Rights</h2><p>Under the EU/UK GDPR, Brazil LGPD, and applicable privacy laws, you may request one-click portable data export, correction, consent withdrawal, or permanent erasure (&ldquo;Right to be Forgotten&rdquo;) with a verifiable cryptographic erasure receipt.</p></section><section><h2>4. Cookies &amp; Attribution</h2><p>Essential cookies keep you signed in and protect against cross-site request forgery. Optional analytics cookies are disabled unless you explicitly choose Accept Analytics.</p></section><section><h2>5. Retention, Security &amp; Contact</h2><p>Data is encrypted in transit and in offsite backups. For privacy inquiries or rights requests, contact ")
+    push_contact_link(mut out, contact_email)
+    out.push_str(".</p></section></article>")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Renders an accessible, XSS-escaped Terms of Service HTML article styled with
+/// `getzeny.ui` tokens for WCAG 2.2 AA light/dark parity.
+pub fn render_terms_html(
+    app_name: str,
+    company_name: str,
+    contact_email: str,
+    effective_date: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1664u64 + app_name.len() * 3u64 + company_name.len() * 3u64 + contact_email.len() * 2u64)
+    push_legal_header(mut out, "gz-terms-title", "Terms of Service", "Provider", app_name, company_name, effective_date)
+    out.push_str("<section><h2>1. Agreement to Terms</h2><p>By accessing or using ")
+    push_escaped_trimmed(mut out, app_name)
+    out.push_str(", you agree to these Terms with ")
+    push_escaped_trimmed(mut out, company_name)
+    out.push_str(". If you use the service on behalf of an organization, you confirm authority to bind that organization.</p></section><section><h2>2. Accounts &amp; Acceptable Use</h2><p>You are responsible for safeguarding access credentials and API keys. You must not abuse rate limits, attempt unauthorized cross-tenant access, or violate applicable law.</p></section><section><h2>3. Subscriptions, Billing &amp; Cancellation</h2><p>Paid plans renew according to the cycle shown at checkout and may be cancelled at any time before the next renewal period. Refunds follow applicable consumer law and published policy.</p></section><section><h2>4. Intellectual Property &amp; Data Ownership</h2><p>You retain full ownership of the content and data you upload to ")
+    push_escaped_trimmed(mut out, app_name)
+    out.push_str(". ")
+    push_escaped_trimmed(mut out, company_name)
+    out.push_str(" retains ownership of the software, brand, and platform infrastructure.</p></section><section><h2>5. Warranties, Liability &amp; Contact</h2><p>The service is provided &ldquo;as is&rdquo; to the maximum extent permitted by law. Questions regarding these Terms may be directed to ")
+    push_contact_link(mut out, contact_email)
+    out.push_str(".</p></section></article>")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Renders a compact, accessible, zero-dark-pattern cookie consent banner.
+/// Strictly CSP-safe: emits ZERO inline `<script>` tags and ZERO `on*=` event handlers.
+/// All three choices (`Reject All`, `Essential Only`, `Accept Analytics`) carry equal
+/// visual weight and 44px minimum tap targets.
+pub fn render_consent_banner_html(privacy_url: str) -> str {
+    let raw: [u8] = privacy_url
+    let (lo, hi) = trim_ascii_ws(raw)
+    let valid = is_valid_legal_url_span(raw, lo, hi)
+    let out = std.bytes.Bytes.with_capacity(768u64 + (if valid { hi - lo } else { 8u64 }))
+    out.push_str("<aside class=\"gz-consent-banner\" role=\"region\" aria-label=\"Cookie preferences\" data-gz-consent-banner><p class=\"gz-consent-copy\">We use essential cookies to keep your session secure and optional analytics cookies only if you allow them. Read our <a href=\"")
+    if valid {
+        push_escaped_span(mut out, raw, lo, hi)
+    } else {
+        out.push_str("/privacy")
+    }
+    out.push_str("\">Privacy Policy</a>.</p><form class=\"gz-consent-actions\" method=\"post\" action=\"/api/privacy/consent\" data-gz-consent-form><button type=\"submit\" name=\"choice\" value=\"reject\" class=\"gz-btn mo-press\" data-gz-consent=\"reject\">Reject All</button><button type=\"submit\" name=\"choice\" value=\"essential\" class=\"gz-btn mo-press\" data-gz-consent=\"essential\">Essential Only</button><button type=\"submit\" name=\"choice\" value=\"analytics\" class=\"gz-btn mo-press\" data-gz-consent=\"analytics\">Accept Analytics</button></form></aside>")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}

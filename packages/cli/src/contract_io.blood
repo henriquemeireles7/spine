@@ -1,0 +1,402 @@
+/// JSON contract serialization and `getzeny.contract.ContractSpec` bridge for `spine` CLI.
+namespace spine.cli
+
+@derive(std.Json, Eq, Show)
+pub struct ContractFieldDoc {
+    pub name: str
+    pub ty: str = "str"
+    pub required: bool = true
+    pub description: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContractActionDoc {
+    pub name: str
+    pub summary: str = ""
+    pub kind: str = "query"
+    pub method: str = "GET"
+    pub path: str = "/"
+    pub auth_role: str = "member"
+    pub idempotent: bool = false
+    pub money_gated: bool = false
+    pub dry_run_default: bool = false
+    pub inputs: Vec<ContractFieldDoc> = []
+    pub outputs: Vec<ContractFieldDoc> = []
+    pub errors: Vec<str> = []
+    pub domain_file: str = ""
+    pub handler_file: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContractTableDoc {
+    pub name: str
+    pub tenant_scoped: bool = true
+    pub shared: bool = false
+    pub description: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContractJsonDoc {
+    pub schema: str = "spine.contract.v1"
+    pub app_name: str
+    pub r#namespace: str
+    pub version: str = "0.1.0"
+    pub profile: str = "saas"
+    pub base_url: str = "http://127.0.0.1:8080"
+    pub actions: Vec<ContractActionDoc> = []
+    pub tables: Vec<ContractTableDoc> = []
+    pub flows: Vec<str> = []
+    pub custom_routes: Vec<str> = []
+}
+
+priv fn field_type_to_str(ty: getzeny.contract.FieldType) -> str {
+    match ty {
+        .Str => "str"
+        .Int => "int"
+        .Bool => "bool"
+        .Cents => "cents"
+        .TenantId => "tenant_id"
+        .UserId => "user_id"
+        .Json => "json"
+    }
+}
+
+priv fn parse_field_type(raw: str) -> Result<getzeny.contract.FieldType, str> {
+    let k = raw.trim().lower()
+    if k == "str" || k == "string" { return .Ok(.Str) }
+    if k == "int" || k == "i64" || k == "integer" { return .Ok(.Int) }
+    if k == "bool" || k == "boolean" { return .Ok(.Bool) }
+    if k == "cents" { return .Ok(.Cents) }
+    if k == "tenant_id" || k == "tenantid" { return .Ok(.TenantId) }
+    if k == "user_id" || k == "userid" { return .Ok(.UserId) }
+    if k == "json" || k == "object" { return .Ok(.Json) }
+    .Err("unknown contract field type '${raw}'")
+}
+
+priv fn action_kind_to_str(kind: getzeny.contract.ActionKind) -> str {
+    match kind {
+        .Query => "query"
+        .Command => "command"
+    }
+}
+
+priv fn parse_action_kind(raw: str) -> Result<getzeny.contract.ActionKind, str> {
+    let k = raw.trim().lower()
+    if k == "query" { return .Ok(.Query) }
+    if k == "command" { return .Ok(.Command) }
+    .Err("unknown contract action kind '${raw}' (expected 'query' or 'command')")
+}
+
+priv fn push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    out.push_byte(34u8)
+    let copied: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == 34u8 || b == 92u8 || b < 32u8 {
+            if i > copied { out.push_bytes(raw[copied..i]) }
+            if b == 34u8 { out.push_str("\\\"") }
+            else if b == 92u8 { out.push_str("\\\\") }
+            else if b == 10u8 { out.push_str("\\n") }
+            else if b == 13u8 { out.push_str("\\r") }
+            else if b == 9u8 { out.push_str("\\t") }
+            else { out.push_byte(32u8) }
+            copied = i + 1u64
+        }
+        i += 1u64
+    }
+    if copied < n { out.push_bytes(raw[copied..n]) }
+    out.push_byte(34u8)
+}
+
+priv fn push_contract_fields_json(mut out: std.bytes.Bytes, fields: [getzeny.contract.FieldSpec]) {
+    if fields.is_empty() {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    let i: u64 = 0u64
+    for f in fields {
+        if i > 0u64 { out.push_str(",\n") }
+        out.push_str("        {\"name\": ")
+        push_json_escaped_str(mut out, f.name)
+        out.push_str(", \"ty\": ")
+        push_json_escaped_str(mut out, field_type_to_str(f.ty))
+        out.push_str(", \"required\": ")
+        out.push_str(if f.required { "true" } else { "false" })
+        out.push_str(", \"description\": ")
+        push_json_escaped_str(mut out, f.description)
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_str("\n      ]")
+}
+
+priv fn push_str_array_json(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    for item in items {
+        if i > 0u64 { out.push_str(", ") }
+        push_json_escaped_str(mut out, item)
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+priv fn push_contract_action_json(mut out: std.bytes.Bytes, a: getzeny.contract.ActionSpec) {
+    out.push_str("    {\n      \"name\": ")
+    push_json_escaped_str(mut out, a.name)
+    out.push_str(",\n      \"summary\": ")
+    push_json_escaped_str(mut out, a.summary)
+    out.push_str(",\n      \"kind\": ")
+    push_json_escaped_str(mut out, action_kind_to_str(a.kind))
+    out.push_str(",\n      \"method\": ")
+    push_json_escaped_str(mut out, a.method)
+    out.push_str(",\n      \"path\": ")
+    push_json_escaped_str(mut out, a.path)
+    out.push_str(",\n      \"auth_role\": ")
+    push_json_escaped_str(mut out, a.auth_role)
+    out.push_str(",\n      \"idempotent\": ")
+    out.push_str(if a.idempotent { "true" } else { "false" })
+    out.push_str(",\n      \"money_gated\": ")
+    out.push_str(if a.money_gated { "true" } else { "false" })
+    out.push_str(",\n      \"dry_run_default\": ")
+    out.push_str(if a.dry_run_default { "true" } else { "false" })
+    out.push_str(",\n      \"inputs\": ")
+    push_contract_fields_json(mut out, a.inputs.view_of())
+    out.push_str(",\n      \"outputs\": ")
+    push_contract_fields_json(mut out, a.outputs.view_of())
+    out.push_str(",\n      \"errors\": ")
+    push_str_array_json(mut out, a.errors.view_of())
+    out.push_str(",\n      \"domain_file\": ")
+    push_json_escaped_str(mut out, a.domain_file)
+    out.push_str(",\n      \"handler_file\": ")
+    push_json_escaped_str(mut out, a.handler_file)
+    out.push_str("\n    }")
+}
+
+priv fn push_contract_tables_json(mut out: std.bytes.Bytes, tables: [getzeny.contract.TableSpec]) {
+    if tables.is_empty() {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    let i: u64 = 0u64
+    for t in tables {
+        if i > 0u64 { out.push_str(",\n") }
+        out.push_str("    {\"name\": ")
+        push_json_escaped_str(mut out, t.name)
+        out.push_str(", \"tenant_scoped\": ")
+        out.push_str(if t.tenant_scoped { "true" } else { "false" })
+        out.push_str(", \"shared\": ")
+        out.push_str(if t.shared { "true" } else { "false" })
+        out.push_str(", \"description\": ")
+        push_json_escaped_str(mut out, t.description)
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_str("\n  ]")
+}
+
+pub fn encode_contract_spec_json(spec: getzeny.contract.ContractSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64 + spec.actions.len() * 512u64)
+    out.push_str("{\n  \"schema\": \"spine.contract.v1\",\n  \"app_name\": ")
+    push_json_escaped_str(mut out, spec.app_name)
+    out.push_str(",\n  \"namespace\": ")
+    push_json_escaped_str(mut out, spec.r#namespace)
+    out.push_str(",\n  \"version\": ")
+    push_json_escaped_str(mut out, spec.version)
+    out.push_str(",\n  \"profile\": ")
+    push_json_escaped_str(mut out, spec.profile)
+    out.push_str(",\n  \"base_url\": ")
+    push_json_escaped_str(mut out, spec.base_url)
+    out.push_str(",\n  \"actions\": [")
+    if !spec.actions.is_empty() {
+        out.push_byte(10u8)
+        let ai: u64 = 0u64
+        for a in spec.actions {
+            if ai > 0u64 { out.push_str(",\n") }
+            push_contract_action_json(mut out, a)
+            ai += 1u64
+        }
+        out.push_str("\n  ")
+    }
+    out.push_str("],\n  \"tables\": ")
+    push_contract_tables_json(mut out, spec.tables.view_of())
+    out.push_str(",\n  \"flows\": ")
+    push_str_array_json(mut out, spec.flows.view_of())
+    out.push_str(",\n  \"custom_routes\": ")
+    push_str_array_json(mut out, spec.custom_routes.view_of())
+    out.push_str("\n}\n")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{}\n" }
+}
+
+priv fn docs_to_fields(docs: [ContractFieldDoc]) -> Result<Vec<getzeny.contract.FieldSpec>, str> {
+    let out: Vec<getzeny.contract.FieldSpec> = []
+    for d in docs {
+        let ty = parse_field_type(d.ty)?
+        out.push(getzeny.contract.FieldSpec {
+            name: d.name.clone(),
+            ty: ty,
+            required: d.required,
+            description: d.description.clone(),
+        })
+    }
+    .Ok(out)
+}
+
+pub fn parse_contract_spec_json(text: str) -> Result<getzeny.contract.ContractSpec, str> {
+    let doc = try {
+        std.json.decode<ContractJsonDoc>(text.trim())?
+    } catch {
+        std.json.Bad { .. } => return .Err("contract file is not valid spine.contract.v1 JSON")
+    }
+    let actions: Vec<getzeny.contract.ActionSpec> = []
+    for a in doc.actions {
+        let kind = parse_action_kind(a.kind)?
+        let inputs = docs_to_fields(a.inputs.view_of())?
+        let outputs = docs_to_fields(a.outputs.view_of())?
+        actions.push(getzeny.contract.ActionSpec {
+            name: a.name.clone(),
+            summary: a.summary.clone(),
+            kind: kind,
+            method: a.method.clone(),
+            path: a.path.clone(),
+            auth_role: a.auth_role.clone(),
+            idempotent: a.idempotent,
+            money_gated: a.money_gated,
+            dry_run_default: a.dry_run_default,
+            inputs: inputs,
+            outputs: outputs,
+            errors: a.errors.clone(),
+            domain_file: a.domain_file.clone(),
+            handler_file: a.handler_file.clone(),
+        })
+    }
+    let tables: Vec<getzeny.contract.TableSpec> = []
+    for t in doc.tables {
+        tables.push(getzeny.contract.TableSpec {
+            name: t.name.clone(),
+            tenant_scoped: t.tenant_scoped,
+            shared: t.shared,
+            description: t.description.clone(),
+        })
+    }
+    .Ok(getzeny.contract.ContractSpec {
+        app_name: doc.app_name,
+        r#namespace: doc.r#namespace,
+        version: doc.version,
+        profile: doc.profile,
+        base_url: doc.base_url,
+        actions: actions,
+        tables: tables,
+        flows: doc.flows,
+        custom_routes: doc.custom_routes,
+    })
+}
+
+priv fn default_contract_actions(manifest: SpineManifest) -> Vec<getzeny.contract.ActionSpec> {
+    let actions: Vec<getzeny.contract.ActionSpec> = [
+        getzeny.contract.ActionSpec {
+            name: "health_status",
+            summary: "Check application liveness and metadata",
+            kind: .Query,
+            method: "GET",
+            path: "/api/health",
+            auth_role: "public",
+            idempotent: true,
+            money_gated: false,
+            dry_run_default: false,
+            inputs: [],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "ok", ty: .Bool, required: true, description: "Healthy status" },
+                getzeny.contract.FieldSpec { name: "app", ty: .Str, required: true, description: "Application slug" },
+            ],
+            errors: [],
+            domain_file: "domain/mod.blood",
+            handler_file: "surfaces/mod.blood",
+        },
+    ]
+    if manifest.profile == "saas" || manifest.profile == "ai" {
+        actions.push(getzeny.contract.ActionSpec {
+            name: "create_checkout",
+            summary: "Create a test-locked checkout session",
+            kind: .Command,
+            method: "POST",
+            path: "/api/checkout",
+            auth_role: "member",
+            idempotent: true,
+            money_gated: manifest.money_gated,
+            dry_run_default: true,
+            inputs: [
+                getzeny.contract.FieldSpec { name: "tenant_id", ty: .TenantId, required: true, description: "Tenant identifier" },
+                getzeny.contract.FieldSpec { name: "amount_cents", ty: .Cents, required: true, description: "Amount in minor units" },
+            ],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "checkout_id", ty: .Str, required: true, description: "Checkout session ID" },
+            ],
+            errors: ["INVALID_INPUT", "MONEY_GATE_LOCKED"],
+            domain_file: "domain/mod.blood",
+            handler_file: "surfaces/mod.blood",
+        })
+    } else if manifest.profile != "site" {
+        actions.push(getzeny.contract.ActionSpec {
+            name: "runtime_status",
+            summary: "Inspect authenticated runtime status",
+            kind: .Query,
+            method: "GET",
+            path: "/api/status",
+            auth_role: "member",
+            idempotent: true,
+            money_gated: false,
+            dry_run_default: false,
+            inputs: [],
+            outputs: [
+                getzeny.contract.FieldSpec { name: "status", ty: .Str, required: true, description: "Runtime state" },
+            ],
+            errors: ["UNAUTHORIZED"],
+            domain_file: "domain/mod.blood",
+            handler_file: "surfaces/mod.blood",
+        })
+    }
+    actions
+}
+
+pub fn default_contract_spec(manifest: SpineManifest) -> getzeny.contract.ContractSpec {
+    let ident = slug_to_ident(manifest.slug)
+    let tables: Vec<getzeny.contract.TableSpec> = if manifest.profile == "site" {
+        []
+    } else {
+        [
+            getzeny.contract.TableSpec {
+                name: "records",
+                tenant_scoped: true,
+                shared: false,
+                description: "Primary tenant-scoped records",
+            },
+        ]
+    }
+    let flows: Vec<str> = if is_stateful_profile(manifest.profile) {
+        ["onboarding", "lifecycle"]
+    } else {
+        []
+    }
+    let custom_routes: Vec<str> = if manifest.profile == "site" {
+        ["GET /", "GET /sitemap.xml", "GET /robots.txt"]
+    } else {
+        ["GET /", "GET /healthz", "GET /readyz"]
+    }
+    getzeny.contract.ContractSpec {
+        app_name: manifest.slug.clone(),
+        r#namespace: "${ident}.generated",
+        version: manifest.version.clone(),
+        profile: manifest.profile.clone(),
+        base_url: "http://127.0.0.1:8080",
+        actions: default_contract_actions(manifest),
+        tables: tables,
+        flows: flows,
+        custom_routes: custom_routes,
+    }
+}

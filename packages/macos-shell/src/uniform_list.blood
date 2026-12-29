@@ -1,0 +1,284 @@
+namespace getzeny.macos_shell
+
+pub const MAX_OVERSCAN_ITEMS: u64 = 1024u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScrollAlign {
+    Nearest,
+    Start,
+    Center,
+    End,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ListState {
+    pub item_count: u64
+    pub item_height_px: f64
+    pub viewport_height_px: f64
+    pub scroll_offset_px: f64
+    pub overscan_items: u64
+    pub selected_index: Option<u64>
+    pub anchor_index: Option<u64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VisibleRange {
+    pub start_index: u64
+    pub end_index: u64
+    pub first_visible: u64
+    pub last_visible: u64
+    pub top_spacer_px: f64
+    pub bottom_spacer_px: f64
+    pub total_height_px: f64
+    pub rendered_count: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VirtualRow {
+    pub index: u64
+    pub y_px: f64
+    pub height_px: f64
+    pub selected: bool
+    pub is_overscan: bool
+}
+
+/// Fail-closed constructor for a virtualized uniform-height list state.
+pub fn new_list_state(
+    item_count: u64,
+    item_height_px: f64,
+    viewport_height_px: f64,
+    overscan_items: u64,
+) -> Result<ListState, str> {
+    if !std.f64.is_finite(item_height_px) || item_height_px <= 0.0 {
+        return .Err("item_height_px must be finite and > 0")
+    }
+    if !std.f64.is_finite(viewport_height_px) || viewport_height_px < 0.0 {
+        return .Err("viewport_height_px must be finite and >= 0")
+    }
+    if overscan_items > MAX_OVERSCAN_ITEMS {
+        return .Err("overscan_items exceeds maximum of ${MAX_OVERSCAN_ITEMS}")
+    }
+    if item_count > 0u64 && !std.f64.is_finite(item_count.to_f64() * item_height_px) {
+        return .Err("total virtual list height overflows finite f64")
+    }
+    .Ok(ListState {
+        item_count: item_count,
+        item_height_px: item_height_px,
+        viewport_height_px: viewport_height_px,
+        scroll_offset_px: 0.0,
+        overscan_items: overscan_items,
+        selected_index: .None,
+        anchor_index: .None,
+    })
+}
+
+/// Returns the maximum valid scroll offset in pixels in O(1) time.
+pub fn max_scroll_offset(state: ListState) -> f64 {
+    if state.item_count == 0u64 || !std.f64.is_finite(state.item_height_px) || state.item_height_px <= 0.0 {
+        return 0.0
+    }
+    let total = state.item_count.to_f64() * state.item_height_px
+    if !std.f64.is_finite(total) || !std.f64.is_finite(state.viewport_height_px) {
+        return 0.0
+    }
+    if total <= state.viewport_height_px { 0.0 } else { total - state.viewport_height_px }
+}
+
+priv fn clamp_list_offset(state: ListState, offset_px: f64) -> f64 {
+    if !std.f64.is_finite(offset_px) || offset_px <= 0.0 { return 0.0 }
+    let max_off = max_scroll_offset(state)
+    if offset_px > max_off { max_off } else { offset_px }
+}
+
+/// Sets the scroll offset, rejecting non-finite inputs and clamping to [0, max_scroll_offset].
+pub fn set_scroll_offset(mut state: ListState, offset_px: f64) {
+    if !std.f64.is_finite(offset_px) { return }
+    state.scroll_offset_px = clamp_list_offset(state, offset_px)
+}
+
+/// Adjusts scroll offset by delta_px, rejecting non-finite inputs and clamping in O(1).
+pub fn scroll_by(mut state: ListState, delta_px: f64) {
+    if !std.f64.is_finite(delta_px) { return }
+    let next = state.scroll_offset_px + delta_px
+    if !std.f64.is_finite(next) { return }
+    state.scroll_offset_px = clamp_list_offset(state, next)
+}
+
+/// Updates the total item count and clamps scroll offset and selection bounds in O(1).
+pub fn set_item_count(mut state: ListState, count: u64) {
+    state.item_count = count
+    state.scroll_offset_px = clamp_list_offset(state, state.scroll_offset_px)
+    match state.selected_index {
+        .Some(idx) => {
+            if idx >= count { state.selected_index = .None }
+        }
+        .None => {}
+    }
+    match state.anchor_index {
+        .Some(idx) => {
+            if idx >= count { state.anchor_index = .None }
+        }
+        .None => {}
+    }
+}
+
+/// Updates the viewport height (ignoring NaN/Inf/negative) and re-clamps scroll offset in O(1).
+pub fn set_viewport_height(mut state: ListState, height_px: f64) {
+    if !std.f64.is_finite(height_px) || height_px < 0.0 { return }
+    state.viewport_height_px = height_px
+    state.scroll_offset_px = clamp_list_offset(state, state.scroll_offset_px)
+}
+
+priv fn target_scroll_for_align(state: ListState, item_top: f64, align: ScrollAlign) -> f64 {
+    let item_bottom = item_top + state.item_height_px
+    match align {
+        .Start => item_top
+        .End => item_bottom - state.viewport_height_px
+        .Center => item_top - ((state.viewport_height_px - state.item_height_px) * 0.5)
+        .Nearest => {
+            if item_top < state.scroll_offset_px {
+                item_top
+            } else if item_bottom > state.scroll_offset_px + state.viewport_height_px {
+                item_bottom - state.viewport_height_px
+            } else {
+                state.scroll_offset_px
+            }
+        }
+    }
+}
+
+/// Scrolls the list so the given item index is positioned according to align.
+pub fn scroll_to_item(mut state: ListState, index: u64, align: ScrollAlign) -> bool {
+    if index >= state.item_count { return false }
+    let item_top = index.to_f64() * state.item_height_px
+    let target = target_scroll_for_align(state, item_top, align)
+    state.scroll_offset_px = clamp_list_offset(state, target)
+    true
+}
+
+priv fn safe_floor_u64(v: f64, cap: u64) -> u64 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0u64 }
+    let f = std.f64.floor(v)
+    if f >= cap.to_f64() { return cap }
+    f.to_u64()
+}
+
+priv fn safe_ceil_u64(v: f64, cap: u64) -> u64 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0u64 }
+    let c = std.f64.ceil(v)
+    if c >= cap.to_f64() { return cap }
+    c.to_u64()
+}
+
+/// Computes the exact visible and overscanned index range plus spacer heights in O(1) time.
+pub fn compute_visible_range(state: ListState) -> VisibleRange {
+    let raw_total = if state.item_count == 0u64 { 0.0 } else { state.item_count.to_f64() * state.item_height_px }
+    if state.item_count == 0u64 || state.viewport_height_px <= 0.0 || !std.f64.is_finite(state.item_height_px)
+        || state.item_height_px <= 0.0 || !std.f64.is_finite(raw_total) || !std.f64.is_finite(state.viewport_height_px)
+    {
+        return VisibleRange {
+            start_index: 0u64,
+            end_index: 0u64,
+            first_visible: 0u64,
+            last_visible: 0u64,
+            top_spacer_px: 0.0,
+            bottom_spacer_px: if std.f64.is_finite(raw_total) { raw_total } else { 0.0 },
+            total_height_px: if std.f64.is_finite(raw_total) { raw_total } else { 0.0 },
+            rendered_count: 0u64,
+        }
+    }
+    let max_off = if raw_total <= state.viewport_height_px { 0.0 } else { raw_total - state.viewport_height_px }
+    let clamped_off = if !std.f64.is_finite(state.scroll_offset_px) || state.scroll_offset_px <= 0.0 {
+        0.0
+    } else if state.scroll_offset_px > max_off {
+        max_off
+    } else {
+        state.scroll_offset_px
+    }
+    let inv_h = 1.0 / state.item_height_px
+    let first_vis = safe_floor_u64(clamped_off * inv_h, state.item_count - 1u64)
+    let vis_end_excl = safe_ceil_u64((clamped_off + state.viewport_height_px) * inv_h, state.item_count)
+    let last_vis = if vis_end_excl > first_vis { vis_end_excl - 1u64 } else { first_vis }
+    let overscan = if state.overscan_items > MAX_OVERSCAN_ITEMS { MAX_OVERSCAN_ITEMS } else { state.overscan_items }
+    let start_idx = if first_vis > overscan { first_vis - overscan } else { 0u64 }
+    let end_idx = if state.item_count - vis_end_excl < overscan { state.item_count } else { vis_end_excl + overscan }
+    let rendered = end_idx - start_idx
+    VisibleRange {
+        start_index: start_idx,
+        end_index: end_idx,
+        first_visible: first_vis,
+        last_visible: last_vis,
+        top_spacer_px: start_idx.to_f64() * state.item_height_px,
+        bottom_spacer_px: (state.item_count - end_idx).to_f64() * state.item_height_px,
+        total_height_px: raw_total,
+        rendered_count: rendered,
+    }
+}
+
+/// Selects the given index (if in bounds) and scrolls minimally to reveal it.
+pub fn select_index(mut state: ListState, index: u64) -> bool {
+    if index >= state.item_count { return false }
+    state.selected_index = .Some(index)
+    if state.anchor_index.is_none() {
+        state.anchor_index = .Some(index)
+    }
+    let _scrolled = scroll_to_item(mut state, index, .Nearest)
+    true
+}
+
+priv fn step_u64_clamped(cur: u64, delta: i64, max_idx: u64) -> u64 {
+    if delta >= 0i64 {
+        let step = delta.to_u64()
+        if step >= max_idx - cur { max_idx } else { cur + step }
+    } else {
+        let neg_step = if delta == -9223372036854775807i64 - 1i64 { max_idx } else { (0i64 - delta).to_u64() }
+        if neg_step >= cur { 0u64 } else { cur - neg_step }
+    }
+}
+
+/// Moves the current selection by delta rows (clamped to valid bounds) and reveals it.
+pub fn move_selection(mut state: ListState, delta: i64) -> Option<u64> {
+    if state.item_count == 0u64 {
+        state.selected_index = .None
+        return .None
+    }
+    let max_idx = state.item_count - 1u64
+    let next_idx = match state.selected_index {
+        .Some(cur) => step_u64_clamped(cur, delta, max_idx)
+        .None => if delta < 0i64 { max_idx } else { 0u64 }
+    }
+    let _ok = select_index(mut state, next_idx)
+    .Some(next_idx)
+}
+
+/// Moves selection forward or backward by one full viewport page of rows.
+pub fn page_selection(mut state: ListState, forward: bool) -> Option<u64> {
+    if state.item_count == 0u64 { return .None }
+    let raw_page = safe_floor_u64(state.viewport_height_px / state.item_height_px, state.item_count)
+    let page = if raw_page < 1u64 { 1u64 } else if raw_page > 1_000_000u64 { 1_000_000u64 } else { raw_page }
+    let delta = if forward { page.to_i64() } else { 0i64 - page.to_i64() }
+    move_selection(mut state, delta)
+}
+
+/// Materializes ONLY the virtualized [start_index..end_index) rows in O(visible + 2*overscan) time.
+pub fn materialize_uniform_list(state: ListState) -> Vec<VirtualRow> {
+    let range = compute_visible_range(state)
+    let rows: Vec<VirtualRow> = Vec.with_capacity(range.rendered_count)
+    let idx = range.start_index
+    while idx < range.end_index {
+        let is_sel = match state.selected_index {
+            .Some(sel) => sel == idx
+            .None => false
+        }
+        let overscan_flag = idx < range.first_visible || idx > range.last_visible
+        rows.push(VirtualRow {
+            index: idx,
+            y_px: idx.to_f64() * state.item_height_px,
+            height_px: state.item_height_px,
+            selected: is_sel,
+            is_overscan: overscan_flag,
+        })
+        idx = idx + 1u64
+    }
+    rows
+}

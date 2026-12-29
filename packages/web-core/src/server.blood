@@ -1,0 +1,658 @@
+namespace getzeny.web_core
+
+pub const DEFAULT_READ_TIMEOUT_MS: i64 = bloodkit.http.DEFAULT_READ_TIMEOUT_MS
+
+pub fn parse_ipv4_strict(host: str) -> Option<std.sys.Ipv4Addr> {
+    bloodkit.http.parse_ipv4_strict(host)
+}
+
+pub fn parse_ipv4(host: str) -> std.sys.Ipv4Addr {
+    if host.is_empty() || host == "localhost" {
+        return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+    }
+    match parse_ipv4_strict(host) {
+        .Some(ip) => ip
+        .None => std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+    }
+}
+
+pub fn bind_tcp_listener(host: str, port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(
+        std.sys.SocketAddr.V4 { ip: parse_ipv4(host), port: port },
+        std.sys.ListenOptions {},
+    )?
+    let actual_port = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    (move fd, actual_port)
+}
+
+priv fn find_crlf_crlf_from(bs: [u8], start: u64) -> Option<u64> {
+    find_header_end_from(bs, start)
+}
+
+priv fn find_crlf_crlf(bs: [u8]) -> Option<u64> {
+    find_crlf_crlf_from(bs, 0u64)
+}
+
+priv fn recv_chunk_deadline(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    chunk: u64,
+    deadline_ms: i64,
+) -> i64 needs { std.sys.Net, std.sys.Clock } {
+    let spins: u64 = 0u64
+    loop {
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, chunk)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => return n.to_i64()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if now_ms() >= deadline_ms { return -1i64 }
+                    let wait_ns = if spins < 4u64 { 200_000i64 } else if spins < 12u64 { 1_000_000i64 } else { 2_000_000i64 }
+                    spins += 1u64
+                    std.time.sleep(std.time.Duration { ns: wait_ns })
+                    continue
+                }
+                return 0i64
+            }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct RouteBodyCap {
+    pub prefix: str
+    pub max_bytes: u64
+}
+
+priv fn cap_hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8) + 10u8 }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8) + 10u8 }
+    255u8
+}
+
+priv fn cap_pct_decode(raw: str) -> str {
+    if !raw.contains("%") { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == '%' && i + 2u64 < n {
+            let hi = cap_hex_val(raw.byte(i + 1u64))
+            let lo = cap_hex_val(raw.byte(i + 2u64))
+            if hi < 16u8 && lo < 16u8 {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn cap_collapse_slashes(raw: str) -> str {
+    if !raw.contains("//") { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_slash = false
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == '/' {
+            if !prev_slash { out.push_byte('/') }
+            prev_slash = true
+        } else {
+            out.push_byte(b)
+            prev_slash = false
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn cap_resolve_dots(raw: str) -> str {
+    if !raw.contains("/.") { return raw.clone() }
+    let segs: Vec<str> = []
+    for seg in raw.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !segs.is_empty() { let _ = try segs.pop() }
+        } else {
+            segs.push(seg.clone())
+        }
+    }
+    if segs.is_empty() { return "/" }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for seg in segs {
+        out.push_byte('/')
+        out.push_bytes(seg)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn normalize_cap_path(raw: str) -> str {
+    let end = raw.len()
+    let i: u64 = 0u64
+    while i < end && raw.byte(i) != '?' && raw.byte(i) != '#' { i += 1u64 }
+    let trimmed = if i < end { raw[0u64..i].clone() } else { raw.clone() }
+    if !trimmed.contains("%") && !trimmed.contains("//") && !trimmed.contains("/.") {
+        return trimmed
+    }
+    cap_resolve_dots(cap_collapse_slashes(cap_pct_decode(trimmed)))
+}
+
+/// Longest matching path prefix wins; no match falls back to `default_max`.
+pub fn body_cap_for_path(caps: [RouteBodyCap], path: str, default_max: u64) -> u64 {
+    if caps.is_empty() { return default_max }
+    let norm = normalize_cap_path(path)
+    let best_len = 0u64
+    let best = default_max
+    for c in caps {
+        if !c.prefix.is_empty() && norm.starts_with(c.prefix) && c.prefix.len() > best_len {
+            best_len = c.prefix.len()
+            best = c.max_bytes
+        }
+    }
+    best
+}
+
+pub fn body_limit_message(cap: u64) -> str {
+    if cap % 1_048_576u64 == 0u64 { return "Request body exceeds ${cap / 1_048_576u64} MB limit" }
+    "Request body exceeds ${cap} byte limit"
+}
+
+priv fn request_line_raw_path(buf: [u8], hdr_pos: u64) -> str {
+    let sp1 = 0u64
+    while sp1 < hdr_pos && buf[sp1] != ' ' { sp1 += 1u64 }
+    let end = sp1 + 1u64
+    while end < hdr_pos && buf[end] != ' ' && buf[end] != '?' && buf[end] != '#' && buf[end] != 13u8 { end += 1u64 }
+    if sp1 + 1u64 >= end { return "" }
+    std.text.from_utf8_lossy(buf[(sp1 + 1u64)..end])
+}
+
+priv fn request_line_method(buf: [u8], hdr_pos: u64) -> str {
+    let sp1 = 0u64
+    while sp1 < hdr_pos && buf[sp1] != ' ' && buf[sp1] != 13u8 { sp1 += 1u64 }
+    if sp1 == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf[0u64..sp1])
+}
+
+priv fn parse_ascii_u64_cl_slice(buf: [u8], start: u64, end: u64, cap: u64) -> Result<u64, HttpResponse> {
+    let lo = start
+    let hi = end
+    while lo < hi && (buf[lo] == 32u8 || buf[lo] == 9u8) { lo += 1u64 }
+    while hi > lo && (buf[hi - 1u64] == 32u8 || buf[hi - 1u64] == 9u8) { hi -= 1u64 }
+    let len = hi - lo
+    if len == 0u64 || len > 10u64 {
+        return .Err(error_response(400u16, "Malformed or unsupported HTTP headers"))
+    }
+    let acc: u64 = 0u64
+    let i = lo
+    while i < hi {
+        let b = buf[i]
+        if b < 48u8 || b > 57u8 {
+            return .Err(error_response(400u16, "Malformed or unsupported HTTP headers"))
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    if acc > cap {
+        return .Err(error_response(413u16, body_limit_message(cap)))
+    }
+    .Ok(acc)
+}
+
+priv fn is_valid_hdr_name_slice(buf: [u8], start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    let i = start
+    while i < end {
+        let b = buf[i]
+        if b <= 32u8 || b >= 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn eq_ascii_ci_slice(buf: [u8], start: u64, end: u64, lower_target: [u8]) -> bool {
+    if end - start != lower_target.len() { return false }
+    let i: u64 = 0u64
+    while i < lower_target.len() {
+        if std.text.ascii_lower(buf[start + i]) != lower_target[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn find_crlf_line_end(buf: [u8], start: u64, limit: u64) -> (u64, u64) {
+    let i = start
+    while i + 1u64 < limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 {
+            return (i, i + 2u64)
+        }
+        i += 1u64
+    }
+    (limit, limit)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ExpectMode { None, Continue, Unsupported }
+
+@derive(Copy, Eq, Show)
+priv struct HeadMeta {
+    content_length: u64
+    expect: ExpectMode
+}
+
+priv fn parse_expect_mode(buf: [u8], start: u64, end: u64, prev: ExpectMode) -> ExpectMode {
+    let lo = start
+    let hi = end
+    while lo < hi && (buf[lo] == 32u8 || buf[lo] == 9u8) { lo += 1u64 }
+    while hi > lo && (buf[hi - 1u64] == 32u8 || buf[hi - 1u64] == 9u8) { hi -= 1u64 }
+    if lo >= hi { return prev }
+    if eq_ascii_ci_slice(buf, lo, hi, b"100-continue") {
+        if prev is .Unsupported { .Unsupported } else { .Continue }
+    } else {
+        .Unsupported
+    }
+}
+
+priv fn slice_has_bare_ctl_line(buf: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = buf[i]
+        if b == 13u8 || b == 10u8 || b == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn request_line_is_http11(buf: [u8], end: u64) -> bool {
+    end >= 9u64 && buf[end - 9u64] == 32u8 && eq_ascii_ci_slice(buf, end - 8u64, end, b"http/1.1")
+}
+
+priv struct HeadScanAcc {
+    seen_cl: bool = false
+    content_len: u64 = 0u64
+    expect: ExpectMode = ExpectMode.None
+}
+
+priv fn apply_head_meta_line(
+    buf: [u8],
+    cur: u64,
+    line_end: u64,
+    cap: u64,
+    mut acc: HeadScanAcc,
+) -> Result<(), HttpResponse> {
+    if slice_has_bare_ctl_line(buf, cur, line_end) {
+        return .Err(error_response(400u16, "Malformed or unsupported HTTP headers"))
+    }
+    let colon = cur
+    while colon < line_end && buf[colon] != 58u8 { colon += 1u64 }
+    if colon == cur || colon >= line_end || !is_valid_hdr_name_slice(buf, cur, colon) {
+        return .Err(error_response(400u16, "Malformed or unsupported HTTP headers"))
+    }
+    if eq_ascii_ci_slice(buf, cur, colon, b"transfer-encoding") {
+        return .Err(error_response(400u16, "Malformed or unsupported HTTP headers"))
+    }
+    if eq_ascii_ci_slice(buf, cur, colon, b"content-length") {
+        if acc.seen_cl { return .Err(error_response(400u16, "Malformed or unsupported HTTP headers")) }
+        acc.seen_cl = true
+        acc.content_len = parse_ascii_u64_cl_slice(buf, colon + 1u64, line_end, cap)?
+        return .Ok(())
+    }
+    if eq_ascii_ci_slice(buf, cur, colon, b"expect") {
+        acc.expect = parse_expect_mode(buf, colon + 1u64, line_end, acc.expect)
+    }
+    .Ok(())
+}
+
+priv fn extract_head_meta(buf: [u8], pos: u64, cap: u64) -> Result<HeadMeta, HttpResponse> {
+    let (req_end, cur) = find_crlf_line_end(buf, 0u64, pos)
+    if slice_has_bare_ctl_line(buf, 0u64, req_end) {
+        return .Err(error_response(400u16, "Malformed or unsupported HTTP headers"))
+    }
+    let acc = HeadScanAcc {}
+    while cur < pos {
+        let (line_end, next_cur) = find_crlf_line_end(buf, cur, pos)
+        if line_end > cur {
+            apply_head_meta_line(buf, cur, line_end, cap, mut acc)?
+        }
+        cur = next_cur
+    }
+    if acc.expect is .Unsupported {
+        return .Err(error_response(417u16, "Expectation Failed"))
+    }
+    let final_expect = if acc.expect is .Continue && !request_line_is_http11(buf, req_end) {
+        ExpectMode.None
+    } else {
+        acc.expect
+    }
+    .Ok(HeadMeta { content_length: acc.content_len, expect: final_expect })
+}
+
+priv fn trim_hdr_val(buf: [u8], start: u64, end: u64) -> str {
+    let lo = start
+    let hi = end
+    while lo < hi && (buf[lo] == 32u8 || buf[lo] == 9u8) { lo += 1u64 }
+    while hi > lo && (buf[hi - 1u64] == 32u8 || buf[hi - 1u64] == 9u8) { hi -= 1u64 }
+    if lo >= hi { return "" }
+    std.text.from_utf8_lossy(buf[lo..hi])
+}
+
+priv fn check_head_same_origin(buf: [u8], pos: u64, allowed_origin: str) -> Option<HttpResponse> {
+    let method = request_line_method(buf, pos)
+    if !is_mutation_method(method) { return .None }
+    let (_, cur) = find_crlf_line_end(buf, 0u64, pos)
+    let host = ""
+    let origin = ""
+    let hdrs: Vec<HttpHeader> = []
+    while cur < pos {
+        let (line_end, next_cur) = find_crlf_line_end(buf, cur, pos)
+        if line_end > cur {
+            let colon = cur
+            while colon < line_end && buf[colon] != 58u8 { colon += 1u64 }
+            if colon > cur && colon < line_end {
+                if eq_ascii_ci_slice(buf, cur, colon, b"host") {
+                    host = trim_hdr_val(buf, colon + 1u64, line_end)
+                } else if eq_ascii_ci_slice(buf, cur, colon, b"origin") {
+                    origin = trim_hdr_val(buf, colon + 1u64, line_end)
+                } else if eq_ascii_ci_slice(buf, cur, colon, b"sec-fetch-site") {
+                    hdrs.push(HttpHeader { name: "sec-fetch-site", value: trim_hdr_val(buf, colon + 1u64, line_end) })
+                } else if eq_ascii_ci_slice(buf, cur, colon, b"referer") {
+                    hdrs.push(HttpHeader { name: "referer", value: trim_hdr_val(buf, colon + 1u64, line_end) })
+                }
+            }
+        }
+        cur = next_cur
+    }
+    let pre = HttpRequest { method: method, path: "", query: "", host: host, origin: origin, headers: hdrs }
+    match check_same_origin_mutation(pre, allowed_origin) {
+        .Ok(()) => .None
+        .Err(denied) => .Some(denied)
+    }
+}
+
+priv fn maybe_send_continue(
+    fd: std.os.Fd,
+    expect: ExpectMode,
+    clen: u64,
+    buf_len: u64,
+    hdr_end: u64,
+) needs { std.sys.Net } {
+    if !(expect is .Continue) { return }
+    if clen == 0u64 || buf_len >= hdr_end + clen { return }
+    let msg = std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")
+    let _ = try std.sys.Net.send(fd, msg.view_of())
+}
+
+priv fn map_parse_err(err: bloodkit.http.ParseError, cap: u64) -> HttpResponse {
+    match err {
+        .PayloadTooLarge => error_response(413u16, body_limit_message(cap))
+        .HeadersTooLarge => error_response(431u16, "HTTP headers exceed 64 KB limit")
+        .Timeout => error_response(408u16, "Request read timed out")
+        .BadRequest | .Smuggling | .HeaderInjection => error_response(400u16, "Malformed or unsupported HTTP headers")
+    }
+}
+
+priv fn has_high_byte(buf: [u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        if buf[i] >= 128u8 { return true }
+    }
+    false
+}
+
+// The parser works on text. Binary bodies are parsed through a same-length ASCII mask so
+// Content-Length stays exact, then the raw bytes are handed to the handler untouched.
+priv fn parse_wire(buf: [u8], hdr_end: u64, end_idx: u64, cap: u64) -> Result<HttpRequest, HttpResponse> {
+    let binary = has_high_byte(buf, hdr_end, end_idx)
+    let wire = if !binary {
+        std.text.from_utf8_lossy(buf[0u64..end_idx])
+    } else {
+        let masked = std.bytes.Bytes.with_capacity(end_idx)
+        masked.push_bytes(buf[0u64..hdr_end])
+        for i in hdr_end..end_idx {
+            let b = buf[i]
+            masked.push_byte(if b >= 128u8 { '?' } else { b })
+        }
+        std.text.from_utf8_lossy(masked.view_of())
+    }
+    let req = match move bloodkit.http.parse_request_with_limits(wire, MAX_HTTP_HEADER_BYTES, cap) {
+        .Ok(br) => from_bloodkit_request(move br)
+        .Err(pe) => return .Err(map_parse_err(pe, cap))
+    }
+    if end_idx > hdr_end {
+        let raw = std.bytes.Bytes.with_capacity(end_idx - hdr_end)
+        raw.push_bytes(buf[hdr_end..end_idx])
+        if binary { req.body = std.text.from_utf8_lossy(raw.view_of()) }
+        req.body_bytes = raw.into_vec()
+    }
+    .Ok(move req)
+}
+
+priv fn finalize_fd_request(
+    buf: [u8],
+    have_headers: bool,
+    hdr_end: u64,
+    content_length: u64,
+    cap: u64,
+) -> Result<HttpRequest, HttpResponse> {
+    if buf.is_empty() || !have_headers {
+        return .Err(error_response(400u16, "Malformed HTTP request"))
+    }
+    if content_length > 0u64 && buf.len() < hdr_end + content_length {
+        return .Err(error_response(400u16, "Truncated HTTP request body"))
+    }
+    let end_idx = std.num.min(buf.len(), hdr_end + content_length)
+    let req = parse_wire(buf, hdr_end, end_idx, cap)?
+    .Ok(move req)
+}
+
+/// Outcome of one read: a request, an error response to send, or a clean close before any byte.
+pub enum ReadOutcome { Req(HttpRequest), Fail(HttpResponse), Eof }
+
+@derive(Eq, Show)
+pub struct ReadLimits {
+    pub timeout_ms: i64 = DEFAULT_READ_TIMEOUT_MS
+    pub max_body_bytes: u64 = MAX_HTTP_BODY_BYTES
+    pub body_caps: Vec<RouteBodyCap> = []
+    /// The socket is already non-blocking (set once at accept), so skip the per-request fcntl pair.
+    pub fd_ready: bool = false
+}
+
+priv fn recv_want(have_headers: bool, need: u64, have: u64) -> u64 {
+    if !have_headers { return 32_768u64 }
+    std.num.clamp(need - have, 1u64, 262_144u64)
+}
+
+priv struct BlockingHeadState {
+    have_headers: bool = false
+    hdr_end: u64 = 0u64
+    content_length: u64 = 0u64
+    cap: u64 = 0u64
+}
+
+priv fn try_parse_blocking_head(
+    fd: std.os.Fd,
+    buf: [u8],
+    lim: ReadLimits,
+    mut hs: BlockingHeadState,
+) -> Option<HttpResponse> needs { std.sys.Net } {
+    if find_crlf_crlf(buf) is .Some(pos) {
+        if pos + 4u64 > MAX_HTTP_HEADER_BYTES {
+            return .Some(error_response(431u16, "HTTP headers exceed 64 KB limit"))
+        }
+        hs.have_headers = true
+        hs.hdr_end = pos + 4u64
+        let raw_path = request_line_raw_path(buf, pos)
+        if !raw_path.is_empty() && !is_safe_path(raw_path) {
+            return .Some(error_response(400u16, "Unsafe request path"))
+        }
+        hs.cap = body_cap_for_path(lim.body_caps.view_of(), normalize_cap_path(raw_path), lim.max_body_bytes)
+        let meta = match extract_head_meta(buf, pos, hs.cap) {
+            .Ok(m) => m
+            .Err(res) => return .Some(res)
+        }
+        hs.content_length = meta.content_length
+        maybe_send_continue(fd, meta.expect, hs.content_length, buf.len(), hs.hdr_end)
+        return .None
+    }
+    if buf.len() >= MAX_HTTP_HEADER_BYTES {
+        return .Some(error_response(431u16, "HTTP headers exceed 64 KB limit"))
+    }
+    .None
+}
+
+pub fn read_http_request(fd: std.os.Fd, lim: ReadLimits) -> ReadOutcome needs { std.sys.Net, std.sys.Clock } {
+    if !lim.fd_ready { let _nb = try std.sys.Net.set_nonblocking(fd, true) }
+    let budget = if lim.timeout_ms <= 0i64 { DEFAULT_READ_TIMEOUT_MS } else { lim.timeout_ms }
+    let deadline = now_ms() + budget
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let hs = BlockingHeadState { cap: lim.max_body_bytes }
+    loop {
+        let n = recv_chunk_deadline(fd, mut buf, recv_want(hs.have_headers, hs.hdr_end + hs.content_length, buf.len()), deadline)
+        if n < 0i64 { return .Fail(error_response(408u16, "Request read timed out")) }
+        if n == 0i64 { break }
+        if !hs.have_headers {
+            if try_parse_blocking_head(fd, buf.view_of(), lim, mut hs) is .Some(err_res) { return .Fail(err_res) }
+        }
+        if hs.have_headers && buf.len() >= hs.hdr_end + hs.content_length { break }
+    }
+    if buf.is_empty() { return .Eof }
+    match move finalize_fd_request(buf.view_of(), hs.have_headers, hs.hdr_end, hs.content_length, hs.cap) {
+        .Ok(req) => .Req(move req)
+        .Err(res) => .Fail(res)
+    }
+}
+
+pub fn read_http_from_fd(fd: std.os.Fd, timeout_ms: i64) -> Result<HttpRequest, HttpResponse> needs { std.sys.Net, std.sys.Clock } {
+    match move read_http_request(fd, ReadLimits { timeout_ms: timeout_ms }) {
+        .Req(req) => .Ok(move req)
+        .Fail(res) => .Err(res)
+        .Eof => .Err(error_response(400u16, "Malformed HTTP request"))
+    }
+}
+
+/// Short-write safe: loops until every header and body byte (memory or file) is sent.
+pub fn write_http_to_fd(fd: std.os.Fd, res: HttpResponse) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ob = out_for_response(res, false)
+    if !flush_until(fd, mut ob, now_ms() + WRITE_TIMEOUT_MS) {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "write_http_to_fd" }
+    }
+}
+
+priv fn handle_http_conn(
+    move conn: std.os.Fd,
+    handler: (HttpRequest) -> HttpResponse,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move conn)
+    let res = match move read_http_from_fd(conn, DEFAULT_READ_TIMEOUT_MS) {
+        .Ok(req) => {
+            if !is_safe_path(req.path) {
+                error_response(400u16, "Unsafe request path")
+            } else {
+                handler(req)
+            }
+        }
+        .Err(err_res) => err_res
+    }
+    try {
+        write_http_to_fd(conn, res)?
+        std.sys.Net.shutdown_write(conn)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+pub fn serve_once(
+    listener: std.os.Fd,
+    handler: (HttpRequest) -> HttpResponse,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move accepted {
+        .Some(conn) => {
+            handle_http_conn(move conn, handler)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn serve_loop(
+    listener: std.os.Fd,
+    max_requests: u64,
+    handler: (HttpRequest) -> HttpResponse,
+) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let served = 0u64
+    loop {
+        if max_requests > 0u64 && served >= max_requests { break }
+        if !serve_once(listener, handler) { break }
+        served += 1u64
+    }
+    served
+}
+
+priv fn read_limits(cfg: PolledServerConfig, fd_ready: bool) -> ReadLimits {
+    ReadLimits { timeout_ms: cfg.read_timeout_ms, max_body_bytes: cfg.max_body_bytes, body_caps: cfg.body_caps.clone(), fd_ready: fd_ready }
+}
+
+priv fn serve_blocking_conn(
+    mut db: bsqlite.Database,
+    move conn: std.os.Fd,
+    cfg: PolledServerConfig,
+    handler: (mut bsqlite.Database, HttpRequest) -> HttpResponse,
+) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move conn)
+    let outcome = read_http_request(conn, read_limits(cfg, false))
+    if outcome is .Eof { return 0u64 }
+    let head_only = false
+    let res = match move outcome {
+        .Req(req) => {
+            head_only = req.method == "HEAD"
+            if !is_safe_path(req.path) { error_response(400u16, "Unsafe request path") } else { handler(mut db, req) }
+        }
+        .Fail(r) => r
+        .Eof => error_response(400u16, "Malformed HTTP request")
+    }
+    try {
+        write_polled_response(conn, secure_response(move res, cfg.security), head_only)?
+        std.sys.Net.shutdown_write(conn)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    1u64
+}
+
+priv fn fallback_loop_db(
+    listener: std.os.Fd,
+    mut db: bsqlite.Database,
+    cfg: PolledServerConfig,
+    handler: (mut bsqlite.Database, HttpRequest) -> HttpResponse,
+) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let served = 0u64
+    loop {
+        if cfg.max_requests > 0u64 && served >= cfg.max_requests { break }
+        let got: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Invalid { break }
+                .None
+            }
+        }
+        match move got {
+            .Some(c) => served += serve_blocking_conn(mut db, move c, cfg, handler)
+            .None => ()
+        }
+    }
+    served
+}

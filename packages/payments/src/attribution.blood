@@ -1,0 +1,212 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Payments v3: Revenue Attribution & Invoice Receipt Metadata
+// ---------------------------------------------------------------------------
+
+priv const MAX_UTM_LEN: u64 = 128u64
+priv const MAX_CLICK_ID_LEN: u64 = 256u64
+
+@derive(std.Json, Eq, Show)
+pub struct AttributionMeta {
+    pub utm_source: str = ""
+    pub utm_medium: str = ""
+    pub utm_campaign: str = ""
+    pub fbclid: str = ""
+    pub gclid: str = ""
+    pub ref_code: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RevenueAttributionInput {
+    pub project_id: str
+    pub provider: str
+    pub event_id: str
+    pub invoice_id: str
+    pub customer_ref: str
+    pub plan_code: str = ""
+    pub gross_cents: i64
+    pub net_cents: i64
+    pub currency: str
+    pub payment_method: str = "card"
+    pub occurred_at_s: i64
+    pub attribution: AttributionMeta
+}
+
+priv fn is_safe_attr_byte(b: u8) -> bool {
+    let alnum = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+    alnum || b == 45u8 || b == 95u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 43u8 || b == 61u8
+}
+
+pub fn sanitize_attribution_value(raw: str, max_len: u64) -> str {
+    let n = raw.len()
+    if n == 0u64 || max_len == 0u64 {
+        return ""
+    }
+    let cap = if n < max_len { n } else { max_len }
+    let scan_limit = max_len * 4u64
+    let end = if n < scan_limit { n } else { scan_limit }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let i: u64 = 0u64
+    let written: u64 = 0u64
+    while i < end && written < max_len {
+        let b = raw.byte(i)
+        if is_safe_attr_byte(b) {
+            out.push_byte(b)
+            written += 1u64
+        }
+        i += 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+pub fn sanitize_attribution(meta: AttributionMeta) -> AttributionMeta {
+    AttributionMeta {
+        utm_source: sanitize_attribution_value(meta.utm_source, MAX_UTM_LEN),
+        utm_medium: sanitize_attribution_value(meta.utm_medium, MAX_UTM_LEN),
+        utm_campaign: sanitize_attribution_value(meta.utm_campaign, MAX_UTM_LEN),
+        fbclid: sanitize_attribution_value(meta.fbclid, MAX_CLICK_ID_LEN),
+        gclid: sanitize_attribution_value(meta.gclid, MAX_CLICK_ID_LEN),
+        ref_code: sanitize_attribution_value(meta.ref_code, MAX_UTM_LEN),
+    }
+}
+
+pub fn attribution_metadata_pairs(meta: AttributionMeta) -> Vec<(str, str)> {
+    let clean = sanitize_attribution(meta)
+    let pairs: Vec<(str, str)> = []
+    if !clean.utm_source.is_empty() { pairs.push(("utm_source", clean.utm_source)) }
+    if !clean.utm_medium.is_empty() { pairs.push(("utm_medium", clean.utm_medium)) }
+    if !clean.utm_campaign.is_empty() { pairs.push(("utm_campaign", clean.utm_campaign)) }
+    if !clean.fbclid.is_empty() { pairs.push(("fbclid", clean.fbclid)) }
+    if !clean.gclid.is_empty() { pairs.push(("gclid", clean.gclid)) }
+    if !clean.ref_code.is_empty() { pairs.push(("ref_code", clean.ref_code)) }
+    pairs
+}
+
+pub fn attach_attribution_to_checkout(req: CheckoutRequest, meta: AttributionMeta) -> CheckoutRequest {
+    let clean = sanitize_attribution(meta)
+    let next = req.clone()
+    if next.affiliate_code.trim().is_empty() && !clean.ref_code.is_empty() {
+        next.affiliate_code = clean.ref_code.clone()
+    }
+    if next.ad_key.trim().is_empty() && !clean.utm_campaign.is_empty() {
+        next.ad_key = if !clean.utm_source.is_empty() {
+            "${clean.utm_source}:${clean.utm_campaign}"
+        } else {
+            clean.utm_campaign.clone()
+        }
+    }
+    next
+}
+
+priv fn write_attribution_fields(mut w: std.json.Writer, clean: AttributionMeta) {
+    w.begin_object()
+    w.field_str("utm_source", clean.utm_source)
+    w.field_str("utm_medium", clean.utm_medium)
+    w.field_str("utm_campaign", clean.utm_campaign)
+    w.field_str("fbclid", clean.fbclid)
+    w.field_str("gclid", clean.gclid)
+    w.field_str("ref_code", clean.ref_code)
+    w.end_object()
+}
+
+pub fn encode_invoice_receipt_metadata_json(
+    project_id: str,
+    invoice_id: str,
+    meta: AttributionMeta,
+) -> Result<str, str> {
+    if !is_valid_project_id(project_id) {
+        return .Err("INVALID_PROJECT_ID: project_id is invalid")
+    }
+    if !is_safe_key(invoice_id, 128u64) {
+        return .Err("INVALID_INVOICE_ID: invoice_id is required")
+    }
+    let clean = sanitize_attribution(meta)
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("project_id", project_id)
+    w.field_str("invoice_id", invoice_id)
+    w.key("attribution")
+    write_attribution_fields(mut w, clean)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn is_valid_revenue_provider(provider: str) -> bool {
+    provider == "stripe" || provider == "lastlink"
+}
+
+priv fn is_valid_payment_method(method: str) -> bool {
+    method == "card" || method == "pix" || method == "boleto"
+}
+
+pub fn build_freewill_revenue_payload(inp: RevenueAttributionInput) -> Result<str, str> {
+    if !is_valid_project_id(inp.project_id) {
+        return .Err("INVALID_PROJECT_ID: project_id is invalid")
+    }
+    if !is_valid_revenue_provider(inp.provider) {
+        return .Err("INVALID_PROVIDER: provider must be 'stripe' or 'lastlink'")
+    }
+    if !is_safe_key(inp.event_id, 128u64) || !is_safe_key(inp.invoice_id, 128u64) || !is_safe_key(inp.customer_ref, 128u64) {
+        return .Err("EMPTY_REQUIRED_FIELD: event_id, invoice_id, and customer_ref are required")
+    }
+    if has_ctl_bytes(inp.plan_code) || inp.plan_code.len() > 128u64 {
+        return .Err("INVALID_PLAN_CODE: plan_code contains invalid characters or exceeds 128 bytes")
+    }
+    if !is_safe_money_cents(inp.gross_cents) {
+        return .Err("INVALID_GROSS_CENTS: gross_cents must be > 0 within safe integer bounds")
+    }
+    if inp.net_cents < 0i64 || inp.net_cents > inp.gross_cents {
+        return .Err("INVALID_NET_CENTS: net_cents must be in 0..=gross_cents")
+    }
+    if !is_valid_currency(inp.currency) {
+        return .Err("INVALID_CURRENCY: currency must be a 3-letter uppercase ISO code")
+    }
+    if !is_valid_payment_method(inp.payment_method) {
+        return .Err("INVALID_PAYMENT_METHOD: payment_method must be card, pix, or boleto")
+    }
+    if inp.occurred_at_s <= 0i64 || inp.occurred_at_s >= FIRST_MILLIS_TIMESTAMP {
+        return .Err("INVALID_TIMESTAMP: occurred_at_s must be valid epoch seconds")
+    }
+    let clean = sanitize_attribution(inp.attribution)
+    let w = std.json.Writer.with_capacity(448u64)
+    w.begin_object()
+    w.field_str("event", "payments.revenue.attributed")
+    w.field_i64("schema_version", 3i64)
+    w.field_str("project_id", inp.project_id)
+    w.field_str("provider", inp.provider)
+    w.field_str("event_id", inp.event_id)
+    w.field_str("invoice_id", inp.invoice_id)
+    w.field_str("customer_ref", inp.customer_ref)
+    w.field_str("plan_code", inp.plan_code)
+    w.field_i64("gross_cents", inp.gross_cents)
+    w.field_i64("net_cents", inp.net_cents)
+    w.field_str("currency", inp.currency)
+    w.field_str("payment_method", inp.payment_method)
+    w.field_i64("occurred_at_s", inp.occurred_at_s)
+    w.key("attribution")
+    write_attribution_fields(mut w, clean)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+pub fn build_freewill_revenue_payload_from_normalized(
+    ev: NormalizedPaymentEvent,
+    net_cents: i64,
+    meta: AttributionMeta,
+) -> Result<str, str> {
+    build_freewill_revenue_payload(RevenueAttributionInput {
+        project_id: ev.project_id.clone(),
+        provider: ev.provider.clone(),
+        event_id: ev.event_id.clone(),
+        invoice_id: ev.charge_id.clone(),
+        customer_ref: ev.customer_ref.clone(),
+        plan_code: ev.plan_code.clone(),
+        gross_cents: ev.amount_cents,
+        net_cents: net_cents,
+        currency: ev.currency.clone(),
+        payment_method: ev.payment_method.clone(),
+        occurred_at_s: ev.event_created,
+        attribution: meta.clone(),
+    })
+}

@@ -1,0 +1,109 @@
+// Tier 2 (Data · Counts): exact per-tenant dashboard totals kept by SQLite triggers in the
+// same transaction as every write, so the dashboard reads six stored numbers instead of
+// counting rows (COUNT(*) cost grew with every job, user, file and error).
+namespace starter_app
+
+priv struct CountSpec {
+    priv name: str
+    priv table: str
+    priv owner: str
+    priv metric: str
+    priv seeds: Vec<str>
+    priv cond: str
+    priv watch: str
+}
+
+/// One entry per dashboard total. `ROW.` becomes NEW./OLD. inside triggers and is dropped for backfill.
+/// `seeds` lists every metric the spec can produce, created at 0 when an owner first appears;
+/// `watch` lists the non-owner columns whose change can move a row between totals.
+priv fn dash_count_specs() -> Vec<CountSpec> {
+    [
+        CountSpec { name: "users", table: "auth_users", owner: "project_id", metric: "'users'", seeds: ["users"], cond: "1 = 1", watch: "" },
+        CountSpec { name: "objects", table: "storage_objects", owner: "project_id", metric: "'objects'", seeds: ["objects"], cond: "1 = 1", watch: "" },
+        CountSpec { name: "outbox", table: "notify_outbox", owner: "project_id", metric: "'outbox'", seeds: ["outbox"], cond: "1 = 1", watch: "" },
+        CountSpec {
+            name: "jobs", table: "spine_jobs", owner: "project_id", metric: "'jobs_' || ROW.state", seeds: ["jobs_queued", "jobs_done"],
+            cond: "ROW.queue = 'default' AND ROW.state IN ('queued', 'done')", watch: "queue, state",
+        },
+        CountSpec {
+            name: "errors", table: "observe_errors", owner: "tenant_id", metric: "'errors_open'", seeds: ["errors_open"],
+            cond: "ROW.resolved = 0", watch: "resolved",
+        },
+    ]
+}
+
+priv fn with_row(expr: str, row: str) -> str {
+    expr.replace("ROW.", row)
+}
+
+/// Creates the zero rows for the owner of `row`. Only used on INSERT and on owner moves: bsqlite
+/// raises Constraint for INSERT OR IGNORE inside a trigger fired by an upsert's DO UPDATE, and
+/// rejects NOT EXISTS in trigger bodies, so the update-only paths never insert.
+priv fn seed_sql(spec: CountSpec, row: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for m in spec.seeds {
+        out.push_str("INSERT OR IGNORE INTO starter_dash_counts(project_id, metric, n) SELECT ${row}${spec.owner}, '${m}', 0; ")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Adds `delta` to the total of the row named by `row` (NEW. or OLD.) when it matches the spec
+/// and `guard` holds. Plain UPDATE: the counter row was seeded when the owner first appeared.
+priv fn bump_sql(spec: CountSpec, row: str, delta: str, guard: str) -> str {
+    let owner = "${row}${spec.owner}"
+    "UPDATE starter_dash_counts SET n = n ${delta} WHERE project_id = ${owner} AND metric = ${with_row(spec.metric, row)} AND (${with_row(spec.cond, row)}) AND ${guard}; "
+}
+
+priv fn spec_ddl(spec: CountSpec) -> str {
+    let t = "trg_dash_${spec.name}"
+    let o = spec.owner
+    let moved = "OLD.${o} <> NEW.${o}"
+    let same = "OLD.${o} = NEW.${o}"
+    let drops = "DROP TRIGGER IF EXISTS ${t}_ins; DROP TRIGGER IF EXISTS ${t}_del; DROP TRIGGER IF EXISTS ${t}_own; DROP TRIGGER IF EXISTS ${t}_upd; "
+    let ins = "CREATE TRIGGER ${t}_ins AFTER INSERT ON ${spec.table} BEGIN ${seed_sql(spec, "NEW.")}${bump_sql(spec, "NEW.", "+ 1", "1 = 1")}END; "
+    let del = "CREATE TRIGGER ${t}_del AFTER DELETE ON ${spec.table} BEGIN ${bump_sql(spec, "OLD.", "- 1", "1 = 1")}END; "
+    let own = "CREATE TRIGGER ${t}_own AFTER UPDATE OF ${o} ON ${spec.table} BEGIN ${seed_sql(spec, "NEW.")}${bump_sql(spec, "OLD.", "- 1", moved)}${bump_sql(spec, "NEW.", "+ 1", moved)}END; "
+    let upd = if spec.watch.is_empty() {
+        ""
+    } else {
+        "CREATE TRIGGER ${t}_upd AFTER UPDATE OF ${spec.watch} ON ${spec.table} BEGIN ${bump_sql(spec, "OLD.", "- 1", same)}${bump_sql(spec, "NEW.", "+ 1", same)}END; "
+    }
+    let backfill = "INSERT INTO starter_dash_counts(project_id, metric, n) SELECT ${o}, ${with_row(spec.metric, "")}, COUNT(*) FROM ${spec.table} WHERE ${with_row(spec.cond, "")} GROUP BY ${o}, ${with_row(spec.metric, "")}; "
+    "${drops}${ins}${del}${own}${upd}${backfill}${seed_backfill(spec)}"
+}
+
+/// Zero rows for every owner already present, so later update-only triggers always find their row.
+priv fn seed_backfill(spec: CountSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for m in spec.seeds {
+        out.push_str("INSERT OR IGNORE INTO starter_dash_counts(project_id, metric, n) SELECT DISTINCT ${spec.owner}, '${m}', 0 FROM ${spec.table}; ")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Creates the totals table and triggers, then recounts every total once from the source tables.
+/// Runs inside the schema migration transaction, after every package created its tables.
+pub fn init_dash_counts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS starter_dash_counts (project_id TEXT NOT NULL, metric TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, metric)); DELETE FROM starter_dash_counts;")?
+    for spec in dash_count_specs() {
+        let _ = db.exec(spec_ddl(spec))?
+    }
+}
+
+/// Dashboard totals for one tenant: (users, objects, outbox, queued jobs, done jobs, open errors).
+pub fn read_dash_counts(mut db: bsqlite.Database, project_id: str) -> (i64, i64, i64, i64, i64, i64) needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [getzeny.web_core.sql_text(project_id)]
+    let rs = match try db.query_params("SELECT metric, n FROM starter_dash_counts WHERE project_id = ?1", params) {
+        .Ok(r) => r
+        .Err(_) => return (0i64, 0i64, 0i64, 0i64, 0i64, 0i64)
+    }
+    let names = ["users", "objects", "outbox", "jobs_queued", "jobs_done", "errors_open"]
+    let vals: Vec<i64> = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    for r in rs.rows {
+        let metric = getzeny.web_core.row_str(r, 0u64)
+        for k in 0u64..names.len() {
+            if names[k] == metric { vals[k] = getzeny.web_core.row_i64(r, 1u64) }
+        }
+    }
+    (vals[0u64], vals[1u64], vals[2u64], vals[3u64], vals[4u64], vals[5u64])
+}

@@ -1,0 +1,228 @@
+{
+  "version": 1,
+  "max_file_lines": 800,
+  "max_file_bytes": 4194304,
+  "max_binary_bytes": 1048576,
+  "defaults": true,
+  "anti_cheat": true,
+  "hygiene": true,
+  "entropy_secrets": true,
+  "duplication": false,
+  "unused_exports": false,
+  "protected_paths": [
+    ".github/workflows/"
+  ],
+  "max_changed_files": 120,
+  "max_changed_lines": 8000,
+  "commit_conventional": true,
+  "required_trailers": [
+    "Task:",
+    "Why:",
+    "Verified:",
+    "Unchecked:"
+  ],
+  "wt_pool_size": 6,
+  "wt_max_age_min": 60,
+  "wt_deps_cache": true,
+  "gate_max_load": 0.0,
+  "ci_autostart": true,
+  "skip_dirs": [
+    ".git",
+    ".blood",
+    ".cache",
+    "build",
+    "dist",
+    "target"
+  ],
+  "rules": [],
+  "steps": [
+    {
+      "id": "layer-wall",
+      "cmd": "sh scripts/check-layer-wall.sh && bun --no-install scripts/check-test-inputs.ts",
+      "inputs": [
+        "scripts/check-layer-wall.sh",
+        "workspace.blood",
+        "packages/",
+        "starter-app/",
+        ".github/workflows/",
+        "clot.json",
+        "scripts/check-test-inputs.ts"
+      ],
+      "timeout_s": 30
+    },
+    {
+      "id": "blood-check",
+      "cmd": "blood check",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/",
+        "starter-app/"
+      ],
+      "timeout_s": 300
+    },
+    {
+      "id": "test-core-infra",
+      "cmd": "blood test packages/otel packages/observe packages/ui packages/support",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/observe/",
+        "packages/otel/",
+        "packages/support/",
+        "packages/ui/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 88
+    },
+    {
+      "id": "test-auth-data",
+      "cmd": "blood test packages/web-core packages/jobs packages/storage",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/jobs/",
+        "packages/storage/",
+        "packages/web-core/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 89
+    },
+    {
+      "id": "test-commerce-comms",
+      "cmd": "blood test packages/connectors packages/payments packages/notify packages/auth",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/auth/",
+        "packages/connectors/",
+        "packages/mcp-kit/",
+        "packages/notify/",
+        "packages/otel/",
+        "packages/payments/",
+        "packages/web-core/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 109
+    },
+    {
+      "id": "test-ux-media",
+      "cmd": "blood test packages/media packages/flows",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/flows/",
+        "packages/media/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 36
+    },
+    {
+      "id": "test-observe-cli",
+      "cmd": "BLOOD_NO_VERDICT_CACHE=1 blood test packages/guard packages/macos-shell packages/contract packages/mcp-kit packages/cli",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/cli/",
+        "packages/contract/",
+        "packages/guard/",
+        "packages/macos-shell/",
+        "packages/mcp-kit/",
+        "packages/web-core/package.blood",
+        "packages/flows/package.blood",
+        "packages/otel/package.blood",
+        "packages/ui/package.blood",
+        "packages/connectors/package.blood",
+        "packages/jobs/package.blood",
+        "packages/storage/package.blood"
+      ],
+      "timeout_s": 600,
+      "min_tests": 161
+    },
+    {
+      "id": "test-starter",
+      "cmd": "blood test starter-app",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/auth/",
+        "packages/connectors/",
+        "packages/contract/",
+        "packages/flows/",
+        "packages/guard/",
+        "packages/jobs/",
+        "packages/macos-shell/",
+        "packages/mcp-kit/",
+        "packages/notify/",
+        "packages/observe/",
+        "packages/otel/",
+        "packages/payments/",
+        "starter-app/",
+        "packages/storage/",
+        "packages/support/",
+        "packages/ui/",
+        "packages/web-core/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 34
+    },
+    {
+      "id": "bandage",
+      "cmd": "bandage . && bandage complexity .",
+      "inputs": [
+        "packages/",
+        "starter-app/",
+        "bandage.toml",
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml"
+      ],
+      "timeout_s": 300
+    },
+    {
+      "id": "clot-check",
+      "cmd": "clot check . --strict && clot secrets .",
+      "timeout_s": 120
+    }
+  ],
+  "queue_policies": [
+    {
+      "branch": "main",
+      "required": [
+        "layer-wall",
+        "blood-check",
+        "test-core-infra",
+        "test-auth-data",
+        "test-commerce-comms",
+        "test-ux-media",
+        "test-starter",
+        "bandage",
+        "clot-check",
+        "test-observe-cli"
+      ],
+      "min_tests": 517
+    }
+  ],
+  "merge_queue": {
+    "parallel": 2,
+    "batch_min": 1,
+    "batch_max": 3,
+    "partition": "affected",
+    "retry_flaky": true,
+    "pending_failure_depth": 1
+  },
+  "land_remote": "origin",
+  "land_branch": "main",
+  "commit_rules": {
+    "ticket": "Task: (cl-[0-9a-f]{4,}|[jt]_[0-9a-f]{6,}|founder-request|maintenance)\\b",
+    "max_chars": 1500,
+    "land_check": true
+  }
+}

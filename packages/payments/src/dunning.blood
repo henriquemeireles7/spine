@@ -1,0 +1,565 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Payments v3: Explicit Dunning State Machine for CRM Triggers
+// ---------------------------------------------------------------------------
+
+pub const DUNNING_SECS_PER_DAY: i64 = 86_400i64
+pub const DUNNING_D3_OFFSET_SECS: i64 = 259_200i64
+pub const DUNNING_D7_OFFSET_SECS: i64 = 604_800i64
+pub const DUNNING_SUSPEND_OFFSET_SECS: i64 = 864_000i64
+
+@derive(std.Json, Eq, Show)
+pub enum DunningStage {
+    Active,
+    PastDueD1,
+    PastDueD3,
+    PastDueD7,
+    Suspended,
+    Recovered,
+    Canceled,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DunningAction {
+    pub ok: bool
+    pub transitioned: bool = false
+    pub stage: DunningStage = .Active
+    pub previous_stage: DunningStage = .Active
+    pub should_notify: bool = false
+    pub template_key: str = ""
+    pub next_check_s: i64 = 0
+    pub suspend_access: bool = false
+    pub freewill_crm_event_json: str = ""
+    pub reason: str = ""
+}
+
+priv struct DunningCaseRow {
+    pub account_id: str
+    pub stage: DunningStage
+    pub started_at_s: i64
+    pub amount_cents: i64
+    pub currency: str
+}
+
+priv const DUNNING_V3_SCHEMA_DDL: str = "CREATE TABLE IF NOT EXISTS pay_dunning_cases(project_id TEXT NOT NULL,account_id TEXT NOT NULL,invoice_id TEXT NOT NULL,stage TEXT NOT NULL,amount_cents INTEGER NOT NULL,currency TEXT NOT NULL,started_at_s INTEGER NOT NULL,stage_entered_at_s INTEGER NOT NULL,last_checked_at_s INTEGER NOT NULL,next_check_s INTEGER NOT NULL,updated_at_s INTEGER NOT NULL,PRIMARY KEY(project_id,invoice_id));CREATE INDEX IF NOT EXISTS idx_pay_dunning_cases_acct ON pay_dunning_cases(project_id,account_id,stage);"
+
+pub fn init_dunning_v3_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(DUNNING_V3_SCHEMA_DDL)?
+}
+
+pub fn dunning_stage_to_str(stage: DunningStage) -> str {
+    match stage {
+        .Active => "active"
+        .PastDueD1 => "past_due_d1"
+        .PastDueD3 => "past_due_d3"
+        .PastDueD7 => "past_due_d7"
+        .Suspended => "suspended"
+        .Recovered => "recovered"
+        .Canceled => "canceled"
+    }
+}
+
+pub fn dunning_stage_from_str(s: str) -> Option<DunningStage> {
+    if s == "active" { return .Some(.Active) }
+    if s == "past_due_d1" { return .Some(.PastDueD1) }
+    if s == "past_due_d3" { return .Some(.PastDueD3) }
+    if s == "past_due_d7" { return .Some(.PastDueD7) }
+    if s == "suspended" { return .Some(.Suspended) }
+    if s == "recovered" { return .Some(.Recovered) }
+    if s == "canceled" { return .Some(.Canceled) }
+    .None
+}
+
+priv fn template_for_stage(stage: DunningStage) -> str {
+    match stage {
+        .Active => ""
+        .PastDueD1 => "dunning_past_due_d1"
+        .PastDueD3 => "dunning_past_due_d3"
+        .PastDueD7 => "dunning_past_due_d7"
+        .Suspended => "dunning_suspended"
+        .Recovered => "dunning_recovered"
+        .Canceled => "dunning_canceled"
+    }
+}
+
+priv fn next_check_for_stage(stage: DunningStage, started_at_s: i64) -> i64 {
+    match stage {
+        .PastDueD1 => started_at_s + DUNNING_D3_OFFSET_SECS
+        .PastDueD3 => started_at_s + DUNNING_D7_OFFSET_SECS
+        .PastDueD7 => started_at_s + DUNNING_SUSPEND_OFFSET_SECS
+        .Active => started_at_s
+        .Suspended => 0i64
+        .Recovered => 0i64
+        .Canceled => 0i64
+    }
+}
+
+pub fn evaluate_next_dunning_stage(current: DunningStage, elapsed_s: i64) -> DunningStage {
+    match current {
+        .Recovered => .Recovered
+        .Canceled => .Canceled
+        .Suspended => .Suspended
+        .PastDueD7 => {
+            if elapsed_s >= DUNNING_SUSPEND_OFFSET_SECS { .Suspended } else { .PastDueD7 }
+        }
+        .PastDueD3 => {
+            if elapsed_s >= DUNNING_SUSPEND_OFFSET_SECS {
+                .Suspended
+            } else if elapsed_s >= DUNNING_D7_OFFSET_SECS {
+                .PastDueD7
+            } else {
+                .PastDueD3
+            }
+        }
+        .PastDueD1 => {
+            if elapsed_s >= DUNNING_SUSPEND_OFFSET_SECS {
+                .Suspended
+            } else if elapsed_s >= DUNNING_D7_OFFSET_SECS {
+                .PastDueD7
+            } else if elapsed_s >= DUNNING_D3_OFFSET_SECS {
+                .PastDueD3
+            } else {
+                .PastDueD1
+            }
+        }
+        .Active => {
+            if elapsed_s >= DUNNING_SUSPEND_OFFSET_SECS {
+                .Suspended
+            } else if elapsed_s >= DUNNING_D7_OFFSET_SECS {
+                .PastDueD7
+            } else if elapsed_s >= DUNNING_D3_OFFSET_SECS {
+                .PastDueD3
+            } else {
+                .PastDueD1
+            }
+        }
+    }
+}
+
+priv fn crm_event_name_for_stage(stage: DunningStage) -> str {
+    match stage {
+        .Active => "payments.dunning.active"
+        .PastDueD1 => "payments.dunning.past_due_d1"
+        .PastDueD3 => "payments.dunning.past_due_d3"
+        .PastDueD7 => "payments.dunning.past_due_d7"
+        .Suspended => "payments.dunning.suspended"
+        .Recovered => "payments.dunning.recovered"
+        .Canceled => "payments.dunning.canceled"
+    }
+}
+
+priv fn build_dunning_crm_event_json(
+    project_id: str,
+    account_id: str,
+    invoice_id: str,
+    from_stage: DunningStage,
+    to_stage: DunningStage,
+    amount_cents: i64,
+    currency: str,
+    template_key: str,
+    suspend_access: bool,
+    next_check_s: i64,
+    now_s: i64,
+) -> str {
+    let w = std.json.Writer.with_capacity(320u64)
+    w.begin_object()
+    w.field_str("event", crm_event_name_for_stage(to_stage))
+    w.field_i64("schema_version", 3i64)
+    w.field_str("project_id", project_id)
+    w.field_str("account_id", account_id)
+    w.field_str("invoice_id", invoice_id)
+    w.field_str("from_stage", dunning_stage_to_str(from_stage))
+    w.field_str("to_stage", dunning_stage_to_str(to_stage))
+    w.field_i64("amount_cents", amount_cents)
+    w.field_str("currency", currency)
+    w.field_str("template_key", template_key)
+    w.field_bool("suspend_access", suspend_access)
+    w.field_i64("next_check_s", next_check_s)
+    w.field_i64("occurred_at_s", now_s)
+    w.end_object()
+    w.finish()
+}
+
+priv fn fetch_dunning_case(
+    mut db: bsqlite.Database,
+    project_id: str,
+    invoice_id: str,
+) -> Option<DunningCaseRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(invoice_id)]
+    let rs = db.query_params(
+        "SELECT account_id, stage, started_at_s, amount_cents, currency FROM pay_dunning_cases WHERE project_id = ? AND invoice_id = ? LIMIT 1",
+        params,
+    )?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    let row = rs.rows[0u64]
+    let stage = match dunning_stage_from_str(row_str(row, 1u64)) {
+        .Some(st) => st
+        .None => DunningStage.Active
+    }
+    .Some(DunningCaseRow {
+        account_id: row_str(row, 0u64),
+        stage: stage,
+        started_at_s: row_i64(row, 2u64),
+        amount_cents: row_i64(row, 3u64),
+        currency: row_str(row, 4u64),
+    })
+}
+
+pub fn get_dunning_stage(
+    mut db: bsqlite.Database,
+    project_id: str,
+    invoice_id: str,
+) -> Option<DunningStage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_valid_project_id(project_id) || !is_safe_key(invoice_id, 128u64) {
+        return .None
+    }
+    match fetch_dunning_case(mut db, project_id, invoice_id)? {
+        .Some(row) => .Some(row.stage)
+        .None => .None
+    }
+}
+
+priv fn sync_account_plan_status(
+    mut db: bsqlite.Database,
+    project_id: str,
+    account_id: str,
+    next_status: str,
+    now_s: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(next_status),
+        sql_int(now_s),
+        sql_text(project_id),
+        sql_text(account_id),
+    ]
+    let _ = db.exec_params(
+        "UPDATE pay_account_plans SET status = ?, updated_at = ? WHERE project_id = ? AND account_id = ? AND status NOT IN ('canceled', 'refunded', 'disputed')",
+        params,
+    )?
+}
+
+priv fn validate_advance_dunning(
+    project_id: str,
+    account_id: str,
+    invoice_id: str,
+    amount_cents: i64,
+    currency: str,
+    now_s: i64,
+) -> Option<str> {
+    if !is_valid_project_id(project_id) {
+        return .Some("invalid_project_id")
+    }
+    if !is_safe_key(account_id, 128u64) || !is_safe_key(invoice_id, 128u64) {
+        return .Some("invalid_account_or_invoice")
+    }
+    if !is_safe_money_cents(amount_cents) {
+        return .Some("invalid_amount_cents")
+    }
+    if !is_valid_currency(currency) {
+        return .Some("invalid_currency")
+    }
+    if now_s <= 0i64 || now_s >= FIRST_MILLIS_TIMESTAMP - DUNNING_SUSPEND_OFFSET_SECS {
+        return .Some("invalid_timestamp")
+    }
+    .None
+}
+
+priv fn write_dunning_transition(
+    mut db: bsqlite.Database,
+    is_new: bool,
+    project_id: str,
+    account_id: str,
+    invoice_id: str,
+    next_stage: DunningStage,
+    amount_cents: i64,
+    currency: str,
+    started_at: i64,
+    next_check: i64,
+    now_s: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stage_str = dunning_stage_to_str(next_stage)
+    if is_new {
+        let ins_params: Vec<bsqlite.OwnedVal> = [
+            sql_text(project_id),
+            sql_text(account_id),
+            sql_text(invoice_id),
+            sql_text(stage_str),
+            sql_int(amount_cents),
+            sql_text(currency),
+            sql_int(started_at),
+            sql_int(now_s),
+            sql_int(now_s),
+            sql_int(next_check),
+            sql_int(now_s),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO pay_dunning_cases (project_id, account_id, invoice_id, stage, amount_cents, currency, started_at_s, stage_entered_at_s, last_checked_at_s, next_check_s, updated_at_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ins_params,
+        )?
+        return
+    }
+    let upd_params: Vec<bsqlite.OwnedVal> = [
+        sql_text(stage_str),
+        sql_int(amount_cents),
+        sql_text(currency),
+        sql_int(now_s),
+        sql_int(now_s),
+        sql_int(next_check),
+        sql_int(now_s),
+        sql_text(project_id),
+        sql_text(invoice_id),
+    ]
+    let _ = db.exec_params(
+        "UPDATE pay_dunning_cases SET stage = ?, amount_cents = ?, currency = ?, stage_entered_at_s = ?, last_checked_at_s = ?, next_check_s = ?, updated_at_s = ? WHERE project_id = ? AND invoice_id = ?",
+        upd_params,
+    )?
+}
+
+pub fn advance_dunning(
+    mut db: bsqlite.Database,
+    project_id: str,
+    account_id: str,
+    invoice_id: str,
+    amount_cents: i64,
+    currency: str,
+    now_s: i64,
+) -> DunningAction needs { std.sys.Fs } fails { bsqlite.Error } {
+    if validate_advance_dunning(project_id, account_id, invoice_id, amount_cents, currency, now_s) is .Some(err) {
+        return DunningAction { ok: false, reason: err }
+    }
+    let existing = fetch_dunning_case(mut db, project_id, invoice_id)?
+    let (is_new, prev_stage, started_at) = match existing {
+        .Some(c) => {
+            if c.account_id != account_id {
+                return DunningAction { ok: false, reason: "invoice_account_mismatch" }
+            }
+            (false, c.stage, c.started_at_s)
+        }
+        .None => (true, DunningStage.Active, now_s)
+    }
+    let elapsed = if now_s > started_at { now_s - started_at } else { 0i64 }
+    let next_stage = evaluate_next_dunning_stage(prev_stage, elapsed)
+    let next_check = next_check_for_stage(next_stage, started_at)
+    let suspend_now = next_stage == .Suspended
+    let transitioned = next_stage != prev_stage
+    if !transitioned {
+        return DunningAction {
+            ok: true,
+            transitioned: false,
+            stage: next_stage,
+            previous_stage: prev_stage,
+            should_notify: false,
+            template_key: "",
+            next_check_s: next_check,
+            suspend_access: suspend_now,
+            freewill_crm_event_json: "",
+            reason: "stage_unchanged",
+        }
+    }
+    let needs_plan_sync = suspend_now || next_stage == .PastDueD1
+    if needs_plan_sync {
+        let began = begin_tx(mut db)
+        let write_res = try {
+            write_dunning_transition(
+                mut db, is_new, project_id, account_id, invoice_id,
+                next_stage, amount_cents, currency, started_at, next_check, now_s,
+            )?
+            let target_plan_status = if suspend_now { "suspended" } else { "past_due" }
+            sync_account_plan_status(mut db, project_id, account_id, target_plan_status, now_s)?
+        }
+        match write_res {
+            .Ok(_) => end_tx(mut db, began, true)
+            .Err(e) => {
+                end_tx(mut db, began, false)
+                fail e
+            }
+        }
+    } else {
+        write_dunning_transition(
+            mut db, is_new, project_id, account_id, invoice_id,
+            next_stage, amount_cents, currency, started_at, next_check, now_s,
+        )?
+    }
+    let tmpl = template_for_stage(next_stage)
+    let crm_json = build_dunning_crm_event_json(
+        project_id, account_id, invoice_id, prev_stage, next_stage,
+        amount_cents, currency, tmpl, suspend_now, next_check, now_s,
+    )
+    DunningAction {
+        ok: true,
+        transitioned: true,
+        stage: next_stage,
+        previous_stage: prev_stage,
+        should_notify: true,
+        template_key: tmpl,
+        next_check_s: next_check,
+        suspend_access: suspend_now,
+        freewill_crm_event_json: crm_json,
+        reason: "stage_advanced",
+    }
+}
+
+priv fn finalize_dunning_case(
+    mut db: bsqlite.Database,
+    project_id: str,
+    account_id: str,
+    invoice_id: str,
+    target_stage: DunningStage,
+    now_s: i64,
+) -> DunningAction needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_valid_project_id(project_id) {
+        return DunningAction { ok: false, reason: "invalid_project_id" }
+    }
+    if !is_safe_key(account_id, 128u64) || !is_safe_key(invoice_id, 128u64) {
+        return DunningAction { ok: false, reason: "invalid_account_or_invoice" }
+    }
+    if now_s <= 0i64 || now_s >= FIRST_MILLIS_TIMESTAMP {
+        return DunningAction { ok: false, reason: "invalid_timestamp" }
+    }
+    let existing = fetch_dunning_case(mut db, project_id, invoice_id)?
+    let (is_new, prev_stage, amt, cur) = match existing {
+        .Some(c) => {
+            if c.account_id != account_id {
+                return DunningAction { ok: false, reason: "invoice_account_mismatch" }
+            }
+            (false, c.stage, c.amount_cents, c.currency)
+        }
+        .None => (true, DunningStage.Active, 0i64, "USD")
+    }
+    if prev_stage == target_stage {
+        return DunningAction {
+            ok: true,
+            transitioned: false,
+            stage: target_stage.clone(),
+            previous_stage: prev_stage,
+            should_notify: false,
+            next_check_s: 0i64,
+            suspend_access: false,
+            reason: "already_in_terminal_stage",
+        }
+    }
+    if prev_stage == .Recovered || prev_stage == .Canceled {
+        return DunningAction {
+            ok: false,
+            transitioned: false,
+            stage: prev_stage.clone(),
+            previous_stage: prev_stage,
+            should_notify: false,
+            next_check_s: 0i64,
+            suspend_access: false,
+            reason: "terminal_stage_immutable",
+        }
+    }
+    let began = begin_tx(mut db)
+    let fin_res = try {
+        write_dunning_transition(
+            mut db, is_new, project_id, account_id, invoice_id,
+            target_stage, amt, cur, now_s, 0i64, now_s,
+        )?
+        let cancel_cust_params: Vec<bsqlite.OwnedVal> = [sql_int(now_s), sql_text(project_id), sql_text(account_id)]
+        let _ = db.exec_params(
+            "UPDATE pay_dunning_queue SET status = 'canceled', updated_at = ? WHERE project_id = ? AND customer_ref = ? AND status = 'pending'",
+            cancel_cust_params,
+        )?
+        let cancel_sub_params: Vec<bsqlite.OwnedVal> = [sql_int(now_s), sql_text(project_id), sql_text(account_id)]
+        let _ = db.exec_params(
+            "UPDATE pay_dunning_queue SET status = 'canceled', updated_at = ? WHERE project_id = ? AND subscription_id = ? AND status = 'pending'",
+            cancel_sub_params,
+        )?
+        let plan_status = if target_stage == .Recovered { "active" } else { "canceled" }
+        sync_account_plan_status(mut db, project_id, account_id, plan_status, now_s)?
+    }
+    match fin_res {
+        .Ok(_) => end_tx(mut db, began, true)
+        .Err(e) => {
+            end_tx(mut db, began, false)
+            fail e
+        }
+    }
+    let tmpl = template_for_stage(target_stage)
+    let crm_json = build_dunning_crm_event_json(
+        project_id, account_id, invoice_id, prev_stage, target_stage,
+        amt, cur, tmpl, false, 0i64, now_s,
+    )
+    let why = if target_stage == .Recovered { "dunning_recovered" } else { "dunning_canceled" }
+    DunningAction {
+        ok: true,
+        transitioned: true,
+        stage: target_stage.clone(),
+        previous_stage: prev_stage,
+        should_notify: true,
+        template_key: tmpl,
+        next_check_s: 0i64,
+        suspend_access: false,
+        freewill_crm_event_json: crm_json,
+        reason: why,
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DunningAdvanceInput {
+    pub project_id: str
+    pub account_id: str
+    pub invoice_id: str
+    pub amount_cents: i64
+    pub currency: str
+    pub now_s: i64
+}
+
+pub fn advance_dunning_batch(
+    mut db: bsqlite.Database,
+    items: Vec<DunningAdvanceInput>,
+) -> Vec<DunningAction> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if items.is_empty() {
+        return []
+    }
+    let began = begin_tx(mut db)
+    let res = try {
+        let out: Vec<DunningAction> = []
+        for item in items {
+            out.push(advance_dunning(
+                mut db,
+                item.project_id,
+                item.account_id,
+                item.invoice_id,
+                item.amount_cents,
+                item.currency,
+                item.now_s,
+            )?)
+        }
+        out
+    }
+    match res {
+        .Ok(out) => {
+            end_tx(mut db, began, true)
+            out
+        }
+        .Err(e) => {
+            end_tx(mut db, began, false)
+            fail e
+        }
+    }
+}
+
+pub fn mark_dunning_recovered(
+    mut db: bsqlite.Database,
+    project_id: str,
+    account_id: str,
+    invoice_id: str,
+    now_s: i64,
+) -> DunningAction needs { std.sys.Fs } fails { bsqlite.Error } {
+    finalize_dunning_case(mut db, project_id, account_id, invoice_id, .Recovered, now_s)?
+}
+
+pub fn cancel_dunning_case(
+    mut db: bsqlite.Database,
+    project_id: str,
+    account_id: str,
+    invoice_id: str,
+    now_s: i64,
+) -> DunningAction needs { std.sys.Fs } fails { bsqlite.Error } {
+    finalize_dunning_case(mut db, project_id, account_id, invoice_id, .Canceled, now_s)?
+}

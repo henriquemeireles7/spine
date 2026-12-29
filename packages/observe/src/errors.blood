@@ -1,0 +1,579 @@
+/// Typed Error Tracker, Deterministic Fingerprinting, Bounded O(1) Ring Buffer,
+/// and SQLite WAL Persistence (`observe_errors`).
+namespace getzeny.observe
+
+pub const DEFAULT_ERROR_RING_CAPACITY: u64 = 64u64
+pub const MAX_ERROR_LIST_LIMIT: i64 = 200i64
+
+/// Deduplicated runtime error record tracked in memory and/or SQLite WAL.
+@derive(std.Json, Eq, Show)
+pub struct TrackedError {
+    pub fingerprint: str = ""
+    pub code: str
+    pub kind: str = "runtime"
+    pub message: str
+    pub surface: str
+    pub action: str
+    pub trace_id: str = ""
+    pub tenant_id: str = ""
+    pub count: i64 = 1i64
+    pub first_seen_ms: i64 = 0i64
+    pub last_seen_ms: i64 = 0i64
+    pub resolved: bool = false
+    pub sample_fix: str = ""
+}
+
+/// Bounded in-memory ring buffer preventing unbounded error memory growth.
+@derive(Eq, Show)
+pub struct ErrorRingBuffer {
+    pub capacity: u64
+    pub entries: Vec<TrackedError>
+    pub next_slot: u64 = 0u64
+    pub total_recorded: u64 = 0u64
+    pub evicted: u64 = 0u64
+    slot_index: Map<str, u64> = Map.new()
+}
+
+priv fn u64_to_hex16(v: u64) -> str {
+    let hex = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let nib = ((v >> shift) & 0xFu64)
+        out.push_byte(hex[nib])
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+        i += 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Computes a deterministic fingerprint (`err_<16hex>`) from `(code, surface, action)`.
+pub fn fingerprint_error(code: str, surface: str, action: str) -> str {
+    let c = code.trim().lower()
+    let s = surface.trim().lower()
+    let a = action.trim().lower()
+    let h = std.hash.xxh64("${c}|${s}|${a}", 0x9E37_79B9_7F4A_7C15u64)
+    "err_${u64_to_hex16(h)}"
+}
+
+priv fn is_safe_fingerprint_chars(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8 || b == 58u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn normalize_tracked_error(err: TrackedError) -> TrackedError {
+    let safe_code = scrub_sensitive(err.code.trim())
+    let safe_surface = scrub_sensitive(err.surface.trim())
+    let safe_action = scrub_sensitive(err.action.trim())
+    let raw_fp = err.fingerprint.trim()
+    let scrubbed_fp = scrub_sensitive(raw_fp)
+    let fp = if raw_fp.is_empty() || scrubbed_fp != raw_fp || !is_safe_fingerprint_chars(scrubbed_fp) {
+        fingerprint_error(safe_code, safe_surface, safe_action)
+    } else {
+        scrubbed_fp
+    }
+    let cnt = if err.count <= 0i64 { 1i64 } else { err.count }
+    let first_ms = if err.first_seen_ms > 0i64 { err.first_seen_ms } else { err.last_seen_ms }
+    let last_ms = if err.last_seen_ms >= first_ms { err.last_seen_ms } else { first_ms }
+    TrackedError {
+        fingerprint: fp,
+        code: safe_code,
+        kind: if err.kind.trim().is_empty() { "runtime" } else { scrub_sensitive(err.kind.trim()) },
+        message: scrub_sensitive(err.message),
+        surface: safe_surface,
+        action: safe_action,
+        trace_id: scrub_sensitive(err.trace_id.trim()),
+        tenant_id: scrub_sensitive(err.tenant_id.trim()),
+        count: cnt,
+        first_seen_ms: first_ms,
+        last_seen_ms: last_ms,
+        resolved: err.resolved,
+        sample_fix: scrub_sensitive(err.sample_fix),
+    }
+}
+
+/// Creates a bounded in-memory `ErrorRingBuffer` with the requested capacity.
+pub fn new_error_ring_buffer(capacity: u64) -> ErrorRingBuffer {
+    let cap = if capacity == 0u64 { DEFAULT_ERROR_RING_CAPACITY } else { capacity }
+    ErrorRingBuffer {
+        capacity: cap,
+        entries: Vec.with_capacity<TrackedError>(cap),
+        next_slot: 0u64,
+        total_recorded: 0u64,
+        evicted: 0u64,
+        slot_index: Map.new(),
+    }
+}
+
+priv fn ring_slot_key(tenant_id: str, fingerprint: str) -> str {
+    "${tenant_id}\0${fingerprint}"
+}
+
+priv fn slot_matches(buf: ErrorRingBuffer, idx: u64, tenant_id: str, fingerprint: str) -> bool {
+    idx < buf.entries.len()
+        && buf.entries[idx].fingerprint == fingerprint
+        && buf.entries[idx].tenant_id == tenant_id
+}
+
+priv fn rebuild_slot_index(mut buf: ErrorRingBuffer) {
+    buf.slot_index = Map.new()
+    let i: u64 = 0u64
+    while i < buf.entries.len() {
+        let key = ring_slot_key(buf.entries[i].tenant_id, buf.entries[i].fingerprint)
+        if buf.slot_index.lookup(key).is_none() {
+            buf.slot_index.insert(key, i)
+        }
+        i += 1u64
+    }
+}
+
+priv fn find_ring_slot(mut buf: ErrorRingBuffer, key: str, tenant_id: str, fingerprint: str) -> Option<u64> {
+    if buf.slot_index.len() != buf.entries.len() {
+        rebuild_slot_index(mut buf)
+    }
+    if buf.slot_index.lookup(key) is .Some(idx) {
+        if slot_matches(buf, idx, tenant_id, fingerprint) {
+            return .Some(idx)
+        }
+        rebuild_slot_index(mut buf)
+        if buf.slot_index.lookup(key) is .Some(fresh) && slot_matches(buf, fresh, tenant_id, fingerprint) {
+            return .Some(fresh)
+        }
+    }
+    .None
+}
+
+priv fn merge_tracked_error(prev: TrackedError, incoming: TrackedError) -> TrackedError {
+    let first_ms = if prev.first_seen_ms > 0i64 && prev.first_seen_ms < incoming.first_seen_ms {
+        prev.first_seen_ms
+    } else if incoming.first_seen_ms > 0i64 {
+        incoming.first_seen_ms
+    } else {
+        prev.first_seen_ms
+    }
+    let last_ms = if incoming.last_seen_ms >= prev.last_seen_ms {
+        incoming.last_seen_ms
+    } else {
+        prev.last_seen_ms
+    }
+    let fix = if !incoming.sample_fix.is_empty() { incoming.sample_fix.clone() } else { prev.sample_fix.clone() }
+    TrackedError {
+        fingerprint: prev.fingerprint.clone(),
+        code: prev.code.clone(),
+        kind: incoming.kind.clone(),
+        message: incoming.message.clone(),
+        surface: prev.surface.clone(),
+        action: prev.action.clone(),
+        trace_id: if !incoming.trace_id.is_empty() { incoming.trace_id.clone() } else { prev.trace_id.clone() },
+        tenant_id: prev.tenant_id.clone(),
+        count: prev.count + incoming.count,
+        first_seen_ms: first_ms,
+        last_seen_ms: last_ms,
+        resolved: false,
+        sample_fix: fix,
+    }
+}
+
+priv fn clone_tracked_error(item: TrackedError) -> TrackedError {
+    TrackedError {
+        fingerprint: item.fingerprint.clone(),
+        code: item.code.clone(),
+        kind: item.kind.clone(),
+        message: item.message.clone(),
+        surface: item.surface.clone(),
+        action: item.action.clone(),
+        trace_id: item.trace_id.clone(),
+        tenant_id: item.tenant_id.clone(),
+        count: item.count,
+        first_seen_ms: item.first_seen_ms,
+        last_seen_ms: item.last_seen_ms,
+        resolved: item.resolved,
+        sample_fix: item.sample_fix.clone(),
+    }
+}
+
+/// Records an error into the bounded ring buffer. Deduplicates by `(tenant_id, fingerprint)`
+/// and evicts the oldest ring slot in O(1) when at capacity.
+pub fn record_error_ring(mut buf: ErrorRingBuffer, err: TrackedError) -> TrackedError {
+    let clean = normalize_tracked_error(err)
+    buf.total_recorded += 1u64
+    let key = ring_slot_key(clean.tenant_id, clean.fingerprint)
+    if find_ring_slot(mut buf, key, clean.tenant_id, clean.fingerprint) is .Some(idx) {
+        let merged = merge_tracked_error(buf.entries[idx], clean)
+        let copy = clone_tracked_error(merged)
+        buf.entries[idx] = merged
+        return copy
+    }
+    let copy = clone_tracked_error(clean)
+    if buf.entries.len() < buf.capacity {
+        let new_idx = buf.entries.len()
+        buf.entries.push(clean)
+        buf.slot_index.insert(key, new_idx)
+        return copy
+    }
+    let slot = buf.next_slot % buf.capacity
+    let old_key = ring_slot_key(buf.entries[slot].tenant_id, buf.entries[slot].fingerprint)
+    let _ = buf.slot_index.remove(old_key)
+    buf.entries[slot] = clean
+    buf.slot_index.insert(key, slot)
+    buf.next_slot = (slot + 1u64) % buf.capacity
+    buf.evicted += 1u64
+    copy
+}
+
+/// Marks a fingerprinted error as resolved inside the in-memory ring buffer.
+pub fn resolve_ring_error(mut buf: ErrorRingBuffer, tenant_id: str, fingerprint: str) -> bool {
+    let t = tenant_id.trim()
+    let fp = fingerprint.trim()
+    let i: u64 = 0u64
+    let updated = false
+    while i < buf.entries.len() {
+        let matches = buf.entries[i].fingerprint == fp && (t.is_empty() || buf.entries[i].tenant_id == t)
+        if matches {
+            buf.entries[i].resolved = true
+            updated = true
+        }
+        i += 1u64
+    }
+    updated
+}
+
+/// Lists tracked errors currently in the ring buffer.
+pub fn list_ring_errors(buf: ErrorRingBuffer, include_resolved: bool) -> Vec<TrackedError> {
+    let out = Vec.with_capacity<TrackedError>(buf.entries.len())
+    for item in buf.entries {
+        if include_resolved || !item.resolved {
+            out.push(clone_tracked_error(item))
+        }
+    }
+    out
+}
+
+/// Counts open (unresolved) unique errors in the ring buffer.
+pub fn ring_open_error_count(buf: ErrorRingBuffer) -> u64 {
+    let open: u64 = 0u64
+    for item in buf.entries {
+        if !item.resolved {
+            open += 1u64
+        }
+    }
+    open
+}
+
+// ---------------------------------------------------------------------------
+// SQLite WAL Persistence (`observe_errors`)
+// ---------------------------------------------------------------------------
+
+priv const OBSERVE_ERRORS_COLS: str = "fingerprint, code, kind, message, surface, action, trace_id, tenant_id, count, first_seen_ms, last_seen_ms, resolved, sample_fix"
+
+priv const OBSERVE_SCHEMA_CHECK_SQL: str = "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('observe_errors','idx_observe_errors_top','idx_observe_errors_fingerprint','idx_observe_errors_resolved_top','idx_observe_errors_all_top','idx_observe_errors_tenant_all_top')"
+priv const OBSERVE_SCHEMA_OBJECT_COUNT: i64 = 6i64
+
+/// Applies the idempotent `observe_errors` SQLite WAL schema migration.
+pub fn init_observe_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chk = db.query(OBSERVE_SCHEMA_CHECK_SQL)?
+    if !chk.rows.is_empty() && bloodkit.sqlite.row_i64(chk.rows[0u64], 0u64) == OBSERVE_SCHEMA_OBJECT_COUNT {
+        return
+    }
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS observe_errors (
+            fingerprint TEXT NOT NULL,
+            tenant_id TEXT NOT NULL DEFAULT '',
+            code TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'runtime',
+            message TEXT NOT NULL DEFAULT '',
+            surface TEXT NOT NULL DEFAULT '',
+            action TEXT NOT NULL DEFAULT '',
+            trace_id TEXT NOT NULL DEFAULT '',
+            count INTEGER NOT NULL DEFAULT 1,
+            first_seen_ms INTEGER NOT NULL DEFAULT 0,
+            last_seen_ms INTEGER NOT NULL DEFAULT 0,
+            resolved INTEGER NOT NULL DEFAULT 0,
+            sample_fix TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (tenant_id, fingerprint)
+        );
+        CREATE INDEX IF NOT EXISTS idx_observe_errors_top
+            ON observe_errors(tenant_id, resolved, count DESC, last_seen_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_observe_errors_fingerprint
+            ON observe_errors(fingerprint);
+        CREATE INDEX IF NOT EXISTS idx_observe_errors_resolved_top
+            ON observe_errors(resolved, count DESC, last_seen_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_observe_errors_all_top
+            ON observe_errors(count DESC, last_seen_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_observe_errors_tenant_all_top
+            ON observe_errors(tenant_id, count DESC, last_seen_ms DESC);
+    """
+    let _ = db.exec(ddl)?
+}
+
+/// Opens a file-backed WAL SQLite database and initializes `observe_errors`.
+pub fn open_observe_wal_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_wal_db(path)?
+    let res = try init_observe_schema(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+/// Opens an in-memory SQLite database and initializes `observe_errors`.
+pub fn open_observe_memory_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_memory_db()?
+    let res = try init_observe_schema(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+priv fn decode_error_row(row: bsqlite.OutRow) -> TrackedError {
+    TrackedError {
+        fingerprint: bloodkit.sqlite.row_str(row, 0u64),
+        code: bloodkit.sqlite.row_str(row, 1u64),
+        kind: bloodkit.sqlite.row_str(row, 2u64),
+        message: bloodkit.sqlite.row_str(row, 3u64),
+        surface: bloodkit.sqlite.row_str(row, 4u64),
+        action: bloodkit.sqlite.row_str(row, 5u64),
+        trace_id: bloodkit.sqlite.row_str(row, 6u64),
+        tenant_id: bloodkit.sqlite.row_str(row, 7u64),
+        count: bloodkit.sqlite.row_i64(row, 8u64),
+        first_seen_ms: bloodkit.sqlite.row_i64(row, 9u64),
+        last_seen_ms: bloodkit.sqlite.row_i64(row, 10u64),
+        resolved: bloodkit.sqlite.row_bool(row, 11u64),
+        sample_fix: bloodkit.sqlite.row_str(row, 12u64),
+    }
+}
+
+priv fn fetch_error_by_key(
+    mut db: bsqlite.Database,
+    tenant_id: str,
+    fingerprint: str,
+) -> Option<TrackedError> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant_id),
+        bloodkit.sqlite.sql_text(fingerprint),
+    ]
+    let sql = "SELECT ${OBSERVE_ERRORS_COLS} FROM observe_errors WHERE tenant_id = ? AND fingerprint = ?"
+    let res = try db.query_params(sql, params)
+    if res is .Ok(rs) {
+        if !rs.rows.is_empty() {
+            return .Some(decode_error_row(rs.rows[0u64]))
+        }
+    }
+    .None
+}
+
+priv const SQL_UPSERT_OBSERVE_ERROR: str = """
+    INSERT INTO observe_errors (
+        fingerprint, tenant_id, code, kind, message, surface, action,
+        trace_id, count, first_seen_ms, last_seen_ms, resolved, sample_fix
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(tenant_id, fingerprint) DO UPDATE SET
+        count = observe_errors.count + excluded.count,
+        last_seen_ms = CASE WHEN excluded.last_seen_ms > observe_errors.last_seen_ms THEN excluded.last_seen_ms ELSE observe_errors.last_seen_ms END,
+        trace_id = CASE WHEN excluded.trace_id != '' THEN excluded.trace_id ELSE observe_errors.trace_id END,
+        message = excluded.message,
+        kind = excluded.kind,
+        resolved = 0,
+        sample_fix = CASE WHEN excluded.sample_fix != '' THEN excluded.sample_fix ELSE observe_errors.sample_fix END
+"""
+
+/// Persists (or atomically deduplicates & increments) a `TrackedError` in SQLite WAL.
+pub fn record_error_db(
+    mut db: bsqlite.Database,
+    err: TrackedError,
+) -> Result<TrackedError, str> needs { std.sys.Fs } {
+    let clean = normalize_tracked_error(err)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(clean.fingerprint),
+        bloodkit.sqlite.sql_text(clean.tenant_id),
+        bloodkit.sqlite.sql_text(clean.code),
+        bloodkit.sqlite.sql_text(clean.kind),
+        bloodkit.sqlite.sql_text(clean.message),
+        bloodkit.sqlite.sql_text(clean.surface),
+        bloodkit.sqlite.sql_text(clean.action),
+        bloodkit.sqlite.sql_text(clean.trace_id),
+        bloodkit.sqlite.sql_int(clean.count),
+        bloodkit.sqlite.sql_int(clean.first_seen_ms),
+        bloodkit.sqlite.sql_int(clean.last_seen_ms),
+        bloodkit.sqlite.sql_bool(clean.resolved),
+        bloodkit.sqlite.sql_text(clean.sample_fix),
+    ]
+    let exec_res = try db.exec_params(SQL_UPSERT_OBSERVE_ERROR, params)
+    if exec_res is .Err(_) {
+        return .Err("failed to persist observe_errors row")
+    }
+    match fetch_error_by_key(mut db, clean.tenant_id, clean.fingerprint) {
+        .Some(saved) => .Ok(saved)
+        .None => .Ok(clean)
+    }
+}
+
+priv fn clamp_error_limit(limit: i64) -> i64 {
+    if limit <= 0i64 { return 20i64 }
+    if limit > MAX_ERROR_LIST_LIMIT { return MAX_ERROR_LIST_LIMIT }
+    limit
+}
+
+/// Queries top fingerprinted errors ordered by `count DESC, last_seen_ms DESC`.
+pub fn list_top_errors_db(
+    mut db: bsqlite.Database,
+    tenant_id: str,
+    include_resolved: bool,
+    limit: i64,
+) -> Result<Vec<TrackedError>, str> needs { std.sys.Fs } {
+    let lim = clamp_error_limit(limit)
+    let t = tenant_id.trim()
+    let rs = if t.is_empty() {
+        let sql = if include_resolved {
+            "SELECT ${OBSERVE_ERRORS_COLS} FROM observe_errors ORDER BY count DESC, last_seen_ms DESC LIMIT ?"
+        } else {
+            "SELECT ${OBSERVE_ERRORS_COLS} FROM observe_errors WHERE resolved = 0 ORDER BY count DESC, last_seen_ms DESC LIMIT ?"
+        }
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(lim)]
+        match try db.query_params(sql, params) {
+            .Ok(rows) => rows
+            .Err(_) => return .Err("failed querying observe_errors")
+        }
+    } else {
+        let sql = if include_resolved {
+            "SELECT ${OBSERVE_ERRORS_COLS} FROM observe_errors WHERE tenant_id = ? ORDER BY count DESC, last_seen_ms DESC LIMIT ?"
+        } else {
+            "SELECT ${OBSERVE_ERRORS_COLS} FROM observe_errors WHERE tenant_id = ? AND resolved = 0 ORDER BY count DESC, last_seen_ms DESC LIMIT ?"
+        }
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(t),
+            bloodkit.sqlite.sql_int(lim),
+        ]
+        match try db.query_params(sql, params) {
+            .Ok(rows) => rows
+            .Err(_) => return .Err("failed querying observe_errors")
+        }
+    }
+    let out = Vec.with_capacity<TrackedError>(rs.rows.len())
+    for row in rs.rows {
+        out.push(decode_error_row(row))
+    }
+    .Ok(out)
+}
+
+/// Marks a persisted error resolved by `(tenant_id, fingerprint)`. Returns `true` if a row changed.
+pub fn resolve_error_db(
+    mut db: bsqlite.Database,
+    tenant_id: str,
+    fingerprint: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let fp = fingerprint.trim()
+    if fp.is_empty() {
+        return .Err("fingerprint is required")
+    }
+    let t = tenant_id.trim()
+    let res = if t.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(fp)]
+        try db.exec_params("UPDATE observe_errors SET resolved = 1 WHERE fingerprint = ?", params)
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(t),
+            bloodkit.sqlite.sql_text(fp),
+        ]
+        try db.exec_params("UPDATE observe_errors SET resolved = 1 WHERE tenant_id = ? AND fingerprint = ?", params)
+    }
+    match res {
+        .Ok(changed) => .Ok(changed > 0i64)
+        .Err(_) => .Err("failed updating observe_errors resolved state")
+    }
+}
+
+priv fn query_error_aggregates(mut db: bsqlite.Database, tenant_id: str) -> (i64, i64, i64) needs { std.sys.Fs } {
+    let t = tenant_id.trim()
+    let qres = if t.is_empty() {
+        try db.query("SELECT COALESCE(SUM(CASE WHEN resolved = 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN resolved = 0 THEN count ELSE 0 END), 0), COALESCE(SUM(CASE WHEN resolved = 1 THEN 1 ELSE 0 END), 0) FROM observe_errors")
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(t)]
+        try db.query_params("SELECT COALESCE(SUM(CASE WHEN resolved = 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN resolved = 0 THEN count ELSE 0 END), 0), COALESCE(SUM(CASE WHEN resolved = 1 THEN 1 ELSE 0 END), 0) FROM observe_errors WHERE tenant_id = ?", params)
+    }
+    if qres is .Ok(rs) {
+        if !rs.rows.is_empty() {
+            let r = rs.rows[0u64]
+            return (
+                bloodkit.sqlite.row_i64(r, 0u64),
+                bloodkit.sqlite.row_i64(r, 1u64),
+                bloodkit.sqlite.row_i64(r, 2u64),
+            )
+        }
+    }
+    (0i64, 0i64, 0i64)
+}
+
+priv fn push_tracked_error_json(mut out: std.bytes.Bytes, e: TrackedError) {
+    out.push_str("{\"fingerprint\":\"")
+    getzeny.otel.push_json_escaped(mut out, e.fingerprint)
+    out.push_str("\",\"code\":\"")
+    getzeny.otel.push_json_escaped(mut out, e.code)
+    out.push_str("\",\"kind\":\"")
+    getzeny.otel.push_json_escaped(mut out, e.kind)
+    out.push_str("\",\"message\":\"")
+    getzeny.otel.push_json_escaped(mut out, e.message)
+    out.push_str("\",\"surface\":\"")
+    getzeny.otel.push_json_escaped(mut out, e.surface)
+    out.push_str("\",\"action\":\"")
+    getzeny.otel.push_json_escaped(mut out, e.action)
+    out.push_str("\",\"trace_id\":\"")
+    getzeny.otel.push_json_escaped(mut out, e.trace_id)
+    out.push_str("\",\"tenant_id\":\"")
+    getzeny.otel.push_json_escaped(mut out, e.tenant_id)
+    out.push_str("\",\"count\":")
+    push_i64_ascii(mut out, e.count)
+    out.push_str(",\"first_seen_ms\":")
+    push_i64_ascii(mut out, e.first_seen_ms)
+    out.push_str(",\"last_seen_ms\":")
+    push_i64_ascii(mut out, e.last_seen_ms)
+    out.push_str(",\"resolved\":")
+    out.push_str(if e.resolved { "true" } else { "false" })
+    out.push_str(",\"sample_fix\":\"")
+    getzeny.otel.push_json_escaped(mut out, e.sample_fix)
+    out.push_str("\"}")
+}
+
+/// Renders a JSON summary of open/resolved errors and top unresolved fingerprints from SQLite WAL.
+pub fn error_summary_json(
+    mut db: bsqlite.Database,
+    tenant_id: str,
+    limit: i64,
+) -> str needs { std.sys.Fs } {
+    let agg = query_error_aggregates(mut db, tenant_id)
+    let top = match list_top_errors_db(mut db, tenant_id, false, limit) {
+        .Ok(items) => items
+        .Err(_) => []
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64 + top.len() * 192u64)
+    out.push_str("{\"open_unique\":")
+    push_i64_ascii(mut out, agg.0)
+    out.push_str(",\"open_occurrences\":")
+    push_i64_ascii(mut out, agg.1)
+    out.push_str(",\"resolved_unique\":")
+    push_i64_ascii(mut out, agg.2)
+    out.push_str(",\"top_errors\":[")
+    let i: u64 = 0u64
+    while i < top.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_tracked_error_json(mut out, top[i])
+        i += 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{}" }
+}

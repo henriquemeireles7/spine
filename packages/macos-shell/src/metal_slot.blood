@@ -1,0 +1,300 @@
+namespace getzeny.macos_shell
+
+pub const MAX_METAL_DIMENSION_PX: u32 = 16384u32
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MetalPixelFormat {
+    Bgra8Unorm,
+    Bgra8UnormSrgb,
+    Rgba16Float,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MetalSlotLifecycle {
+    Inactive,
+    Ready,
+    Presenting,
+    LostDevice,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MetalClearColor {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MetalCanvasConfig {
+    pub enabled: bool
+    pub pixel_format: MetalPixelFormat
+    pub preferred_fps: u32
+    pub framebuffer_only: bool
+    pub transparent_clear: bool
+    pub presents_with_transaction: bool
+    pub max_drawable_count: u8
+    pub sample_count: u8
+    pub layer_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MetalFrameDescriptor {
+    pub frame_index: u64
+    pub width_px: u32
+    pub height_px: u32
+    pub scale_factor: f64
+    pub pixel_format: MetalPixelFormat
+    pub clear_r: f64
+    pub clear_g: f64
+    pub clear_b: f64
+    pub clear_a: f64
+    pub target_present_ns: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MetalSlotState {
+    pub config: MetalCanvasConfig
+    pub lifecycle: MetalSlotLifecycle
+    pub drawable_width_px: u32
+    pub drawable_height_px: u32
+    pub scale_factor: f64
+    pub submitted_frames: u64
+    pub dropped_drawables: u64
+    pub last_present_ns: u64
+}
+
+/// Returns the default pure-Blood Metal canvas configuration (disabled until opted in).
+pub fn default_metal_canvas_config() -> MetalCanvasConfig {
+    MetalCanvasConfig {
+        enabled: false,
+        pixel_format: .Bgra8Unorm,
+        preferred_fps: 120u32,
+        framebuffer_only: true,
+        transparent_clear: true,
+        presents_with_transaction: false,
+        max_drawable_count: 3u8,
+        sample_count: 1u8,
+        layer_id: "spine-metal-canvas",
+    }
+}
+
+/// Maps MetalPixelFormat to its Swift MTLPixelFormat enum literal.
+pub fn metal_pixel_format_swift(fmt: MetalPixelFormat) -> str {
+    match fmt {
+        .Bgra8Unorm => ".bgra8Unorm"
+        .Bgra8UnormSrgb => ".bgra8Unorm_srgb"
+        .Rgba16Float => ".rgba16Float"
+    }
+}
+
+/// Returns the per-pixel byte stride for the given MetalPixelFormat.
+pub fn metal_pixel_format_bytes(fmt: MetalPixelFormat) -> u32 {
+    match fmt {
+        .Bgra8Unorm => 4u32
+        .Bgra8UnormSrgb => 4u32
+        .Rgba16Float => 8u32
+    }
+}
+
+/// Validates a Metal host layer identifier (ASCII alnum, '-', '_', '.', 1..=64 chars).
+pub fn is_safe_metal_layer_id(id: str) -> bool {
+    let n = id.len()
+    if n == 0u64 || n > 64u64 { return false }
+    if !std.text.is_ascii_alnum(id.byte(0u64)) { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = id.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Fail-closed validation for MetalCanvasConfig.
+pub fn validate_metal_canvas_config(cfg: MetalCanvasConfig) -> Result<(), str> {
+    if cfg.preferred_fps < 30u32 || cfg.preferred_fps > 240u32 {
+        return .Err("metal preferred_fps must be within 30..=240")
+    }
+    if cfg.max_drawable_count < 2u8 || cfg.max_drawable_count > 3u8 {
+        return .Err("metal max_drawable_count must be 2 or 3")
+    }
+    if cfg.sample_count != 1u8 && cfg.sample_count != 2u8 && cfg.sample_count != 4u8 {
+        return .Err("metal sample_count must be 1, 2, or 4")
+    }
+    if !is_safe_metal_layer_id(cfg.layer_id) {
+        return .Err("invalid metal layer_id")
+    }
+    .Ok(())
+}
+
+priv fn validate_metal_dimensions(width_px: u32, height_px: u32, scale_factor: f64) -> Result<(), str> {
+    if width_px == 0u32 || width_px > MAX_METAL_DIMENSION_PX {
+        return .Err("metal drawable width_px must be within 1..=16384")
+    }
+    if height_px == 0u32 || height_px > MAX_METAL_DIMENSION_PX {
+        return .Err("metal drawable height_px must be within 1..=16384")
+    }
+    if !std.f64.is_finite(scale_factor) || scale_factor < 1.0 || scale_factor > 4.0 {
+        return .Err("metal scale_factor must be finite within 1.0..=4.0")
+    }
+    .Ok(())
+}
+
+/// Initializes a pure-Blood Metal canvas slot state ready for Blood 0.0.25 objc/Metal binding.
+pub fn new_metal_slot_state(
+    cfg: MetalCanvasConfig,
+    width_px: u32,
+    height_px: u32,
+    scale_factor: f64,
+) -> Result<MetalSlotState, str> {
+    validate_metal_canvas_config(cfg)?
+    validate_metal_dimensions(width_px, height_px, scale_factor)?
+    let life = if cfg.enabled { MetalSlotLifecycle.Ready } else { MetalSlotLifecycle.Inactive }
+    .Ok(MetalSlotState {
+        config: cfg.clone(),
+        lifecycle: life,
+        drawable_width_px: width_px,
+        drawable_height_px: height_px,
+        scale_factor: scale_factor,
+        submitted_frames: 0u64,
+        dropped_drawables: 0u64,
+        last_present_ns: 0u64,
+    })
+}
+
+/// Updates the drawable backing size and scale factor with fail-closed bounds checking.
+pub fn resize_metal_slot(
+    mut state: MetalSlotState,
+    width_px: u32,
+    height_px: u32,
+    scale_factor: f64,
+) -> Result<(), str> {
+    validate_metal_dimensions(width_px, height_px, scale_factor)?
+    state.drawable_width_px = width_px
+    state.drawable_height_px = height_px
+    state.scale_factor = scale_factor
+    .Ok(())
+}
+
+priv fn validate_unit_channel(v: f64, name: str) -> Result<f64, str> {
+    if !std.f64.is_finite(v) { return .Err("non-finite metal clear channel: ${name}") }
+    if v < 0.0 { return .Ok(0.0) }
+    if v > 1.0 { return .Ok(1.0) }
+    .Ok(v)
+}
+
+/// Begins a deterministic Metal frame descriptor, computing target present time and advancing counters.
+pub fn begin_metal_frame(
+    mut state: MetalSlotState,
+    now_ns: u64,
+    clear: MetalClearColor,
+) -> Result<MetalFrameDescriptor, str> {
+    if !state.config.enabled {
+        return .Err("metal canvas slot is disabled")
+    }
+    if state.lifecycle == .LostDevice {
+        return .Err("metal device lost; recreate slot before presenting")
+    }
+    let cr = validate_unit_channel(clear.r, "r")?
+    let cg = validate_unit_channel(clear.g, "g")?
+    let cb = validate_unit_channel(clear.b, "b")?
+    let ca = if state.config.transparent_clear {
+        validate_unit_channel(clear.a, "a")?
+    } else {
+        1.0
+    }
+    let fps = if state.config.preferred_fps == 0u32 { 60u32 } else { state.config.preferred_fps }
+    let frame_period_ns = 1_000_000_000u64 / fps.to_u64()
+    let target_ns = sat_add_u64(now_ns, frame_period_ns)
+    let idx = state.submitted_frames
+    state.submitted_frames = sat_add_u64(state.submitted_frames, 1u64)
+    state.last_present_ns = target_ns
+    state.lifecycle = .Presenting
+    .Ok(MetalFrameDescriptor {
+        frame_index: idx,
+        width_px: state.drawable_width_px,
+        height_px: state.drawable_height_px,
+        scale_factor: state.scale_factor,
+        pixel_format: state.config.pixel_format,
+        clear_r: cr,
+        clear_g: cg,
+        clear_b: cb,
+        clear_a: ca,
+        target_present_ns: target_ns,
+    })
+}
+
+/// Records a dropped drawable event (e.g. CAMetalLayer nextDrawable timeout).
+pub fn mark_metal_drawable_dropped(mut state: MetalSlotState) {
+    state.dropped_drawables = sat_add_u64(state.dropped_drawables, 1u64)
+}
+
+/// Marks the slot as LostDevice so subsequent frames fail closed until re-initialized.
+pub fn mark_metal_device_lost(mut state: MetalSlotState) {
+    state.lifecycle = .LostDevice
+}
+
+/// Emits the optional Swift MTKView + CAMetalLayer host slot ready for Blood 0.0.25 objc/Metal FFI.
+/// Returns an empty string when cfg.enabled is false so non-Metal apps pay zero compile/runtime cost.
+pub fn render_metal_host_bridge_swift(cfg: MetalCanvasConfig) -> Result<str, str> {
+    validate_metal_canvas_config(cfg)?
+    if !cfg.enabled { return .Ok("") }
+    let fmt = metal_pixel_format_swift(cfg.pixel_format)
+    let opaque_str = if cfg.transparent_clear { "false" } else { "true" }
+    let fb_only = if cfg.framebuffer_only { "true" } else { "false" }
+    let tx_present = if cfg.presents_with_transaction { "true" } else { "false" }
+    let clear_alpha = if cfg.transparent_clear { "0.0" } else { "1.0" }
+    let layer_id_q = swift_quote_string(cfg.layer_id)
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_str("// Spine Metal Canvas Extension Slot (Blood 0.0.25 objc/Metal ABI ready)\n")
+    out.push_str("final class SpineMetalHostView: MTKView {\n")
+    out.push_str("    let spineLayerId: String = ")
+    out.push_str(layer_id_q)
+    out.push_str("\n")
+    out.push_str("    var metalLayerSlot: CAMetalLayer? { self.layer as? CAMetalLayer }\n\n")
+    out.push_str("    init(frame: NSRect) {\n")
+    out.push_str("        let device = MTLCreateSystemDefaultDevice()\n")
+    out.push_str("        super.init(frame: frame, device: device)\n")
+    out.push_str("        self.wantsLayer = true\n")
+    out.push_str("        self.colorPixelFormat = ")
+    out.push_str(fmt)
+    out.push_str("\n")
+    out.push_str("        self.preferredFramesPerSecond = ${cfg.preferred_fps}\n")
+    out.push_str("        self.framebufferOnly = ")
+    out.push_str(fb_only)
+    out.push_str("\n")
+    out.push_str("        self.sampleCount = ${cfg.sample_count}\n")
+    out.push_str("        self.clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: ")
+    out.push_str(clear_alpha)
+    out.push_str(")\n")
+    out.push_str("        self.enableSetNeedsDisplay = false\n")
+    out.push_str("        self.isPaused = false\n")
+    out.push_str("        if let metalLayer = self.layer as? CAMetalLayer {\n")
+    out.push_str("            metalLayer.pixelFormat = ")
+    out.push_str(fmt)
+    out.push_str("\n")
+    out.push_str("            metalLayer.isOpaque = ")
+    out.push_str(opaque_str)
+    out.push_str("\n")
+    out.push_str("            metalLayer.framebufferOnly = ")
+    out.push_str(fb_only)
+    out.push_str("\n")
+    out.push_str("            metalLayer.presentsWithTransaction = ")
+    out.push_str(tx_present)
+    out.push_str("\n")
+    out.push_str("            metalLayer.maximumDrawableCount = ${cfg.max_drawable_count}\n")
+    out.push_str("        }\n")
+    out.push_str("    }\n\n")
+    out.push_str("    required init(coder: NSCoder) {\n")
+    out.push_str("        super.init(coder: coder)\n")
+    out.push_str("    }\n\n")
+    out.push_str("    // Blood 0.0.25 native objc/Metal callback bridge hook.\n")
+    out.push_str("    @objc func spineMetalPresentFrame(_ timestampNs: UInt64) {\n")
+    out.push_str("        _ = timestampNs\n")
+    out.push_str("        self.needsDisplay = true\n")
+    out.push_str("    }\n")
+    out.push_str("}\n")
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}

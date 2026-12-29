@@ -1,0 +1,452 @@
+namespace getzeny.notify
+
+// ---------------------------------------------------------------------------
+// Channel Suppressions, Bounce/Spam Circuit Breaker & Freewill CRM Bridge
+// ---------------------------------------------------------------------------
+
+pub const SPAM_COMPLAINT_BREAKER_BPS: i64 = 10i64
+pub const SPAM_COMPLAINT_MIN_SENT: i64 = 10i64
+pub const SPAM_COMPLAINT_HARD_CAP: i64 = 2i64
+priv const MAX_SAFE_BPS_NUM: i64 = 900_000_000_000_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct CampaignHealth {
+    pub project_id: str
+    pub campaign_id: str
+    pub sent_count: i64 = 0i64
+    pub hard_bounces: i64 = 0i64
+    pub soft_bounces: i64 = 0i64
+    pub spam_complaints: i64 = 0i64
+    pub complaint_rate_bps: i64 = 0i64
+    pub bounce_rate_bps: i64 = 0i64
+    pub status: str = "healthy"
+    pub paused_reason: str = ""
+    pub recipient_suppressed: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Shared JSON Outbound Request Builder
+// ---------------------------------------------------------------------------
+
+priv fn build_json_post_request(
+    url: str,
+    bearer_token: str,
+    idem: str,
+    body: str,
+    dry_run: bool,
+) -> getzeny.connectors.OutboundRequest {
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+        ("Idempotency-Key", idem.clone()),
+    ]
+    let tok = bearer_token.trim()
+    if !tok.is_empty() {
+        headers.push(("Authorization", "Bearer ${tok}"))
+    }
+    getzeny.connectors.OutboundRequest {
+        method: "POST",
+        url: url.clone(),
+        headers: headers,
+        body: body.clone(),
+        timeout_s: 15u64,
+        max_retries: 2u64,
+        dry_run: dry_run,
+        idempotency_key: idem.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Channel Suppression Helpers (Backed by `notify_suppressions`)
+// ---------------------------------------------------------------------------
+
+priv fn fast_channel_name(channel: str) -> str {
+    if channel == "email" || channel == "sms" || channel == "whatsapp" || channel == "ig_dm" {
+        return channel.clone()
+    }
+    channel.trim().lower()
+}
+
+/// Computes the canonical `notify_suppressions.email_norm` key for any channel recipient.
+/// Email keys stay bare normalized email addresses for 100% backward compatibility.
+pub fn suppression_key_for_channel(channel: str, recipient: str) -> Result<str, str> {
+    let ch = fast_channel_name(channel)
+    if ch == "email" {
+        if !is_valid_email(recipient) { return .Err("invalid email recipient") }
+        return .Ok(normalize_email(recipient))
+    }
+    if ch == "sms" || ch == "whatsapp" {
+        let e164 = normalize_phone_e164(recipient)?
+        return .Ok("${ch}:${e164}")
+    }
+    if ch == "ig_dm" {
+        let id = validate_safe_id(recipient, "ig_dm recipient")?
+        return .Ok("ig_dm:${id}")
+    }
+    .Err("unsupported channel for suppression")
+}
+
+/// Inserts a channel recipient into `notify_suppressions` for the given project.
+pub fn suppress_channel_recipient(
+    mut db: bsqlite.Database,
+    project_id: str,
+    channel: str,
+    recipient: str,
+    reason: str,
+    now_s: i64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let key = suppression_key_for_channel(channel, recipient)?
+    if has_ctl_or_crlf(reason) || reason.len() > 256u64 {
+        return .Err("invalid suppression reason")
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(key),
+        getzeny.web_core.sql_text(reason.trim()),
+        getzeny.web_core.sql_int(now_s),
+    ]
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO notify_suppressions (project_id, email_norm, reason, created_s) VALUES (?, ?, ?, ?)",
+            params,
+        )?
+        .Ok(())
+    } catch {
+        e => .Err("failed to write channel suppression: ${e}")
+    }
+}
+
+/// Returns true if the given channel recipient is suppressed in `notify_suppressions`.
+pub fn is_channel_suppressed(
+    mut db: bsqlite.Database,
+    project_id: str,
+    channel: str,
+    recipient: str,
+) -> bool needs { std.sys.Fs } {
+    let tenant = match getzeny.web_core.require_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return false
+    }
+    let key = match suppression_key_for_channel(channel, recipient) {
+        .Ok(k) => k
+        .Err(_) => return false
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(key),
+    ]
+    try {
+        let rs = db.query_params(
+            "SELECT 1 FROM notify_suppressions WHERE project_id = ? AND email_norm = ? LIMIT 1",
+            params,
+        )?
+        !rs.rows.is_empty()
+    } catch {
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounce & Spam-Complaint Circuit Breaker (`notify_campaign_health`)
+// ---------------------------------------------------------------------------
+
+priv fn rate_bps(num: i64, denom: i64) -> i64 {
+    if denom <= 0i64 || num <= 0i64 { return 0i64 }
+    if num > MAX_SAFE_BPS_NUM { return 10_000i64 }
+    (num * 10_000i64) / denom
+}
+
+priv fn should_trip_spam_breaker(sent: i64, complaints: i64) -> bool {
+    if complaints >= SPAM_COMPLAINT_HARD_CAP { return true }
+    sent >= SPAM_COMPLAINT_MIN_SENT && (complaints * 1000i64) >= sent
+}
+
+priv fn build_campaign_health(
+    tenant: str,
+    cid: str,
+    sent: i64,
+    hard_b: i64,
+    soft_b: i64,
+    spam: i64,
+    status: str,
+    reason: str,
+    suppressed: bool,
+) -> CampaignHealth {
+    CampaignHealth {
+        project_id: tenant.clone(),
+        campaign_id: cid.clone(),
+        sent_count: sent,
+        hard_bounces: hard_b,
+        soft_bounces: soft_b,
+        spam_complaints: spam,
+        complaint_rate_bps: rate_bps(spam, sent),
+        bounce_rate_bps: rate_bps(hard_b + soft_b, sent),
+        status: status.clone(),
+        paused_reason: reason.clone(),
+        recipient_suppressed: suppressed,
+    }
+}
+
+priv fn load_campaign_row_opt(
+    mut db: bsqlite.Database,
+    tenant: str,
+    cid: str,
+) -> Result<(bool, i64, i64, i64, i64, str, str), str> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(cid),
+    ]
+    try {
+        let rs = db.query_params(
+            "SELECT sent_count, hard_bounces, soft_bounces, spam_complaints, status, paused_reason FROM notify_campaign_health WHERE project_id = ? AND campaign_id = ? LIMIT 1",
+            params,
+        )?
+        if rs.rows.is_empty() {
+            return .Ok((false, 0i64, 0i64, 0i64, 0i64, "healthy", ""))
+        }
+        let r = rs.rows[0u64]
+        .Ok((
+            true,
+            getzeny.web_core.row_i64(r, 0u64),
+            getzeny.web_core.row_i64(r, 1u64),
+            getzeny.web_core.row_i64(r, 2u64),
+            getzeny.web_core.row_i64(r, 3u64),
+            getzeny.web_core.row_str(r, 4u64),
+            getzeny.web_core.row_str(r, 5u64),
+        ))
+    } catch {
+        e => .Err("failed to read notify_campaign_health: ${e}")
+    }
+}
+
+priv fn push_metric_params(
+    mut params: Vec<bsqlite.OwnedVal>,
+    sent: i64,
+    hard_b: i64,
+    soft_b: i64,
+    spam: i64,
+    status: str,
+    reason: str,
+    now_s: i64,
+) {
+    params.push(getzeny.web_core.sql_int(sent))
+    params.push(getzeny.web_core.sql_int(hard_b))
+    params.push(getzeny.web_core.sql_int(soft_b))
+    params.push(getzeny.web_core.sql_int(spam))
+    params.push(getzeny.web_core.sql_text(status))
+    params.push(getzeny.web_core.sql_text(reason))
+    params.push(getzeny.web_core.sql_int(now_s))
+}
+
+priv fn write_campaign_metrics(
+    mut db: bsqlite.Database,
+    tenant: str,
+    cid: str,
+    sent: i64,
+    hard_b: i64,
+    soft_b: i64,
+    spam: i64,
+    status: str,
+    reason: str,
+    now_s: i64,
+    existed: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = []
+    if !existed {
+        params.push(getzeny.web_core.sql_text(tenant.clone()))
+        params.push(getzeny.web_core.sql_text(cid.clone()))
+    }
+    push_metric_params(mut params, sent, hard_b, soft_b, spam, status, reason, now_s)
+    if existed {
+        params.push(getzeny.web_core.sql_text(tenant))
+        params.push(getzeny.web_core.sql_text(cid))
+    }
+    let sql = if existed {
+        "UPDATE notify_campaign_health SET sent_count = ?, hard_bounces = ?, soft_bounces = ?, spam_complaints = ?, status = ?, paused_reason = ?, updated_s = ? WHERE project_id = ? AND campaign_id = ?"
+    } else {
+        "INSERT INTO notify_campaign_health (project_id, campaign_id, sent_count, hard_bounces, soft_bounces, spam_complaints, status, paused_reason, updated_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    }
+    try {
+        let _ = db.exec_params(sql, params)?
+        .Ok(())
+    } catch {
+        e => .Err("failed to write notify_campaign_health: ${e}")
+    }
+}
+
+priv fn upsert_campaign_delta(
+    mut db: bsqlite.Database,
+    tenant: str,
+    cid: str,
+    d_sent: i64,
+    d_hard: i64,
+    d_soft: i64,
+    d_spam: i64,
+    now_s: i64,
+    suppressed: bool,
+) -> Result<CampaignHealth, str> needs { std.sys.Fs } {
+    let (existed, sent0, hard0, soft0, spam0, st0, reason0) = load_campaign_row_opt(mut db, tenant, cid)?
+    let sent = sent0 + d_sent
+    let hard_b = hard0 + d_hard
+    let soft_b = soft0 + d_soft
+    let spam = spam0 + d_spam
+    let tripped = st0 == "paused_spam" || should_trip_spam_breaker(sent, spam)
+    let status = if tripped { "paused_spam" } else { "healthy" }
+    let reason = if tripped {
+        if reason0.is_empty() { "spam_complaint_rate_exceeded_0_1_pct" } else { reason0 }
+    } else {
+        ""
+    }
+    if existed && d_hard == 0i64 && d_soft == 0i64 && d_spam == 0i64 && status == st0 {
+        let up_fast: Vec<bsqlite.OwnedVal> = [
+            getzeny.web_core.sql_int(sent),
+            getzeny.web_core.sql_int(now_s),
+            getzeny.web_core.sql_text(tenant.clone()),
+            getzeny.web_core.sql_text(cid.clone()),
+        ]
+        try {
+            let _ = db.exec_params(
+                "UPDATE notify_campaign_health SET sent_count = ?, updated_s = ? WHERE project_id = ? AND campaign_id = ?",
+                up_fast,
+            )?
+        } catch {
+            e => return .Err("failed to update notify_campaign_health: ${e}")
+        }
+    } else {
+        write_campaign_metrics(mut db, tenant, cid, sent, hard_b, soft_b, spam, status, reason, now_s, existed)?
+    }
+    .Ok(build_campaign_health(tenant, cid, sent, hard_b, soft_b, spam, status, reason, suppressed))
+}
+
+/// Records `count` sent messages for a campaign and returns updated health.
+pub fn record_campaign_sent(
+    mut db: bsqlite.Database,
+    project_id: str,
+    campaign_id: str,
+    count: i64,
+    now_s: i64,
+) -> Result<CampaignHealth, str> needs { std.sys.Fs } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let cid = validate_safe_id(campaign_id, "campaign_id")?
+    if count <= 0i64 { return .Err("sent count must be positive") }
+    upsert_campaign_delta(mut db, tenant, cid, count, 0i64, 0i64, 0i64, now_s, false)
+}
+
+priv fn classify_feedback_kind(kind: str) -> Result<(i64, i64, i64, i64, str), str> {
+    let k = if kind == "sent" || kind == "delivered" || kind == "hard_bounce" || kind == "soft_bounce" || kind == "spam_complaint" {
+        kind.clone()
+    } else {
+        kind.trim().lower()
+    }
+    if k == "sent" || k == "delivered" { return .Ok((1i64, 0i64, 0i64, 0i64, "")) }
+    if k == "hard_bounce" || k == "bounce" { return .Ok((0i64, 1i64, 0i64, 0i64, "hard_bounce")) }
+    if k == "soft_bounce" { return .Ok((0i64, 0i64, 1i64, 0i64, "")) }
+    if k == "spam_complaint" || k == "complaint" { return .Ok((0i64, 0i64, 0i64, 1i64, "spam_complaint")) }
+    .Err("unsupported delivery feedback kind")
+}
+
+/// Ingests delivery feedback (`sent`, `delivered`, `hard_bounce`, `soft_bounce`, `spam_complaint`),
+/// auto-suppresses hard bounces & spam complaints in `notify_suppressions`, and trips the
+/// `paused_spam` circuit breaker when complaint rate >= 0.1% (10 bps) or complaints >= 2.
+pub fn ingest_delivery_feedback(
+    mut db: bsqlite.Database,
+    project_id: str,
+    campaign_id: str,
+    email: str,
+    kind: str,
+    now_s: i64,
+) -> Result<CampaignHealth, str> needs { std.sys.Fs } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let cid = validate_safe_id(campaign_id, "campaign_id")?
+    if !is_valid_email(email) { return .Err("invalid email address for delivery feedback") }
+    let (d_sent, d_hard, d_soft, d_spam, sup_reason) = classify_feedback_kind(kind)?
+    let suppressed = if !sup_reason.is_empty() {
+        suppress_email(mut db, tenant, email, sup_reason, now_s)?
+        true
+    } else {
+        false
+    }
+    upsert_campaign_delta(mut db, tenant, cid, d_sent, d_hard, d_soft, d_spam, now_s, suppressed)
+}
+
+/// Reads current health metrics and circuit-breaker status for a campaign.
+pub fn get_campaign_health(
+    mut db: bsqlite.Database,
+    project_id: str,
+    campaign_id: str,
+) -> Result<CampaignHealth, str> needs { std.sys.Fs } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let cid = validate_safe_id(campaign_id, "campaign_id")?
+    let (_, sent, hard_b, soft_b, spam, status, reason) = load_campaign_row_opt(mut db, tenant, cid)?
+    .Ok(build_campaign_health(tenant, cid, sent, hard_b, soft_b, spam, status, reason, false))
+}
+
+/// Returns true if a campaign's spam circuit breaker has tripped (`paused_spam`).
+pub fn is_campaign_paused(
+    mut db: bsqlite.Database,
+    project_id: str,
+    campaign_id: str,
+) -> bool needs { std.sys.Fs } {
+    match get_campaign_health(mut db, project_id, campaign_id) {
+        .Ok(h) => h.status == "paused_spam"
+        .Err(_) => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Freewill CRM Event Payload Builder (`/api/crm/messages`)
+// ---------------------------------------------------------------------------
+
+/// Builds a clean, redacted JSON event payload ready to push to `freewill` `/api/crm/messages`.
+pub fn build_freewill_crm_event_json(evt: ChannelInboundEvent) -> str {
+    let clean_subject = getzeny.otel.redact_sensitive(evt.subject)
+    let clean_text = getzeny.otel.redact_sensitive(evt.text)
+    let w = std.json.Writer.with_capacity(256u64 + clean_subject.len() + clean_text.len())
+    w.begin_object()
+    w.field_str("schema", "crm.message.v1")
+    w.field_str("direction", "inbound")
+    w.field_str("project_id", evt.project_id)
+    w.field_str("channel", evt.channel)
+    w.field_str("provider", evt.provider)
+    w.field_str("external_id", evt.external_id)
+    w.field_str("in_reply_to", evt.in_reply_to)
+    w.field_str("sender", evt.sender)
+    w.field_str("recipient", evt.recipient)
+    w.field_str("subject", clean_subject)
+    w.field_str("text", clean_text)
+    w.field_i64("timestamp_s", evt.timestamp_s)
+    w.field_str("auto_action", evt.auto_action)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds an audited `OutboundRequest` to POST a normalized inbound event to `freewill` `/api/crm/messages`.
+pub fn build_freewill_crm_request(
+    base_url: str,
+    api_token: str,
+    evt: ChannelInboundEvent,
+    dry_run: bool,
+) -> Result<getzeny.connectors.OutboundRequest, str> {
+    let clean_base = base_url.trim()
+    let trimmed_base = if clean_base.ends_with("/") {
+        clean_base[0u64..(clean_base.len() - 1u64)].clone()
+    } else {
+        clean_base
+    }
+    let url = "${trimmed_base}/api/crm/messages"
+    let _ = getzeny.connectors.validate_outbound_url(url, false)?
+    if has_ctl_or_crlf(api_token) { return .Err("freewill api_token contains control bytes") }
+    if !dry_run && api_token.trim().is_empty() {
+        return .Err("live freewill CRM push requires non-empty api_token")
+    }
+    let body = build_freewill_crm_event_json(evt)
+    let idem = resolve_channel_idem(
+        evt.project_id,
+        "crm",
+        evt.sender,
+        if evt.external_id.is_empty() { body.clone() } else { evt.external_id.clone() },
+        "",
+    )?
+    .Ok(build_json_post_request(url, api_token, idem, body, dry_run))
+}

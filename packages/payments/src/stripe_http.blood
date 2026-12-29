@@ -1,0 +1,282 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Stripe HTTPS Client v2 (Fail-Closed Four-Stops Money Lock + Dry-Run)
+// ---------------------------------------------------------------------------
+
+priv const STRIPE_CHECKOUT_URL: str = "https://api.stripe.com/v1/checkout/sessions"
+priv const STRIPE_PORTAL_URL: str = "https://api.stripe.com/v1/billing_portal/sessions"
+priv const STRIPE_TRANSFERS_URL: str = "https://api.stripe.com/v1/transfers"
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn is_url_unreserved(b: u8) -> bool {
+    let alnum = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+    alnum || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+priv fn push_url_encode_form(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    let copied: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if !is_url_unreserved(b) {
+            if i > copied { out.push_bytes(raw[copied..i]) }
+            out.push_byte(37u8)
+            out.push_byte(hex_upper_nibble((b >> 4u8) & 15u8))
+            out.push_byte(hex_upper_nibble(b & 15u8))
+            copied = i + 1u64
+        }
+        i += 1u64
+    }
+    if copied < n { out.push_bytes(raw[copied..n]) }
+}
+
+priv fn encode_form_pairs(pairs: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let first = true
+    for pair in pairs {
+        if !first { out.push_byte(38u8) }
+        first = false
+        push_url_encode_form(mut out, pair.0)
+        out.push_byte(61u8)
+        push_url_encode_form(mut out, pair.1)
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn has_ctl_bytes(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_safe_stripe_id(id: str, prefix: str) -> bool {
+    let clean = id.trim()
+    if !clean.starts_with(prefix) || clean.len() <= prefix.len() || clean.len() > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < clean.len() {
+        let b = clean.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn resolve_stripe_api_key(cfg: PaymentConfig, dry_run: bool) -> Result<str, str> {
+    let key = cfg.api_key.trim()
+    if !dry_run && key.is_empty() {
+        return .Err("MISSING_API_KEY: Live Stripe HTTPS execution requires non-empty api_key")
+    }
+    if cfg.mode == "test" && (!dry_run || !key.is_empty()) && !is_test_stripe_key(key) {
+        return .Err("TEST_KEY_REQUIRED: Test mode requires an sk_test_ or rk_test_ Stripe key")
+    }
+    .Ok(if key.is_empty() { "dry_run_test_key" } else { key })
+}
+
+priv fn check_stripe_money_gate(
+    cfg: PaymentConfig,
+    require_founder_token: bool,
+    dry_run: bool,
+) -> Result<str, str> {
+    if !is_valid_project_id(cfg.project_id) {
+        return .Err("INVALID_PROJECT_ID: PaymentConfig.project_id must be 1..64 ASCII alnum/-/_")
+    }
+    if cfg.mode != "test" && cfg.mode != "live" {
+        return .Err("INVALID_MODE: PaymentConfig.mode must be 'test' or 'live'")
+    }
+    if has_ctl_bytes(cfg.api_key) || has_ctl_bytes(cfg.founder_approval_token) {
+        return .Err("INVALID_HEADER_CHARS: api_key or founder_approval_token contains control bytes")
+    }
+    let live_key = is_live_stripe_key(cfg.api_key)
+    let needs_token = !cfg.money_gated || live_key || cfg.mode == "live" || require_founder_token
+    let has_token = if needs_token {
+        getzeny.mcp_kit.verify_founder_approval(cfg.founder_approval_token, cfg.expected_founder_approval_token)
+    } else {
+        false
+    }
+    if !cfg.money_gated && !has_token {
+        return .Err("MONEY_GATE_REQUIRED: PaymentConfig.money_gated cannot be disabled without a founder_approval_token matching expected_founder_approval_token")
+    }
+    if live_key && !has_token {
+        return .Err("LIVE_KEY_BLOCKED: Live Stripe key rejected without a founder_approval_token matching expected_founder_approval_token")
+    }
+    if cfg.mode == "live" && !has_token {
+        return .Err("LIVE_MODE_BLOCKED: Live billing mode rejected without a founder_approval_token matching expected_founder_approval_token")
+    }
+    if cfg.mode == "test" && live_key {
+        return .Err("LIVE_KEY_IN_TEST_MODE: Live Stripe key cannot be paired with test mode")
+    }
+    if require_founder_token && !has_token {
+        return .Err("FOUNDER_APPROVAL_REQUIRED: Payouts and transfers require a founder_approval_token matching expected_founder_approval_token")
+    }
+    resolve_stripe_api_key(cfg, dry_run)
+}
+
+priv fn stripe_post_headers(api_key: str, idem: str) -> Vec<(str, str)> {
+    [
+        ("Authorization", "Bearer ${api_key}"),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Accept", "application/json"),
+        ("Idempotency-Key", idem.clone()),
+    ]
+}
+
+/// Builds a fail-closed Stripe Checkout Sessions HTTPS request (`POST /v1/checkout/sessions`).
+/// Runs the Four-Stops `founder_approval_token` gate and request validation once (without
+/// redundantly building an unused JSON manifest or hashing `session_id`).
+pub fn build_stripe_checkout_http(
+    cfg: PaymentConfig,
+    req: CheckoutRequest,
+    dry_run: bool,
+) -> Result<getzeny.connectors.OutboundRequest, str> {
+    if has_ctl_bytes(cfg.api_key) || has_ctl_bytes(cfg.founder_approval_token) {
+        return .Err("INVALID_HEADER_CHARS: api_key or founder_approval_token contains control bytes")
+    }
+    if validate_checkout_gate(cfg) is .Some((code, msg)) {
+        return .Err("${code}: ${msg}")
+    }
+    if validate_checkout_request(cfg, req) is .Some((code, msg)) {
+        return .Err("${code}: ${msg}")
+    }
+    let effective_key = resolve_stripe_api_key(cfg, dry_run)?
+    let idem = derive_checkout_idempotency_key(req)
+    let pairs: Vec<(str, str)> = [
+        ("mode", req.billing_mode.clone()),
+        ("success_url", req.success_url.clone()),
+        ("cancel_url", req.cancel_url.clone()),
+        ("client_reference_id", req.customer_ref.clone()),
+        ("line_items[0][price_data][currency]", req.currency.lower()),
+        ("line_items[0][price_data][unit_amount]", "${req.amount_cents}"),
+        ("line_items[0][price_data][product_data][name]", req.plan_code.clone()),
+        ("line_items[0][quantity]", "1"),
+        ("metadata[project_id]", req.project_id.clone()),
+        ("metadata[customer_ref]", req.customer_ref.clone()),
+        ("metadata[plan_code]", req.plan_code.clone()),
+    ]
+    if req.billing_mode == "subscription" {
+        pairs.push(("line_items[0][price_data][recurring][interval]", "month"))
+        if req.trial_days > 0i64 {
+            pairs.push(("subscription_data[trial_period_days]", "${req.trial_days}"))
+        }
+    }
+    if !req.affiliate_code.trim().is_empty() {
+        pairs.push(("metadata[affiliate_code]", req.affiliate_code.trim()))
+    }
+    if !req.ad_key.trim().is_empty() {
+        pairs.push(("metadata[ad_key]", req.ad_key.trim()))
+    }
+    let body = encode_form_pairs(pairs.view_of())
+    .Ok(getzeny.connectors.OutboundRequest {
+        method: "POST",
+        url: STRIPE_CHECKOUT_URL,
+        headers: stripe_post_headers(effective_key, idem),
+        body: body,
+        timeout_s: 20u64,
+        max_retries: 2u64,
+        dry_run: dry_run,
+        idempotency_key: idem,
+    })
+}
+
+/// Builds a fail-closed Stripe Billing Portal Sessions HTTPS request (`POST /v1/billing_portal/sessions`).
+/// Strictly validates `return_url` as a public `https://` URL via `getzeny.connectors.validate_outbound_url`.
+pub fn build_stripe_portal_http(
+    cfg: PaymentConfig,
+    stripe_customer_id: str,
+    return_url: str,
+    dry_run: bool,
+) -> Result<getzeny.connectors.OutboundRequest, str> {
+    let effective_key = check_stripe_money_gate(cfg, false, dry_run)?
+    if !is_safe_stripe_id(stripe_customer_id, "cus_") {
+        return .Err("INVALID_CUSTOMER_ID: stripe_customer_id must start with 'cus_'")
+    }
+    let _ = getzeny.connectors.validate_outbound_url(return_url, false)?
+    let cust = stripe_customer_id.trim()
+    let idem_digest = sha256_hex_str("portal|${cfg.project_id}|${cust}|${return_url}")
+    let idem = "idem_portal_${idem_digest[0u64..20u64]}"
+    let body = encode_form_pairs([
+        ("customer", cust),
+        ("return_url", return_url.clone()),
+    ])
+    .Ok(getzeny.connectors.OutboundRequest {
+        method: "POST",
+        url: STRIPE_PORTAL_URL,
+        headers: stripe_post_headers(effective_key, idem),
+        body: body,
+        timeout_s: 20u64,
+        max_retries: 2u64,
+        dry_run: dry_run,
+        idempotency_key: idem,
+    })
+}
+
+/// Builds a fail-closed Stripe Connect Transfer HTTPS request (`POST /v1/transfers`).
+/// Strictly requires `founder_approval_token` for any payout/transfer (Four-Stops Money Lock).
+pub fn build_stripe_connect_transfer_http(
+    cfg: PaymentConfig,
+    destination_account: str,
+    amount_cents: i64,
+    currency: str,
+    transfer_group: str,
+    dry_run: bool,
+) -> Result<getzeny.connectors.OutboundRequest, str> {
+    let effective_key = check_stripe_money_gate(cfg, true, dry_run)?
+    if !is_safe_stripe_id(destination_account, "acct_") {
+        return .Err("INVALID_DESTINATION_ACCOUNT: destination_account must start with 'acct_'")
+    }
+    if amount_cents <= 0i64 || amount_cents > 900_000_000_000_000i64 {
+        return .Err("INVALID_AMOUNT: transfer amount_cents must be > 0 within safe bounds")
+    }
+    if !is_valid_currency(currency) {
+        return .Err("INVALID_CURRENCY: currency must be a 3-letter uppercase ISO code")
+    }
+    let grp = transfer_group.trim()
+    if grp.is_empty() || grp.len() > 128u64 || has_ctl_bytes(grp) {
+        return .Err("INVALID_TRANSFER_GROUP: transfer_group must be 1..128 safe chars")
+    }
+    let acct = destination_account.trim()
+    let approval_hash = sha256_hex_str(cfg.founder_approval_token.trim())
+    let idem_digest = sha256_hex_str("transfer|${cfg.project_id}|${acct}|${amount_cents}|${currency}|${grp}")
+    let idem = "idem_xfer_${idem_digest[0u64..20u64]}"
+    let body = encode_form_pairs([
+        ("amount", "${amount_cents}"),
+        ("currency", currency.lower()),
+        ("destination", acct),
+        ("transfer_group", grp),
+        ("metadata[project_id]", cfg.project_id.clone()),
+        ("metadata[approval_hash]", approval_hash),
+    ])
+    .Ok(getzeny.connectors.OutboundRequest {
+        method: "POST",
+        url: STRIPE_TRANSFERS_URL,
+        headers: stripe_post_headers(effective_key, idem),
+        body: body,
+        timeout_s: 20u64,
+        max_retries: 2u64,
+        dry_run: dry_run,
+        idempotency_key: idem,
+    })
+}
+
+/// Builds and executes a Stripe Checkout Sessions HTTPS request through `getzeny.connectors`.
+pub fn execute_stripe_checkout(
+    cfg: PaymentConfig,
+    req: CheckoutRequest,
+    dry_run: bool,
+) -> Result<getzeny.connectors.OutboundResponse, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    let http_req = build_stripe_checkout_http(cfg, req, dry_run)?
+    .Ok(getzeny.connectors.execute_outbound(http_req))
+}

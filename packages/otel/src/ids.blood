@@ -1,0 +1,36 @@
+namespace getzeny.otel
+
+priv fn encode_card_safe_hex(mut raw: Vec<u8>) -> str {
+    if raw.is_empty() { return "" }
+    // Force the high nibble into 10..15 ('a'..'f') so `redact_sensitive` never
+    // mistakes an all-digit 16+ char ID for a credit card number.
+    raw[0u64] = ((10u8 + (raw[0u64] >> 4u8) % 6u8) << 4u8) | (raw[0u64] & 15u8)
+    std.text.to_hex(raw)
+}
+
+priv fn random_hex_id(n: u64) -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(n) ?? []
+    if raw.len() != n { return "" }
+    encode_card_safe_hex(mut raw)
+}
+
+/// A W3C-shaped trace id: 32 lowercase hex characters, or "" when entropy is short.
+/// The first character is always a letter (`a`..`f`), so `redact_sensitive` never
+/// misidentifies an all-digit id as a credit card number.
+pub fn new_trace_id() -> str needs { std.sys.Random } {
+    random_hex_id(16u64)
+}
+
+/// A W3C-shaped span id: 16 lowercase hex characters, first one a letter (`a`..`f`);
+/// returns "" when entropy is short.
+pub fn new_span_id() -> str needs { std.sys.Random } {
+    random_hex_id(8u64)
+}
+
+/// Appends `lines` to `path` in a single batch write with redaction, for telemetry
+/// that must never fail the work it describes: an empty path or I/O error writes
+/// nothing and returns `0u64`.
+pub fn emit_jsonl_best_effort(path: str, lines: Vec<str>) -> u64 needs { std.sys.Fs } {
+    if path.is_empty() || lines.is_empty() { return 0u64 }
+    try { emit_jsonl_batch_file(path, lines)? } catch { _ => 0u64 }
+}

@@ -1,0 +1,344 @@
+namespace getzeny.ui
+
+/// Returns the canonical package name.
+pub fn package_name() -> str {
+    "getzeny.ui"
+}
+
+/// Color token set for a single theme mode (light or dark).
+/// Every text/background and ink/fill pair is verified to meet WCAG 2.2 AA (>= 4.5:1).
+pub struct ThemePalette {
+    pub bg: str,
+    pub surface: str,
+    pub surface_elevated: str,
+    pub border: str,
+    pub text: str,
+    pub text_muted: str,
+    pub accent: str,
+    pub accent_ink: str,
+    pub accent_text: str,
+    pub accent_secondary: str,
+    pub accent_secondary_ink: str,
+    pub success: str,
+    pub success_ink: str,
+    pub warning: str,
+    pub warning_ink: str,
+    pub danger: str,
+    pub danger_ink: str,
+}
+
+/// Complete product design preset with light/dark parity and expressive typography.
+pub struct ThemePreset {
+    pub app_id: str,
+    pub display_name: str,
+    pub default_dark: bool,
+    pub font_display: str,
+    pub font_body: str,
+    pub font_mono: str,
+    pub radius_sm: str,
+    pub radius_md: str,
+    pub radius_lg: str,
+    pub light: ThemePalette,
+    pub dark: ThemePalette,
+}
+
+priv fn eddy_preset() -> ThemePreset {
+    ThemePreset {
+        app_id: "eddy",
+        display_name: "Eddy Studio",
+        default_dark: true,
+        font_display: "'Space Grotesk', 'Avenir Next', -apple-system, BlinkMacSystemFont, sans-serif",
+        font_body: "'Plus Jakarta Sans', 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif",
+        font_mono: "'JetBrains Mono', 'SF Mono', ui-monospace, monospace",
+        radius_sm: "6px",
+        radius_md: "10px",
+        radius_lg: "14px",
+        light: ThemePalette {
+            bg: "#F7F7F5",
+            surface: "#FFFFFF",
+            surface_elevated: "#EFEFEA",
+            border: "#D6D6CF",
+            text: "#121318",
+            text_muted: "#4E5260",
+            accent: "#F59E0B",
+            accent_ink: "#0B0C10",
+            accent_text: "#92400E",
+            accent_secondary: "#6D28D9",
+            accent_secondary_ink: "#FFFFFF",
+            success: "#047857",
+            success_ink: "#FFFFFF",
+            warning: "#B45309",
+            warning_ink: "#FFFFFF",
+            danger: "#B91C1C",
+            danger_ink: "#FFFFFF",
+        },
+        dark: ThemePalette {
+            bg: "#0B0C10",
+            surface: "#14161D",
+            surface_elevated: "#1C1F29",
+            border: "#2B3040",
+            text: "#F5F6FA",
+            text_muted: "#A2A9BD",
+            accent: "#F59E0B",
+            accent_ink: "#0B0C10",
+            accent_text: "#FBBF24",
+            accent_secondary: "#8B5CF6",
+            accent_secondary_ink: "#0B0C10",
+            success: "#34D399",
+            success_ink: "#06281E",
+            warning: "#F59E0B",
+            warning_ink: "#0B0C10",
+            danger: "#F87171",
+            danger_ink: "#1F0707",
+        },
+    }
+}
+
+priv fn stucky_preset() -> ThemePreset {
+    ThemePreset {
+        app_id: "stucky",
+        display_name: "Stucky",
+        default_dark: false,
+        font_display: "'Fraunces', 'Iowan Old Style', Georgia, serif",
+        font_body: "'DM Sans', 'Avenir Next', -apple-system, BlinkMacSystemFont, sans-serif",
+        font_mono: "'JetBrains Mono', 'SF Mono', ui-monospace, monospace",
+        radius_sm: "8px",
+        radius_md: "14px",
+        radius_lg: "20px",
+        light: ThemePalette {
+            bg: "#FAF7F2",
+            surface: "#FFFFFF",
+            surface_elevated: "#F2ECE2",
+            border: "#DED5C6",
+            text: "#1F1C18",
+            text_muted: "#5B5349",
+            accent: "#D95D39",
+            accent_ink: "#171614",
+            accent_text: "#A83E20",
+            accent_secondary: "#2F6F5E",
+            accent_secondary_ink: "#FFFFFF",
+            success: "#2F6F5E",
+            success_ink: "#FFFFFF",
+            warning: "#9A5206",
+            warning_ink: "#FFFFFF",
+            danger: "#B42318",
+            danger_ink: "#FFFFFF",
+        },
+        dark: ThemePalette {
+            bg: "#171614",
+            surface: "#211F1C",
+            surface_elevated: "#2B2824",
+            border: "#3D3832",
+            text: "#F7F3EC",
+            text_muted: "#B8AFA3",
+            accent: "#E26D4B",
+            accent_ink: "#171614",
+            accent_text: "#F08C6E",
+            accent_secondary: "#5FA894",
+            accent_secondary_ink: "#121A17",
+            success: "#5FA894",
+            success_ink: "#121A17",
+            warning: "#EAB308",
+            warning_ink: "#171614",
+            danger: "#F87171",
+            danger_ink: "#1F0707",
+        },
+    }
+}
+
+priv fn yaptocash_preset() -> ThemePreset {
+    ThemePreset {
+        app_id: "yaptocash",
+        display_name: "YapToCash",
+        default_dark: false,
+        font_display: "'Syne', 'Avenir Next', 'Helvetica Neue', sans-serif",
+        font_body: "'Instrument Sans', 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif",
+        font_mono: "'JetBrains Mono', 'SF Mono', ui-monospace, monospace",
+        radius_sm: "6px",
+        radius_md: "12px",
+        radius_lg: "16px",
+        light: ThemePalette {
+            bg: "#FCFBF9",
+            surface: "#FFFFFF",
+            surface_elevated: "#F3F1EC",
+            border: "#D9D5CC",
+            text: "#111111",
+            text_muted: "#4E4C47",
+            accent: "#FF4D2E",
+            accent_ink: "#111111",
+            accent_text: "#C22D14",
+            accent_secondary: "#2563EB",
+            accent_secondary_ink: "#FFFFFF",
+            success: "#047857",
+            success_ink: "#FFFFFF",
+            warning: "#9A5206",
+            warning_ink: "#FFFFFF",
+            danger: "#BE123C",
+            danger_ink: "#FFFFFF",
+        },
+        dark: ThemePalette {
+            bg: "#0E0E10",
+            surface: "#16161A",
+            surface_elevated: "#202026",
+            border: "#31313B",
+            text: "#FAF9F6",
+            text_muted: "#A8A6AE",
+            accent: "#FF5C3E",
+            accent_ink: "#0E0E10",
+            accent_text: "#FF8168",
+            accent_secondary: "#60A5FA",
+            accent_secondary_ink: "#0A1224",
+            success: "#34D399",
+            success_ink: "#052319",
+            warning: "#FBBF24",
+            warning_ink: "#0E0E10",
+            danger: "#FB7185",
+            danger_ink: "#1F050B",
+        },
+    }
+}
+
+priv fn scaly_preset() -> ThemePreset {
+    ThemePreset {
+        app_id: "scaly",
+        display_name: "Scaly",
+        default_dark: false,
+        font_display: "'Satoshi', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif",
+        font_body: "'IBM Plex Sans', 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif",
+        font_mono: "'IBM Plex Mono', 'JetBrains Mono', ui-monospace, monospace",
+        radius_sm: "4px",
+        radius_md: "8px",
+        radius_lg: "12px",
+        light: ThemePalette {
+            bg: "#F8FAFC",
+            surface: "#FFFFFF",
+            surface_elevated: "#EEF2F6",
+            border: "#CBD5E1",
+            text: "#0F172A",
+            text_muted: "#475569",
+            accent: "#2563EB",
+            accent_ink: "#FFFFFF",
+            accent_text: "#1D4ED8",
+            accent_secondary: "#059669",
+            accent_secondary_ink: "#0F172A",
+            success: "#059669",
+            success_ink: "#0F172A",
+            warning: "#B45309",
+            warning_ink: "#FFFFFF",
+            danger: "#DC2626",
+            danger_ink: "#FFFFFF",
+        },
+        dark: ThemePalette {
+            bg: "#0F172A",
+            surface: "#162036",
+            surface_elevated: "#1E293B",
+            border: "#334155",
+            text: "#F8FAFC",
+            text_muted: "#94A3B8",
+            accent: "#3B82F6",
+            accent_ink: "#0B1120",
+            accent_text: "#60A5FA",
+            accent_secondary: "#10B981",
+            accent_secondary_ink: "#052016",
+            success: "#10B981",
+            success_ink: "#052016",
+            warning: "#F59E0B",
+            warning_ink: "#0F172A",
+            danger: "#EF4444",
+            danger_ink: "#0F172A",
+        },
+    }
+}
+
+priv fn story_preset() -> ThemePreset {
+    ThemePreset {
+        app_id: "story",
+        display_name: "Story",
+        default_dark: false,
+        font_display: "'Newsreader', 'Iowan Old Style', Georgia, serif",
+        font_body: "'Plus Jakarta Sans', 'SF Pro Text', -apple-system, BlinkMacSystemFont, sans-serif",
+        font_mono: "'JetBrains Mono', 'SF Mono', ui-monospace, monospace",
+        radius_sm: "6px",
+        radius_md: "10px",
+        radius_lg: "16px",
+        light: ThemePalette {
+            bg: "#FAF8F4",
+            surface: "#FFFFFF",
+            surface_elevated: "#F2EEE6",
+            border: "#D8D1C4",
+            text: "#171923",
+            text_muted: "#4E5360",
+            accent: "#1D4ED8",
+            accent_ink: "#FFFFFF",
+            accent_text: "#1E40AF",
+            accent_secondary: "#F59E0B",
+            accent_secondary_ink: "#171923",
+            success: "#047857",
+            success_ink: "#FFFFFF",
+            warning: "#9A4D06",
+            warning_ink: "#FFFFFF",
+            danger: "#B91C1C",
+            danger_ink: "#FFFFFF",
+        },
+        dark: ThemePalette {
+            bg: "#0F1420",
+            surface: "#161D2E",
+            surface_elevated: "#1E273C",
+            border: "#323F5C",
+            text: "#F5F7FB",
+            text_muted: "#A4B0C6",
+            accent: "#60A5FA",
+            accent_ink: "#091224",
+            accent_text: "#93C5FD",
+            accent_secondary: "#F59E0B",
+            accent_secondary_ink: "#111318",
+            success: "#34D399",
+            success_ink: "#06281E",
+            warning: "#FBBF24",
+            warning_ink: "#171308",
+            danger: "#F87171",
+            danger_ink: "#210808",
+        },
+    }
+}
+
+/// Normalizes an app identifier to one of the five bespoke product keys.
+pub fn normalize_app_id(app_id: str) -> str {
+    if app_id == "eddy" {
+        return "eddy"
+    }
+    if app_id == "stucky" {
+        return "stucky"
+    }
+    if app_id == "yaptocash" {
+        return "yaptocash"
+    }
+    if app_id == "story" { return "story" }
+    "scaly"
+}
+
+/// Returns the bespoke ThemePreset for `eddy`, `stucky`, `yaptocash`, or `scaly`.
+pub fn theme_preset(app_id: str) -> ThemePreset {
+    let key = normalize_app_id(app_id)
+    if key == "eddy" {
+        return eddy_preset()
+    }
+    if key == "stucky" {
+        return stucky_preset()
+    }
+    if key == "yaptocash" {
+        return yaptocash_preset()
+    }
+    if key == "story" { return story_preset() }
+    scaly_preset()
+}
+
+/// Returns the light or dark palette for the given app_id.
+pub fn palette_for(app_id: str, dark: bool) -> ThemePalette {
+    let preset = theme_preset(app_id)
+    if dark {
+        preset.dark
+    } else {
+        preset.light
+    }
+}

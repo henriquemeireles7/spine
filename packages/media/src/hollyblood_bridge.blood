@@ -1,0 +1,705 @@
+/// Clean-room bridge from `getzeny.media` onto `hollyblood` (Bloodshot 3D + 2D TTF/SVG code-video).
+namespace getzeny.media
+
+pub const HOLLYBLOOD_MAX_WIDTH: u32 = 3840u32
+pub const HOLLYBLOOD_MAX_HEIGHT: u32 = 2160u32
+pub const HOLLYBLOOD_MIN_DIM: u32 = 64u32
+pub const HOLLYBLOOD_MIN_FPS: u32 = 1u32
+pub const HOLLYBLOOD_MAX_FPS: u32 = 60u32
+pub const HOLLYBLOOD_MIN_DURATION_MS: u64 = 100u64
+pub const HOLLYBLOOD_MAX_DURATION_MS: u64 = 120_000u64
+pub const HOLLYBLOOD_MAX_TOTAL_PIXELS: u64 = 1_500_000_000u64
+pub const HOLLYBLOOD_MAX_PARAMS: u64 = 32u64
+pub const HOLLYBLOOD_TIMEOUT_SECS: u64 = 180u64
+
+// 64-bit ASCII bitmasks blocking control bytes (0..31, 127) and shell metacharacters:
+// LO: 0..31 + '!'(33) '"'(34) '$'(36) '&'(38) '''(39) '('(40) ')'(41) '*'(42) ';'(59) '<'(60) '>'(62) '?'(63)
+// HI: '['(91) '\'(92) ']'(93) '`'(96) '{'(123) '|'(124) '}'(125) '~'(126) DEL(127)
+priv const SHELL_META_LO: u64 = 0xD80007D6FFFFFFFFu64
+priv const SHELL_META_HI: u64 = 0xF800000138000000u64
+
+@derive(std.Json, Eq, Show)
+pub struct HollybloodToolchain {
+    pub hollyblood_path: str
+    pub bloodshot_path: str
+    pub ffmpeg_path: str
+    pub hollyblood_ok: bool
+    pub bloodshot_ok: bool
+    pub ffmpeg_ok: bool
+    pub mode: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FilmSubcommand { Build, Verify, Beats, Render, Still, Project, Qa, Measure }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Cinema3dTemplate { LiquidSplash3D, ProductReveal3D, KineticType3D, AgxTrailer3D }
+
+@derive(std.Json, Eq, Show)
+pub struct FilmParam {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BloodshotFilmRequest {
+    pub subcommand: FilmSubcommand = FilmSubcommand.Verify
+    pub template: Cinema3dTemplate = Cinema3dTemplate.LiquidSplash3D
+    pub scene_path: str = ""
+    pub out_path: str = ""
+    pub width: u32 = 1920u32
+    pub height: u32 = 1080u32
+    pub fps: u32 = 30u32
+    pub duration_ms: u64 = 3000u64
+    pub frame_idx: u64 = 0u64
+    pub params: Vec<FilmParam> = []
+    pub dry_run: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HollybloodRunResult {
+    pub ok: bool
+    pub dry_run: bool
+    pub binary_path: str
+    pub argv: Vec<str>
+    pub exit_code: i64
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpringSpec {
+    pub stiffness: f64 = 180.0
+    pub damping: f64 = 18.0
+    pub mass: f64 = 1.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TypographyPair {
+    pub display_font: str = "Oswald"
+    pub serif_italic_font: str = "Playfair Display"
+    pub display_size_px: u32 = 84u32
+    pub subtitle_size_px: u32 = 34u32
+    pub outline_px: f64 = 2.0
+    pub shadow_opacity: f64 = 0.45
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SvgPlateSpec {
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub badge: str = ""
+    pub ratio: str = "16:9"
+    pub bg_hex: str = "#0B0F1A"
+    pub fg_hex: str = "#F5F7FF"
+    pub accent_hex: str = "#FF3B5C"
+    pub typography: TypographyPair = TypographyPair {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SequenceClip {
+    pub id: str = ""
+    pub start_frame: u64 = 0u64
+    pub duration_frames: u64 = 30u64
+    pub plate: SvgPlateSpec = SvgPlateSpec {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Motion2dComposition {
+    pub id: str = ""
+    pub ratio: str = "16:9"
+    pub fps: u32 = 30u32
+    pub duration_frames: u64 = 90u64
+    pub spring: SpringSpec = SpringSpec {}
+    pub clips: Vec<SequenceClip> = []
+}
+
+priv fn has_shell_meta_or_ctrl(s: str) -> bool {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let ch = s.byte(i)
+        if ch < 64u8 {
+            if ((SHELL_META_LO >> ch.to_u64()) & 1u64) != 0u64 { return true }
+        } else if ch < 128u8 {
+            if ((SHELL_META_HI >> (ch - 64u8).to_u64()) & 1u64) != 0u64 { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_ascii_alnum(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+}
+
+priv fn is_hex_digit(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 70u8) || (ch >= 97u8 && ch <= 102u8)
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let ch = s.byte(i)
+        if ch < 32u8 || ch == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a binary path override from env vars (blocks `..`, leading `-`, control bytes, shell metachars, `#`).
+pub fn sanitize_binary_env_path(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 512u64 { return .Err("binary env path is empty or too long") }
+    if !is_safe_media_path(trimmed) || has_shell_meta_or_ctrl(trimmed) || trimmed.contains("#") {
+        return .Err("unsafe binary env path rejected")
+    }
+    .Ok(trimmed)
+}
+
+priv fn resolve_env_or_system_binary(env_key: str, bin_name: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var(env_key) is .Some(custom) {
+        if !custom.trim().is_empty() {
+            match sanitize_binary_env_path(custom) {
+                .Ok(clean) => { if fs_path_exists(clean) { return clean } }
+                .Err(_) => return ""
+            }
+        }
+    }
+    resolve_binary(bin_name, fallback)
+}
+
+/// Resolves the `hollyblood` binary (`HOLLYBLOOD_BIN`, `~/.local/bin/hollyblood`, `PATH`, `/usr/local/bin/hollyblood`).
+pub fn resolve_hollyblood_binary() -> str needs { std.sys.Fs, std.sys.Env } {
+    resolve_env_or_system_binary("HOLLYBLOOD_BIN", "hollyblood", "/usr/local/bin/hollyblood")
+}
+
+/// Resolves the `bloodshot` binary (`BLOODSHOT_BIN`, `~/.local/bin/bloodshot`, `PATH`, `/usr/local/bin/bloodshot`).
+pub fn resolve_bloodshot_binary() -> str needs { std.sys.Fs, std.sys.Env } {
+    resolve_env_or_system_binary("BLOODSHOT_BIN", "bloodshot", "/usr/local/bin/bloodshot")
+}
+
+priv fn compute_toolchain_mode(hb_ok: bool, bs_ok: bool, ff_ok: bool) -> str {
+    if hb_ok && bs_ok { return "full_3d_2d" }
+    if hb_ok { return "hollyblood_cli" }
+    if bs_ok { return "bloodshot_only" }
+    if ff_ok { return "ffmpeg_svg_fallback" }
+    "dry_run_only"
+}
+
+/// Probes host availability of `hollyblood`, `bloodshot`, and `ffmpeg`.
+pub fn hollyblood_doctor() -> HollybloodToolchain needs { std.sys.Fs, std.sys.Env } {
+    let hb = resolve_hollyblood_binary()
+    let bs = resolve_bloodshot_binary()
+    let ff = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    let hb_ok = !hb.is_empty()
+    let bs_ok = !bs.is_empty()
+    let ff_ok = !ff.is_empty()
+    HollybloodToolchain {
+        hollyblood_path: hb,
+        bloodshot_path: bs,
+        ffmpeg_path: ff,
+        hollyblood_ok: hb_ok,
+        bloodshot_ok: bs_ok,
+        ffmpeg_ok: ff_ok,
+        mode: compute_toolchain_mode(hb_ok, bs_ok, ff_ok),
+    }
+}
+
+/// JSON summary of host Hollyblood/Bloodshot/FFmpeg availability.
+pub fn hollyblood_doctor_json() -> str needs { std.sys.Fs, std.sys.Env } {
+    std.json.encode(hollyblood_doctor())
+}
+
+/// Maps `FilmSubcommand` to its CLI slug for `hollyblood film <subcommand>`.
+pub fn film_subcommand_slug(sub: FilmSubcommand) -> str {
+    match sub {
+        FilmSubcommand.Build => "build"
+        FilmSubcommand.Verify => "verify"
+        FilmSubcommand.Beats => "beats"
+        FilmSubcommand.Render => "render"
+        FilmSubcommand.Still => "still"
+        FilmSubcommand.Project => "project"
+        FilmSubcommand.Qa => "qa"
+        FilmSubcommand.Measure => "measure"
+    }
+}
+
+/// Maps `Cinema3dTemplate` to its canonical template slug.
+pub fn cinema_template_slug(t: Cinema3dTemplate) -> str {
+    match t {
+        Cinema3dTemplate.LiquidSplash3D => "liquid_splash_3d"
+        Cinema3dTemplate.ProductReveal3D => "product_reveal_3d"
+        Cinema3dTemplate.KineticType3D => "kinetic_type_3d"
+        Cinema3dTemplate.AgxTrailer3D => "agx_trailer_3d"
+    }
+}
+
+/// Parses a canonical `Cinema3dTemplate` slug.
+pub fn parse_cinema_template(s: str) -> Result<Cinema3dTemplate, str> {
+    let clean = s.trim()
+    match clean {
+        "liquid_splash_3d" => .Ok(Cinema3dTemplate.LiquidSplash3D)
+        "product_reveal_3d" => .Ok(Cinema3dTemplate.ProductReveal3D)
+        "kinetic_type_3d" => .Ok(Cinema3dTemplate.KineticType3D)
+        "agx_trailer_3d" => .Ok(Cinema3dTemplate.AgxTrailer3D)
+        _ => .Err("unsupported cinema 3d template: ${clean}")
+    }
+}
+
+priv fn is_valid_param_key_byte(ch: u8) -> bool {
+    is_ascii_alnum(ch) || ch == 95u8 || ch == 46u8 || ch == 45u8
+}
+
+/// Validates a `--set key=value` film parameter fail-closed.
+pub fn validate_film_param(p: FilmParam) -> Result<bool, str> {
+    let klen = p.key.len()
+    if klen == 0u64 || klen > 64u64 { return .Err("film param key must be 1..=64 bytes") }
+    if p.key.byte(0u64) == 45u8 { return .Err("film param key must not start with '-'") }
+    let i: u64 = 0u64
+    while i < klen {
+        if !is_valid_param_key_byte(p.key.byte(i)) { return .Err("film param key invalid: ${p.key}") }
+        i += 1u64
+    }
+    if p.value.len() > 256u64 { return .Err("film param value exceeds 256 bytes") }
+    if has_shell_meta_or_ctrl(p.value) { return .Err("film param value contains forbidden characters") }
+    .Ok(true)
+}
+
+priv fn has_colon_byte(s: str) -> bool {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == 58u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_strict_safe_path(path: str) -> bool {
+    !path.is_empty()
+        && path == path.trim()
+        && is_safe_media_path(path)
+        && !has_shell_meta_or_ctrl(path)
+        && !has_colon_byte(path)
+}
+
+priv fn validate_film_dims_and_budget(req: BloodshotFilmRequest) -> Result<u64, str> {
+    if req.width < HOLLYBLOOD_MIN_DIM || req.width > HOLLYBLOOD_MAX_WIDTH || (req.width % 2u32) != 0u32 {
+        return .Err("width must be even in 64..=3840")
+    }
+    if req.height < HOLLYBLOOD_MIN_DIM || req.height > HOLLYBLOOD_MAX_HEIGHT || (req.height % 2u32) != 0u32 {
+        return .Err("height must be even in 64..=2160")
+    }
+    if req.fps < HOLLYBLOOD_MIN_FPS || req.fps > HOLLYBLOOD_MAX_FPS { return .Err("fps must be in 1..=60") }
+    if req.duration_ms < HOLLYBLOOD_MIN_DURATION_MS || req.duration_ms > HOLLYBLOOD_MAX_DURATION_MS {
+        return .Err("duration_ms must be in 100..=120000")
+    }
+    let raw_frames = (req.duration_ms * req.fps.to_u64() + 500u64) / 1000u64
+    let frames = if raw_frames == 0u64 { 1u64 } else { raw_frames }
+    let total_pixels = req.width.to_u64() * req.height.to_u64() * frames
+    if total_pixels > HOLLYBLOOD_MAX_TOTAL_PIXELS {
+        return .Err("pixel budget exceeded: ${total_pixels} > ${HOLLYBLOOD_MAX_TOTAL_PIXELS}")
+    }
+    .Ok(frames)
+}
+
+/// Validates a `BloodshotFilmRequest` fail-closed (dimensions, fps, duration, pixel DoS cap, paths, params).
+pub fn validate_bloodshot_request(req: BloodshotFilmRequest) -> Result<bool, str> {
+    let frames = validate_film_dims_and_budget(req)?
+    if req.frame_idx >= frames { return .Err("frame_idx ${req.frame_idx} out of range (total: ${frames})") }
+    if !is_strict_safe_path(req.out_path) { return .Err("unsafe or empty out_path") }
+    if !req.scene_path.is_empty() && !is_strict_safe_path(req.scene_path) { return .Err("unsafe scene_path") }
+    if req.params.len() > HOLLYBLOOD_MAX_PARAMS { return .Err("too many film params: max ${HOLLYBLOOD_MAX_PARAMS}") }
+    for p in req.params {
+        let _ = validate_film_param(p)?
+    }
+    .Ok(true)
+}
+
+/// Builds clean argv for `hollyblood film <subcommand> ...` after strict validation.
+pub fn build_hollyblood_film_args(req: BloodshotFilmRequest) -> Result<Vec<str>, str> {
+    let _ = validate_bloodshot_request(req)?
+    let argv: Vec<str> = [
+        "film", film_subcommand_slug(req.subcommand),
+        "--template", cinema_template_slug(req.template),
+        "--width", "${req.width}", "--height", "${req.height}",
+        "--fps", "${req.fps}", "--duration-ms", "${req.duration_ms}",
+        "--out", req.out_path.clone(),
+    ]
+    if !req.scene_path.is_empty() {
+        argv.push("--scene")
+        argv.push(req.scene_path.clone())
+    }
+    if req.subcommand == FilmSubcommand.Still || req.frame_idx > 0u64 {
+        argv.push("--frame")
+        argv.push("${req.frame_idx}")
+    }
+    for p in req.params {
+        argv.push("--set")
+        argv.push("${p.key}=${p.value}")
+    }
+    .Ok(argv)
+}
+
+/// Executes (or previews when `dry_run == true`) a validated `hollyblood film` invocation.
+pub fn run_hollyblood_film(req: BloodshotFilmRequest) -> Result<HollybloodRunResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let argv = build_hollyblood_film_args(req)?
+    if req.dry_run {
+        return .Ok(HollybloodRunResult {
+            ok: true, dry_run: true, binary_path: "hollyblood", argv: argv,
+            exit_code: 0, stdout: std.json.encode(req), stderr: "", timed_out: false,
+        })
+    }
+    let bin = resolve_hollyblood_binary()
+    if bin.is_empty() { return .Err("hollyblood binary not found") }
+    let res = run_binary_argv(bin.clone(), argv.view_of(), HOLLYBLOOD_TIMEOUT_SECS)
+    if !res.ok { return .Err("hollyblood film failed (exit ${res.exit_code}): ${res.stderr.trim()}") }
+    .Ok(HollybloodRunResult {
+        ok: true, dry_run: false, binary_path: bin, argv: argv,
+        exit_code: res.exit_code, stdout: res.stdout, stderr: res.stderr, timed_out: res.timed_out,
+    })
+}
+
+/// Evaluates an analytical damped harmonic oscillator spring at `(frame, fps)` starting at 0 -> 1.
+pub fn spring_progress(spec: SpringSpec, frame: u64, fps: u32) -> Result<f64, str> {
+    if fps == 0u32 || fps > 240u32 { return .Err("fps must be in 1..=240") }
+    if !std.f64.is_finite(spec.stiffness) || spec.stiffness <= 0.0 || spec.stiffness > 100_000.0 {
+        return .Err("spring stiffness must be finite and > 0")
+    }
+    if !std.f64.is_finite(spec.mass) || spec.mass <= 0.0 || spec.mass > 10_000.0 {
+        return .Err("spring mass must be finite and > 0")
+    }
+    if !std.f64.is_finite(spec.damping) || spec.damping < 0.0 || spec.damping > 100_000.0 {
+        return .Err("spring damping must be finite and >= 0")
+    }
+    if frame == 0u64 { return .Ok(0.0) }
+    let t = frame.to_f64() / fps.to_f64()
+    let sqrt_km = std.f64.sqrt(spec.stiffness * spec.mass)
+    let w0 = sqrt_km / spec.mass
+    let zeta = spec.damping / (2.0 * sqrt_km)
+    let val = if zeta < 1.0 - 1.0e-6 {
+        let wd = w0 * std.f64.sqrt(1.0 - zeta * zeta)
+        let env = std.f64.exp(0.0 - zeta * w0 * t)
+        1.0 - env * (std.f64.cos(wd * t) + (zeta * w0 / wd) * std.f64.sin(wd * t))
+    } else if zeta <= 1.0 + 1.0e-6 {
+        let env = std.f64.exp(0.0 - w0 * t)
+        1.0 - env * (1.0 + w0 * t)
+    } else {
+        let s = std.f64.sqrt(zeta * zeta - 1.0)
+        let r1 = (0.0 - zeta + s) * w0
+        let r2 = (0.0 - zeta - s) * w0
+        let c1 = r2 / (r2 - r1)
+        let c2 = (0.0 - r1) / (r2 - r1)
+        1.0 - (c1 * std.f64.exp(r1 * t) + c2 * std.f64.exp(r2 * t))
+    }
+    if !std.f64.is_finite(val) { return .Err("spring evaluation overflow") }
+    .Ok(val)
+}
+
+/// Linearly maps `value` from `[in_min, in_max]` (clamped) to `[out_min, out_max]`.
+pub fn interpolate_clamped(value: f64, in_min: f64, in_max: f64, out_min: f64, out_max: f64) -> Result<f64, str> {
+    if !std.f64.is_finite(value) || !std.f64.is_finite(in_min) || !std.f64.is_finite(in_max) {
+        return .Err("interpolate input bounds must be finite")
+    }
+    if !std.f64.is_finite(out_min) || !std.f64.is_finite(out_max) || in_max <= in_min {
+        return .Err("interpolate requires finite outputs and in_max > in_min")
+    }
+    let raw = (value - in_min) / (in_max - in_min)
+    let u = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    .Ok(out_min + u * (out_max - out_min))
+}
+
+/// Maps a global composition frame to a clip-local frame if active inside `[start_frame, start_frame + duration_frames)`.
+pub fn sequence_local_frame(global_frame: u64, start_frame: u64, duration_frames: u64) -> Option<u64> {
+    if duration_frames == 0u64 || global_frame < start_frame { return .None }
+    let local = global_frame - start_frame
+    if local >= duration_frames { return .None }
+    .Some(local)
+}
+
+priv fn is_valid_hex_color(hex: str) -> bool {
+    if hex.len() != 7u64 || hex.byte(0u64) != 35u8 { return false }
+    let i: u64 = 1u64
+    while i < 7u64 {
+        if !is_hex_digit(hex.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_font_family(font: str) -> bool {
+    let trimmed = font.trim()
+    let n = trimmed.len()
+    if n == 0u64 || n > 64u64 || trimmed != font { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let ch = trimmed.byte(i)
+        if !is_ascii_alnum(ch) && ch != 32u8 && ch != 95u8 && ch != 45u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_typography_pair(tp: TypographyPair) -> Result<bool, str> {
+    if !is_safe_font_family(tp.display_font) || !is_safe_font_family(tp.serif_italic_font) {
+        return .Err("unsafe font family name")
+    }
+    if tp.display_size_px < 12u32 || tp.display_size_px > 320u32 { return .Err("display_size_px must be 12..=320") }
+    if tp.subtitle_size_px < 10u32 || tp.subtitle_size_px > 200u32 { return .Err("subtitle_size_px must be 10..=200") }
+    if !std.f64.is_finite(tp.outline_px) || tp.outline_px < 0.0 || tp.outline_px > 24.0 {
+        return .Err("outline_px must be finite in 0..=24")
+    }
+    if !std.f64.is_finite(tp.shadow_opacity) || tp.shadow_opacity < 0.0 || tp.shadow_opacity > 1.0 {
+        return .Err("shadow_opacity must be finite in 0..=1")
+    }
+    .Ok(true)
+}
+
+/// Validates an `SvgPlateSpec` fail-closed (ratio, hex colors, fonts, text lengths, control bytes).
+pub fn validate_svg_plate_spec(spec: SvgPlateSpec) -> Result<bool, str> {
+    let _ = ratio_dimensions(spec.ratio)?
+    if !is_valid_hex_color(spec.bg_hex) || !is_valid_hex_color(spec.fg_hex) || !is_valid_hex_color(spec.accent_hex) {
+        return .Err("hex colors must match #RRGGBB")
+    }
+    let _ = validate_typography_pair(spec.typography)?
+    if spec.title.trim().is_empty() || spec.title.len() > 160u64 || has_control_byte(spec.title) {
+        return .Err("title must be 1..=160 non-control bytes")
+    }
+    if spec.subtitle.len() > 240u64 || has_control_byte(spec.subtitle) { return .Err("subtitle invalid") }
+    if spec.badge.len() > 48u64 || has_control_byte(spec.badge) { return .Err("badge invalid") }
+    .Ok(true)
+}
+
+priv fn needs_xml_escape(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    if !needs_xml_escape(s) {
+        out.push_str(s)
+        return
+    }
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_f64_2dp(mut out: std.bytes.Bytes, v: f64) {
+    let scaled = std.f64.round(v * 100.0).to_i64()
+    let neg = scaled < 0
+    let mag = if neg { (0 - scaled).to_u64() } else { scaled.to_u64() }
+    let whole = mag / 100u64
+    let frac = mag % 100u64
+    if neg && mag > 0u64 { out.push_byte(45u8) }
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    out.push_byte(48u8 + (frac / 10u64).to_u8())
+    out.push_byte(48u8 + (frac % 10u64).to_u8())
+}
+
+priv fn push_badge_svg(mut out: std.bytes.Bytes, badge: str, cx: u32, y: u32, accent_hex: str, fg_hex: str, font: str) {
+    let clean = badge.trim()
+    if clean.is_empty() { return }
+    let pill_w: u32 = 240u32
+    let pill_x = cx - pill_w / 2u32
+    let pill_y = y - 28u32
+    out.push_str("<rect x=\"")
+    out.push_u64(pill_x.to_u64())
+    out.push_str("\" y=\"")
+    out.push_u64(pill_y.to_u64())
+    out.push_str("\" width=\"240\" height=\"40\" rx=\"20\" fill=\"")
+    out.push_str(accent_hex)
+    out.push_str("\"/><text x=\"")
+    out.push_u64(cx.to_u64())
+    out.push_str("\" y=\"")
+    out.push_u64(y.to_u64())
+    out.push_str("\" text-anchor=\"middle\" font-family=\"'")
+    out.push_str(font)
+    out.push_str("', sans-serif\" font-size=\"22\" font-weight=\"700\" letter-spacing=\"2\" fill=\"")
+    out.push_str(fg_hex)
+    out.push_str("\">")
+    push_xml_escaped(mut out, clean)
+    out.push_str("</text>")
+}
+
+priv fn push_title_svg(
+    mut out: std.bytes.Bytes,
+    spec: SvgPlateSpec,
+    cx: u32,
+    title_y: u32,
+    title_dy: f64,
+    title_op: f64,
+) {
+    out.push_str("<g transform=\"translate(0 ")
+    push_f64_2dp(mut out, title_dy)
+    out.push_str(")\" opacity=\"")
+    push_f64_2dp(mut out, title_op)
+    out.push_str("\"><text x=\"")
+    out.push_u64(cx.to_u64())
+    out.push_str("\" y=\"")
+    out.push_u64((title_y + 4u32).to_u64())
+    out.push_str("\" text-anchor=\"middle\" font-family=\"'")
+    out.push_str(spec.typography.display_font)
+    out.push_str("', sans-serif\" font-weight=\"700\" font-size=\"")
+    out.push_u64(spec.typography.display_size_px.to_u64())
+    out.push_str("\" fill=\"#000000\" fill-opacity=\"")
+    push_f64_2dp(mut out, spec.typography.shadow_opacity)
+    out.push_str("\">")
+    push_xml_escaped(mut out, spec.title)
+    out.push_str("</text><text x=\"")
+    out.push_u64(cx.to_u64())
+    out.push_str("\" y=\"")
+    out.push_u64(title_y.to_u64())
+    out.push_str("\" text-anchor=\"middle\" font-family=\"'")
+    out.push_str(spec.typography.display_font)
+    out.push_str("', sans-serif\" font-weight=\"700\" font-size=\"")
+    out.push_u64(spec.typography.display_size_px.to_u64())
+    out.push_str("\" fill=\"")
+    out.push_str(spec.fg_hex)
+    out.push_str("\" stroke=\"")
+    out.push_str(spec.bg_hex)
+    out.push_str("\" stroke-width=\"")
+    push_f64_2dp(mut out, spec.typography.outline_px)
+    out.push_str("\" paint-order=\"stroke fill\">")
+    push_xml_escaped(mut out, spec.title)
+    out.push_str("</text></g>")
+}
+
+priv fn push_subtitle_svg(
+    mut out: std.bytes.Bytes,
+    spec: SvgPlateSpec,
+    cx: u32,
+    sub_y: u32,
+    sub_dy: f64,
+    sub_op: f64,
+) {
+    if spec.subtitle.is_empty() { return }
+    out.push_str("<g transform=\"translate(0 ")
+    push_f64_2dp(mut out, sub_dy)
+    out.push_str(")\" opacity=\"")
+    push_f64_2dp(mut out, sub_op)
+    out.push_str("\"><text x=\"")
+    out.push_u64(cx.to_u64())
+    out.push_str("\" y=\"")
+    out.push_u64((sub_y + 3u32).to_u64())
+    out.push_str("\" text-anchor=\"middle\" font-family=\"'")
+    out.push_str(spec.typography.serif_italic_font)
+    out.push_str("', Georgia, serif\" font-style=\"italic\" font-size=\"")
+    out.push_u64(spec.typography.subtitle_size_px.to_u64())
+    out.push_str("\" fill=\"#000000\" fill-opacity=\"")
+    push_f64_2dp(mut out, spec.typography.shadow_opacity)
+    out.push_str("\">")
+    push_xml_escaped(mut out, spec.subtitle)
+    out.push_str("</text><text x=\"")
+    out.push_u64(cx.to_u64())
+    out.push_str("\" y=\"")
+    out.push_u64(sub_y.to_u64())
+    out.push_str("\" text-anchor=\"middle\" font-family=\"'")
+    out.push_str(spec.typography.serif_italic_font)
+    out.push_str("', Georgia, serif\" font-style=\"italic\" font-size=\"")
+    out.push_u64(spec.typography.subtitle_size_px.to_u64())
+    out.push_str("\" fill=\"")
+    out.push_str(spec.fg_hex)
+    out.push_str("\">")
+    push_xml_escaped(mut out, spec.subtitle)
+    out.push_str("</text></g>")
+}
+
+/// Renders a spring-animated, XML-escaped, TTF/OTF typography SVG plate with platform safe-zone layout.
+pub fn render_typography_svg_plate(spec: SvgPlateSpec, frame: u64, fps: u32) -> Result<str, str> {
+    let _ = validate_svg_plate_spec(spec)?
+    let (w, h) = ratio_dimensions(spec.ratio)?
+    let p_title = spring_progress(SpringSpec {}, frame, fps)?
+    let sub_frame = if frame > 4u64 { frame - 4u64 } else { 0u64 }
+    let p_sub = spring_progress(SpringSpec { stiffness: 160.0, damping: 18.0, mass: 1.0 }, sub_frame, fps)?
+    let title_dy = (1.0 - p_title) * 48.0
+    let sub_dy = (1.0 - p_sub) * 32.0
+    let title_op = interpolate_clamped(p_title, 0.0, 0.65, 0.0, 1.0)?
+    let sub_op = interpolate_clamped(p_sub, 0.0, 0.70, 0.0, 1.0)?
+    let cx = w / 2u32
+    let safe_top = if h > w { h * 18u32 / 100u32 } else { h * 12u32 / 100u32 }
+    let title_y = h * 48u32 / 100u32
+    let sub_y = title_y + spec.typography.display_size_px + 28u32
+    let bar_w = w / 5u32
+    let bar_x = cx - bar_w / 2u32
+    let bar_y = title_y + 24u32
+
+    let out = std.bytes.Bytes.with_capacity(1408u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    out.push_u64(w.to_u64())
+    out.push_str("\" height=\"")
+    out.push_u64(h.to_u64())
+    out.push_str("\" viewBox=\"0 0 ")
+    out.push_u64(w.to_u64())
+    out.push_byte(32u8)
+    out.push_u64(h.to_u64())
+    out.push_str("\"><rect width=\"100%\" height=\"100%\" fill=\"")
+    out.push_str(spec.bg_hex)
+    out.push_str("\"/>")
+    push_badge_svg(mut out, spec.badge, cx, safe_top + 36u32, spec.accent_hex, spec.fg_hex, spec.typography.display_font)
+    out.push_str("<rect x=\"")
+    out.push_u64(bar_x.to_u64())
+    out.push_str("\" y=\"")
+    out.push_u64(bar_y.to_u64())
+    out.push_str("\" width=\"")
+    out.push_u64(bar_w.to_u64())
+    out.push_str("\" height=\"6\" rx=\"3\" fill=\"")
+    out.push_str(spec.accent_hex)
+    out.push_str("\" opacity=\"")
+    push_f64_2dp(mut out, title_op)
+    out.push_str("\"/>")
+    push_title_svg(mut out, spec, cx, title_y, title_dy, title_op)
+    push_subtitle_svg(mut out, spec, cx, sub_y, sub_dy, sub_op)
+    out.push_str("</svg>")
+    let svg = try { std.bytes.Bytes.into_str(move out)? } catch { _ => return .Err("utf8 error encoding svg") }
+    .Ok(svg)
+}
+
+/// Renders an `SvgPlateSpec` to a temp `.svg`, rasterizes to PNG via FFmpeg, and always cleans up the temp file.
+pub fn render_svg_plate_to_png(spec: SvgPlateSpec, frame: u64, fps: u32, out_png_path: str) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !is_strict_safe_path(out_png_path) { return .Err("unsafe or empty out_png_path") }
+    let svg = render_typography_svg_plate(spec, frame, fps)?
+    let tmp_svg = "${out_png_path}.plate.tmp.svg"
+    try { std.sys.write_text(tmp_svg, svg)? } catch { std.sys.IoError { .. } => return .Err("failed to write temporary svg plate") }
+    let res = rasterize_svg_to_png(tmp_svg.clone(), out_png_path.clone())
+    let _rm = try std.sys.Fs.remove(tmp_svg)
+    res
+}
+
+/// Builds clean argv for `hollyblood motion frame|render --spec <path> --out <path> [--frame <N>]`.
+pub fn build_hollyblood_motion_args(spec_json_path: str, out_path: str, is_frame: bool, frame_idx: u64) -> Result<Vec<str>, str> {
+    if !is_strict_safe_path(spec_json_path) || !is_strict_safe_path(out_path) {
+        return .Err("unsafe spec_json_path or out_path")
+    }
+    if spec_json_path == out_path { return .Err("spec_json_path and out_path must differ") }
+    if is_frame {
+        return .Ok(["motion", "frame", "--spec", spec_json_path.clone(), "--out", out_path.clone(), "--frame", "${frame_idx}"])
+    }
+    .Ok(["motion", "render", "--spec", spec_json_path.clone(), "--out", out_path.clone()])
+}

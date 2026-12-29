@@ -1,0 +1,262 @@
+namespace getzeny.connectors
+
+// ---------------------------------------------------------------------------
+// Fenced Tier-1 `bareweb` Pipeline Adapter (`bloodkit.browser` bada9314ac)
+// Routes all live Tier-1 bareweb executions through `bloodkit.browser`:
+// IPv4/IPv6 SSRF and public-only TLS checks, then offline 0600 snapshot rendering with
+// `<base href>`, stripped remote `<img>` srcs (screenshots), and `--no-js --no-css`.
+// ---------------------------------------------------------------------------
+
+// The pinned runner permits HTTP redirects. Require a fresh HTTPS policy check instead.
+priv const WB_FENCED_MAX_REDIRECTS: u64 = 0u64
+priv const WB_FENCED_MAX_BATCH_URLS: u64 = 256u64
+priv const WB_FENCED_MAX_JOBS: u32 = 64u32
+
+priv fn wb_to_bk_profile(p: BrowserProfile) -> bloodkit.browser.BrowserProfile {
+    match p {
+        .Privacy => .Privacy
+        .Compat => .Compat
+    }
+}
+
+priv fn wb_to_bk_dump(d: DumpFormat) -> bloodkit.browser.DumpFormat {
+    match d {
+        .Markdown => .Markdown
+        .Agent => .Agent
+        .Links => .Links
+        .Json => .Json
+    }
+}
+
+priv fn wb_timeout_ms_to_secs(timeout_ms: u64) -> u32 {
+    let secs = (timeout_ms + 999u64) / 1000u64
+    if secs < 1u64 { return 1u32 }
+    if secs > 120u64 { return 120u32 }
+    secs.to_u32()
+}
+
+priv fn wb_to_bk_bareweb_config(req: BrowseRequest) -> bloodkit.browser.BarewebConfig {
+    bloodkit.browser.BarewebConfig {
+        profile: wb_to_bk_profile(req.profile),
+        js: .ForceOff,
+        no_css: true,
+        viewport_w: req.viewport_w,
+        viewport_h: req.viewport_h,
+        timeout_secs: wb_timeout_ms_to_secs(req.timeout_ms),
+        allow_loopback: false,
+        max_redirects: WB_FENCED_MAX_REDIRECTS,
+    }
+}
+
+priv fn wb_resolve_bareweb_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    let direct = wb_resolve_tool_binary("BAREWEB_BIN", "bareweb", "")
+    if !direct.is_empty() { return direct }
+    let inv = bloodkit.browser.discover_two_tier_engines()
+    match inv.tier1_bareweb {
+        .Some(p) => if wb_is_safe_path_bytes(p, true) { p } else { "" }
+        .None => ""
+    }
+}
+
+priv fn wb_is_bk_auth_error_code(code: str) -> bool {
+    code == "tls_fence_auth" || code == "tls_fence_payment" || code == "tls_fence_query"
+}
+
+priv fn wb_finish_bk_run(req: BrowseRequest, move run: bloodkit.browser.BarewebRunResult) -> BrowseResult {
+    let spa_esc = run.escalation is .HeavySpaDetected || run.escalation is .CanvasOrWebGlRequired
+    if !run.ok || spa_esc || run.http_status >= 400u16 {
+        let low = run.stderr.lower()
+        let wants_t2 = spa_esc || low.contains("escalate") || low.contains("js_required")
+        let esc = if req.tier == .AutoEscalate && wants_t2 {
+            BrowserTier.Tier2Chromium
+        } else {
+            BrowserTier.Tier1Bareweb
+        }
+        let msg = if !run.stderr.trim().is_empty() {
+            run.stderr.trim()
+        } else if spa_esc {
+            "Tier-1 bareweb detected dynamic app; escalate to Tier-2 Chromium"
+        } else {
+            "fenced Tier-1 bareweb execution failed"
+        }
+        return BrowseResult {
+            ok: false,
+            selected_tier: esc,
+            profile: req.profile,
+            dump_format: req.dump,
+            dry_run: false,
+            status_code: run.http_status,
+            output: "",
+            error: getzeny.otel.redact_sensitive(msg),
+            final_url: run.final_url,
+            redirects_followed: run.redirects_followed,
+            resolved_ip_v4: run.resolved_ip_v4,
+            fenced_pipeline: true,
+        }
+    }
+    BrowseResult {
+        ok: true,
+        selected_tier: .Tier1Bareweb,
+        profile: req.profile,
+        dump_format: req.dump,
+        dry_run: false,
+        status_code: run.http_status,
+        output: run.stdout,
+        screenshot_path: req.screenshot_path.clone(),
+        error: "",
+        final_url: run.final_url,
+        redirects_followed: run.redirects_followed,
+        resolved_ip_v4: run.resolved_ip_v4,
+        fenced_pipeline: true,
+    }
+}
+
+priv fn wb_map_bk_error(req: BrowseRequest, code: str, message: str) -> BrowseResult {
+    let esc = if wb_is_bk_auth_error_code(code) && req.tier == .AutoEscalate {
+        BrowserTier.Tier2Chromium
+    } else {
+        BrowserTier.Tier1Bareweb
+    }
+    wb_browse_err(req, esc, "${code}: ${message}")
+}
+
+priv fn wb_preflight_live_bareweb(req: BrowseRequest) -> Result<str, BrowseResult> needs { std.sys.Fs, std.sys.Env } {
+    if !req.actions.is_empty() {
+        let esc = if req.tier == .AutoEscalate { BrowserTier.Tier2Chromium } else { BrowserTier.Tier1Bareweb }
+        return .Err(wb_browse_err(req, esc, "interactive ref actions require Tier-2 Chromium; fenced Tier-1 bareweb is offline read-only"))
+    }
+    if !req.headers.is_empty() {
+        return .Err(wb_browse_err(req, req.tier, "fenced Tier-1 fetch does not forward custom headers"))
+    }
+    let bw_bin = wb_resolve_bareweb_bin()
+    if bw_bin.is_empty() {
+        let esc = if req.tier == .AutoEscalate { BrowserTier.Tier2Chromium } else { BrowserTier.Tier1Bareweb }
+        return .Err(wb_browse_err(req, esc, "bareweb binary unavailable; escalate to Tier-2 Chromium"))
+    }
+    .Ok(bw_bin)
+}
+
+/// Runs live Tier-1 `bareweb` strictly through `bloodkit.browser`'s fenced fetch + offline
+/// `file://` snapshot pipeline (never passes remote `http(s)://` URLs directly to `bareweb`).
+priv fn wb_exec_live_browse_fenced(
+    req: BrowseRequest,
+    selected: BrowserTier,
+) -> BrowseResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    if selected == .Tier2Chromium {
+        return wb_browse_err(req, .Tier2Chromium, "Tier-2 Chromium escalation required for this target")
+    }
+    let bw_bin = match wb_preflight_live_bareweb(req) {
+        .Ok(b) => b
+        .Err(err_res) => return err_res
+    }
+    let bk_cfg = wb_to_bk_bareweb_config(req)
+    try {
+        let run = if req.screenshot_path.is_empty() {
+            bloodkit.browser.run_bareweb_dump_fenced(bw_bin, req.url, wb_to_bk_dump(req.dump), bk_cfg)?
+        } else {
+            bloodkit.browser.run_bareweb_screenshot_fenced(bw_bin, req.url, req.screenshot_path, bk_cfg)?
+        }
+        wb_finish_bk_run(req, move run)
+    } catch {
+        bloodkit.browser.BrowserError { code, message } => wb_map_bk_error(req, code, message)
+    }
+}
+
+/// Prepares fetched HTML for offline Tier-1 `bareweb` rendering via `bloodkit.browser`:
+/// injects `<base href="...">` and optionally strips remote `<img src>` attributes.
+pub fn prepare_fenced_browse_html(html: str, final_url: str, strip_remote_images: bool) -> str {
+    bloodkit.browser.prepare_fenced_html(html, final_url, strip_remote_images)
+}
+
+/// Builds offline-forced `bareweb` CLI arguments (`--no-js --no-css` + validated `file://` snapshot)
+/// through `bloodkit.browser` so `bareweb` performs zero outbound network I/O.
+pub fn build_fenced_bareweb_args(file_url: str, req: BrowseRequest) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if file_url.contains("%") { return .Err("encoded snapshot paths are forbidden") }
+    if wb_select_tier(req.tier, req.url) == .Tier2Chromium || !req.actions.is_empty() || !req.headers.is_empty() {
+        return .Err("offline Tier-1 rendering requires a read-only request without custom headers")
+    }
+    let fence = evaluate_public_tls_fence(req.url, [], req.has_auth_context)
+    if fence.outcome != .AllowPublic { return .Err(fence.reason) }
+    wb_validate_browse_limits(req)?
+    let bk_cfg = wb_to_bk_bareweb_config(req)
+    try {
+        if req.screenshot_path.is_empty() {
+            .Ok(bloodkit.browser.build_fenced_bareweb_dump_args(file_url, wb_to_bk_dump(req.dump), bk_cfg)?)
+        } else {
+            .Ok(bloodkit.browser.build_fenced_bareweb_screenshot_args(file_url, req.screenshot_path, bk_cfg)?)
+        }
+    } catch {
+        bloodkit.browser.BrowserError { code, message } => .Err(getzeny.otel.redact_sensitive("${code}: ${message}"))
+    }
+}
+
+priv fn wb_format_multi_dry_run(req: BrowseRequest, count: u64, jobs: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"dry_run\":true,\"fenced_pipeline\":true,\"tier\":\"tier1_bareweb\",\"profile\":\"")
+    out.push_str(profile_flag(req.profile))
+    out.push_str("\",\"dump\":\"")
+    out.push_str(dump_flag(req.dump))
+    out.push_str("\",\"batch_size\":${count},\"jobs\":${jobs},\"timeout_ms\":${req.timeout_ms}}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{}" }
+}
+
+priv fn wb_validate_multi_urls(urls: [str], req: BrowseRequest) -> Option<BrowseResult> {
+    if !req.screenshot_path.is_empty() || !req.actions.is_empty() || !req.headers.is_empty() {
+        return .Some(wb_browse_err(req, req.tier, "fenced batch supports dumps only, without actions or custom headers"))
+    }
+    for u in urls {
+        let fence = evaluate_public_tls_fence(u, req.headers.view_of(), req.has_auth_context)
+        if fence.outcome != .AllowPublic {
+            let tier = if fence.outcome == .BlockedAuthOrPrivate && req.tier == .AutoEscalate {
+                BrowserTier.Tier2Chromium
+            } else {
+                req.tier
+            }
+            return .Some(wb_browse_err(req, tier, fence.reason))
+        }
+        if wb_select_tier(req.tier, u) == .Tier2Chromium {
+            return .Some(wb_browse_err(req, .Tier2Chromium, "batch contains a Tier-2 Chromium target"))
+        }
+    }
+    .None
+}
+
+/// Validates every URL against the public-only TLS fence and runs `bloodkit.browser`'s
+/// fenced parallel multi-URL Tier-1 `bareweb` dump (defaults to zero-network `dry_run: true`).
+pub fn execute_browse_multi_fenced(
+    urls: [str],
+    req: BrowseRequest,
+    jobs: u32,
+) -> BrowseResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    if urls.is_empty() || urls.len > WB_FENCED_MAX_BATCH_URLS {
+        return wb_browse_err(req, req.tier, "fenced multi-browse requires 1..=256 URLs")
+    }
+    if jobs == 0u32 || jobs > WB_FENCED_MAX_JOBS {
+        return wb_browse_err(req, req.tier, "jobs out of bounds (1..=64)")
+    }
+    if wb_validate_browse_limits(req) is .Err(e) { return wb_browse_err(req, req.tier, e) }
+    if wb_validate_multi_urls(urls, req) is .Some(err_res) { return err_res }
+    if req.dry_run {
+        return BrowseResult {
+            ok: true,
+            selected_tier: .Tier1Bareweb,
+            profile: req.profile,
+            dump_format: req.dump,
+            dry_run: true,
+            status_code: 200u16,
+            output: wb_format_multi_dry_run(req, urls.len, jobs),
+            fenced_pipeline: true,
+        }
+    }
+    let bw_bin = match wb_preflight_live_bareweb(req) {
+        .Ok(b) => b
+        .Err(err_res) => return err_res
+    }
+    let bk_cfg = wb_to_bk_bareweb_config(req)
+    try {
+        let run = bloodkit.browser.run_bareweb_multi_dump_fenced(bw_bin, urls, wb_to_bk_dump(req.dump), jobs, bk_cfg)?
+        wb_finish_bk_run(req, move run)
+    } catch {
+        bloodkit.browser.BrowserError { code, message } => wb_map_bk_error(req, code, message)
+    }
+}

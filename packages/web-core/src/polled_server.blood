@@ -1,0 +1,599 @@
+namespace getzeny.web_core
+
+// Single-threaded poll server. Every live connection belongs to exactly one list, and a socket
+// is registered with the poller if and only if it is tracked in a list (or transitioning):
+//   idle     keep-alive or freshly accepted with 0 bytes read, waiting to be Readable
+//   reading  in-flight HTTP request accumulating bytes non-blockingly, waiting to be Readable
+//   parked   request accepted by handler and waiting for async completion via complete_parked
+//   pending  response bytes left to send, waiting to be Writable (never blocks the loop)
+//   streams  open SSE responses fed by the `sse_pull` tick
+// Taking a connection out of a list and closing it always deregisters it first.
+
+priv const POLL_LISTEN_TOKEN: u64 = 0u64
+priv const ACCEPT_BATCH_LIMIT: u64 = 32u64
+pub const DEFAULT_IDLE_MAX_MS: i64 = 10_000i64
+pub const DEFAULT_IDLE_CAP: u64 = 128u64
+pub const DEFAULT_MAX_CONNS: u64 = 512u64
+pub const DEFAULT_KEEP_ALIVE_MAX: u64 = 100u64
+pub const DEFAULT_SSE_TICK_MS: i64 = 250i64
+pub const DEFAULT_SSE_CAP: u64 = 256u64
+pub const DEFAULT_SSE_MAX_MS: i64 = 3_600_000i64
+pub const SSE_HEARTBEAT_MS: i64 = 15_000i64
+
+@derive(Eq, Show)
+pub struct PolledServerConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8080u16
+    pub read_timeout_ms: i64 = DEFAULT_READ_TIMEOUT_MS
+    pub idle_max_ms: i64 = DEFAULT_IDLE_MAX_MS
+    pub idle_cap: u64 = DEFAULT_IDLE_CAP
+    pub max_conns: u64 = DEFAULT_MAX_CONNS
+    pub max_requests: u64 = 0u64
+    pub security: SecurityPolicy = SecurityPolicy {}
+    pub max_body_bytes: u64 = MAX_HTTP_BODY_BYTES
+    pub body_caps: Vec<RouteBodyCap> = []
+    pub keep_alive: bool = true
+    pub keep_alive_max: u64 = DEFAULT_KEEP_ALIVE_MAX
+    pub write_timeout_ms: i64 = WRITE_TIMEOUT_MS
+    pub sse_tick_ms: i64 = DEFAULT_SSE_TICK_MS
+    pub sse_cap: u64 = DEFAULT_SSE_CAP
+    pub sse_max_ms: i64 = DEFAULT_SSE_MAX_MS
+    /// When true, a write request (not GET, HEAD or OPTIONS) makes every live stream
+    /// pull on this loop pass, so peers see the change without waiting for the next tick.
+    pub sse_wake_on_write: bool = false
+    pub park_timeout_ms: i64 = DEFAULT_PARK_TIMEOUT_MS
+    pub max_parked: u64 = DEFAULT_MAX_PARKED
+    pub max_extra_fds: u64 = DEFAULT_MAX_EXTRA_FDS
+    pub max_tick_events: u64 = DEFAULT_MAX_TICK_EVENTS
+    /// Optional periodic wake interval in ms for `on_tick` (0 disables extra periodic wakes).
+    pub tick_interval_ms: i64 = 0i64
+    /// When > 0 and at `max_conns` with an idle socket younger than this grace window, pause
+    /// `accept()` (keeping burst connects in the kernel listen backlog) until room opens or grace expires.
+    pub fresh_idle_grace_ms: i64 = 0i64
+    /// Optional Host header allowlist (e.g. `["127.0.0.1", "localhost", "[::1]"]`). When non-empty,
+    /// untrusted hosts are rejected with 403 before sending `100 Continue` or reading request bodies.
+    pub allowed_hosts: Vec<str> = []
+    /// When true, rejects cross-origin mutating requests with 403 before sending `100 Continue`.
+    pub same_origin_mutations: bool = false
+    pub allowed_origin: str = ""
+}
+
+/// True for HTTP methods that may mutate state: anything other than GET, HEAD, or OPTIONS.
+pub fn is_write_method(method: str) -> bool {
+    method != "GET" && method != "HEAD" && method != "OPTIONS"
+}
+
+pub fn default_server_config(host: str, port: u16) -> PolledServerConfig {
+    PolledServerConfig { host: host.clone(), port: port, security: default_security_policy() }
+}
+
+/// What a live SSE stream asks the app for on every tick.
+@derive(Eq, Show)
+pub struct SseStream {
+    pub key: str
+    pub cursor: u64
+}
+
+/// The app's answer: frames to send now (already SSE-encoded), the next cursor, and whether to end.
+@derive(Eq, Show)
+pub struct SseTick {
+    pub frames: str = ""
+    pub cursor: u64 = 0u64
+    pub done: bool = false
+}
+
+pub fn sse_tick_done() -> SseTick { SseTick { done: true } }
+
+pub fn write_polled_response(fd: std.os.Fd, res: HttpResponse, head_only: bool) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ob = out_for_response(res, head_only)
+    if !flush_until(fd, mut ob, now_ms() + WRITE_TIMEOUT_MS) {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "write_polled_response" }
+    }
+}
+
+priv fn park_idle(mut p: std.sys.Poller, mut st: LoopState, raw: i32, token: u64, armed: Armed, served: u64, cfg: PolledServerConfig) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if cfg.idle_cap == 0u64 {
+        disarm_close(mut p, raw, armed)
+        return
+    }
+    if st.idle.len() >= cfg.idle_cap {
+        evict_oldest_idle(mut p, mut st)
+    }
+    if want_armed(mut p, raw, token, armed, .Read) {
+        push_idle(mut st, raw, token, loop_now_ms(st), served)
+    } else {
+        disarm_close(mut p, raw, armed)
+    }
+}
+
+priv fn finish_sent_conn(
+    mut p: std.sys.Poller,
+    mut st: LoopState,
+    raw: i32,
+    token: u64,
+    armed: Armed,
+    served: u64,
+    keep: bool,
+    move leftover: std.bytes.Bytes,
+    move key: str,
+    cursor: u64,
+    opened_ms: i64,
+    next_tick_ms: i64,
+    cfg: PolledServerConfig,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let now = loop_now_ms(st)
+    if !key.is_empty() {
+        if want_armed(mut p, raw, token, armed, .Read) {
+            let opened = if opened_ms > 0i64 { opened_ms } else { now }
+            let next_ms = if next_tick_ms > now { next_tick_ms } else { now }
+            st.streams.push(LiveStream { raw: raw, token: token, key: key.clone(), cursor: cursor, next_ms: next_ms, last_send_ms: now, opened_ms: opened })
+        } else {
+            disarm_close(mut p, raw, armed)
+        }
+        return
+    }
+    if keep && !leftover.is_empty() {
+        let rc = new_pipelined_reading_conn(raw, token, armed, move leftover, served, now, cfg)
+        st.pipelined.push(move rc)
+        return
+    }
+    if keep && cfg.idle_cap > 0u64 {
+        if st.idle.len() >= cfg.idle_cap { evict_oldest_idle(mut p, mut st) }
+        if want_armed(mut p, raw, token, armed, .Read) {
+            push_idle(mut st, raw, token, now, served)
+            return
+        }
+    }
+    disarm_shutdown_close(mut p, raw, armed)
+}
+
+priv fn finish_response(mut p: std.sys.Poller, mut st: LoopState, move item: PendingOut, cfg: PolledServerConfig) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    finish_sent_conn(mut p, mut st, item.raw, item.token, item.armed, item.served, item.keep, move item.leftover, item.key, item.cursor, item.opened_ms, item.next_tick_ms, cfg)
+}
+
+priv fn advance_pending(mut p: std.sys.Poller, mut st: LoopState, move item: PendingOut, cfg: PolledServerConfig) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(item.raw)
+    let state = flush_step(fd, mut item.ob)
+    let _r = std.os.into_raw(move fd)
+    match state {
+        .Done => finish_response(mut p, mut st, move item, cfg)
+        .Failed => disarm_close(mut p, item.raw, item.armed)
+        .Pending => {
+            if loop_now_ms(st) >= item.deadline_ms {
+                record_write_timeout(mut st, out_remaining(item.ob))
+                disarm_close(mut p, item.raw, item.armed)
+            } else if !want_armed(mut p, item.raw, item.token, item.armed, .Write) {
+                disarm_close(mut p, item.raw, item.armed)
+            } else {
+                item.armed = .Write
+                push_pending(mut st, move item)
+            }
+        }
+    }
+}
+
+priv fn apply_polled_security(move res: HttpResponse, default_sec: bool, policy: SecurityPolicy) -> HttpResponse {
+    if default_sec && res.extra_headers.is_empty() {
+        let out = move res
+        out.extra_headers = DEFAULT_SECURITY_HEADERS_WIRE
+        out.security_applied = true
+        return move out
+    }
+    secure_response(move res, policy)
+}
+
+priv fn try_send_fast_response(
+    raw: i32,
+    mut hdr_scratch: std.bytes.Bytes,
+    res: HttpResponse,
+    head_only: bool,
+    known_default_sec: bool,
+) -> Result<Option<std.bytes.Bytes>, ()> needs { std.sys.Net } {
+    hdr_scratch.clear()
+    push_http_headers_opts(mut hdr_scratch, res, known_default_sec)
+    let fd = std.os.from_raw(raw)
+    let sent = if head_only || res.status == 304u16 {
+        let empty: [u8] = []
+        try_send_vectored_slices(fd, hdr_scratch.view_of(), empty)
+    } else if !res.body_bytes.is_empty() {
+        try_send_vectored_slices(fd, hdr_scratch.view_of(), res.body_bytes.view_of())
+    } else {
+        let body_bs: [u8] = res.body
+        try_send_vectored_slices(fd, hdr_scratch.view_of(), body_bs)
+    }
+    let _r = std.os.into_raw(move fd)
+    sent
+}
+
+priv fn queue_unsent_tail(
+    mut p: std.sys.Poller,
+    mut st: LoopState,
+    raw: i32,
+    token: u64,
+    armed: Armed,
+    prior: u64,
+    keep: bool,
+    move leftover: std.bytes.Bytes,
+    move key: str,
+    cursor: u64,
+    write_ms: i64,
+    move tail: std.bytes.Bytes,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if !want_armed(mut p, raw, token, armed, .Write) {
+        disarm_close(mut p, raw, armed)
+        return
+    }
+    push_pending(mut st, PendingOut {
+        raw: raw,
+        token: token,
+        armed: .Write,
+        ob: OutBuf { buf: move tail },
+        leftover: move leftover,
+        deadline_ms: sat_add_i64(loop_now_ms(st), write_ms),
+        keep: keep,
+        served: prior + 1u64,
+        key: key,
+        cursor: cursor,
+    })
+}
+
+priv fn send_built_response(
+    mut p: std.sys.Poller,
+    mut st: LoopState,
+    raw: i32,
+    token: u64,
+    armed: Armed,
+    prior: u64,
+    head_only: bool,
+    keep_req: bool,
+    move leftover: std.bytes.Bytes,
+    move res: HttpResponse,
+    cfg: PolledServerConfig,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    st.served += 1u64
+    let wants_stream = is_streamed_sse(res) && !head_only
+    let capped = if wants_stream && st.streams.len() >= cfg.sse_cap { error_response(503u16, "Too many live streams") } else { res }
+    let key = if wants_stream && is_streamed_sse(capped) { capped.sse_stream_key.clone() } else { "" }
+    let keep = cfg.keep_alive && keep_req && key.is_empty() && !capped.is_sse && prior + 1u64 < cfg.keep_alive_max
+    let known_default_sec = st.default_sec && capped.extra_headers.is_empty()
+    let secured = apply_polled_security(move capped, st.default_sec, cfg.security)
+    secured.keep_alive = keep
+    let write_ms = if cfg.write_timeout_ms <= 0i64 { WRITE_TIMEOUT_MS } else { cfg.write_timeout_ms }
+    let next_leftover = if keep { move leftover } else { std.bytes.Bytes.new() }
+    if secured.body_file.is_empty() {
+        match move try_send_fast_response(raw, mut st.hdr_scratch, secured, head_only, known_default_sec) {
+            .Ok(.None) => finish_sent_conn(mut p, mut st, raw, token, armed, prior + 1u64, keep, move next_leftover, key, secured.sse_cursor, 0i64, 0i64, cfg)
+            .Err(()) => disarm_close(mut p, raw, armed)
+            .Ok(.Some(tail)) => queue_unsent_tail(mut p, mut st, raw, token, armed, prior, keep, move next_leftover, move key, secured.sse_cursor, write_ms, move tail)
+        }
+        return
+    }
+    let item = PendingOut {
+        raw: raw,
+        token: token,
+        armed: armed,
+        ob: out_for_response(secured, head_only),
+        leftover: move next_leftover,
+        deadline_ms: sat_add_i64(loop_now_ms(st), write_ms),
+        keep: keep,
+        served: prior + 1u64,
+        key: key,
+        cursor: secured.sse_cursor,
+    }
+    advance_pending(mut p, mut st, move item, cfg)
+}
+
+priv fn send_error_response(
+    mut p: std.sys.Poller,
+    mut st: LoopState,
+    raw: i32,
+    token: u64,
+    armed: Armed,
+    prior: u64,
+    move res: HttpResponse,
+    cfg: PolledServerConfig,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    send_built_response(mut p, mut st, raw, token, armed, prior, false, false, std.bytes.Bytes.new(), move res, cfg)
+}
+
+priv fn wake_streams(mut st: LoopState) {
+    for i in 0u64..st.streams.len() { st.streams[i].next_ms = 0i64 }
+    for i in 0u64..st.pending.len() {
+        if !st.pending[i].key.is_empty() { st.pending[i].next_tick_ms = 0i64 }
+    }
+}
+
+// Fresh-idle grace & accept-backlog backpressure
+
+priv fn accept_must_wait(st: LoopState, cfg: PolledServerConfig, now: i64) -> bool {
+    if cfg.fresh_idle_grace_ms <= 0i64 { return false }
+    if total_conns(st) < effective_max_conns(cfg) { return false }
+    let .Some(oi) = oldest_idle_index(st.idle.view_of()) else { return false }
+    let age = now - st.idle[oi].since_ms
+    age >= 0i64 && age < cfg.fresh_idle_grace_ms
+}
+
+priv fn set_accept_paused(mut p: std.sys.Poller, mut st: LoopState, lraw: i32, paused: bool) needs { std.sys.Poll } {
+    if st.accept_paused == paused { return }
+    let ok = try {
+        if paused {
+            std.sys.Poll.deregister(mut p, lraw)?
+        } else {
+            std.sys.Poll.register(mut p, lraw, std.sys.Token { raw: POLL_LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { st.accept_paused = paused }
+}
+
+priv fn sync_accept_pause(mut p: std.sys.Poller, mut st: LoopState, cfg: PolledServerConfig, draining: bool, now: i64) needs { std.sys.Poll } {
+    if !st.accept_paused || draining { return }
+    if !accept_must_wait(st, cfg, now) {
+        set_accept_paused(mut p, mut st, st.listener_raw, false)
+    }
+}
+
+priv fn earliest_grace_wait_ns(st: LoopState, cfg: PolledServerConfig, now: i64) -> u64 {
+    let grace = std.num.clamp(cfg.fresh_idle_grace_ms, 1i64, 5_000i64)
+    let rem = match oldest_idle_index(st.idle.view_of()) {
+        .Some(oi) => sat_rem_ms(sat_add_i64(st.idle[oi].since_ms, grace), now)
+        .None => 1i64
+    }
+    std.num.clamp(rem, 1i64, grace).to_u64() * 1_000_000u64
+}
+
+priv fn earliest_reading_wait_ns(reading: [ReadingConn], now: i64) -> u64 {
+    let min_ms = 250i64
+    for rc in reading {
+        let rem = sat_rem_ms(rc.deadline_ms, now)
+        if rem < min_ms { min_ms = rem }
+    }
+    std.num.clamp(min_ms, 5i64, 250i64).to_u64() * 1_000_000u64
+}
+
+priv fn clamp_deadline_wait_ns(st: LoopState, budget: u64) -> u64 needs { std.sys.Clock } {
+    if st.reading.is_empty() && st.parked.is_empty() && st.pending.is_empty() { return budget }
+    let now = loop_now_ms(st)
+    let best = budget
+    if !st.reading.is_empty() { best = std.num.min(best, earliest_reading_wait_ns(st.reading.view_of(), now)) }
+    if !st.parked.is_empty() { best = std.num.min(best, earliest_parked_wait_ns(st.parked.view_of(), now)) }
+    if !st.pending.is_empty() { best = std.num.min(best, earliest_pending_wait_ns(st.pending.view_of(), now)) }
+    best
+}
+
+priv fn wait_budget_ns(st: LoopState, cfg: PolledServerConfig) -> u64 needs { std.sys.Clock } {
+    if !st.pipelined.is_empty() { return 0u64 }
+    let tick_ms = if st.next_tick_ms > 0i64 { st.next_tick_ms } else { cfg.tick_interval_ms }
+    let active = !st.streams.is_empty()
+        || !st.reading.is_empty()
+        || !st.parked.is_empty()
+        || !st.pending.is_empty()
+        || !st.idle.is_empty()
+        || st.accept_paused
+    if !active && tick_ms <= 0i64 { return 60_000_000_000u64 }
+    let budget = if !active {
+        60_000_000_000u64
+    } else if !st.streams.is_empty() {
+        std.num.clamp(cfg.sse_tick_ms, 10i64, 1_000i64).to_u64() * 1_000_000u64
+    } else if !st.idle.is_empty() || !st.pending.is_empty() {
+        let idle_ms = if cfg.idle_max_ms <= 0i64 { DEFAULT_IDLE_MAX_MS } else { cfg.idle_max_ms }
+        std.num.clamp(idle_ms, 10i64, 250i64).to_u64() * 1_000_000u64
+    } else {
+        250_000_000u64
+    }
+    if tick_ms > 0i64 {
+        let tick_ns = std.num.clamp(tick_ms, 1i64, 60_000i64).to_u64() * 1_000_000u64
+        budget = std.num.min(budget, tick_ns)
+    }
+    let clamped = clamp_deadline_wait_ns(st, budget)
+    if st.accept_paused && cfg.fresh_idle_grace_ms > 0i64 {
+        return std.num.min(clamped, earliest_grace_wait_ns(st, cfg, loop_now_ms(st)))
+    }
+    clamped
+}
+
+priv fn limit_hit(st: LoopState, cfg: PolledServerConfig) -> bool {
+    cfg.max_requests > 0u64 && st.served >= cfg.max_requests
+}
+
+priv fn drain_for_limit(mut p: std.sys.Poller, mut st: LoopState, lraw: i32, draining: bool) -> (bool, bool) needs { std.sys.Poll, std.sys.Net } {
+    if st.streams.is_empty() { return (true, draining) }
+    while !st.idle.is_empty() { drop_idle_at(mut p, mut st, 0u64) }
+    while !st.pipelined.is_empty() { drop_pipelined_at(mut p, mut st, 0u64) }
+    while !st.reading.is_empty() { drop_reading_at(mut p, mut st, 0u64) }
+    if !draining && !st.accept_paused { disarm(mut p, lraw) }
+    st.accept_paused = false
+    (false, true)
+}
+
+priv fn open_polled_context(listener: std.os.Fd, cfg: PolledServerConfig) -> Option<PolledContext> needs { std.sys.Net, std.sys.Poll } {
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .None }
+    let lraw = listener.borrow().raw_fd()
+    let armed = try {
+        std.sys.Poll.register(mut p, lraw, std.sys.Token { raw: POLL_LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !armed {
+        try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () }
+        return .None
+    }
+    let _nb = try std.sys.Net.set_nonblocking(listener, true)
+    let st = LoopState { default_sec: is_default_policy(cfg.security), listener_raw: lraw }
+    .Some(PolledContext { poller: move p, st: move st, cfg: cfg.clone() })
+}
+
+priv fn bind_listener_or_err(cfg: PolledServerConfig) -> Result<std.os.Fd, str> needs { std.sys.Net } {
+    let bound = try {
+        bind_tcp_listener(cfg.host, cfg.port)?
+    } catch {
+        std.sys.IoError { path, .. } => return .Err("web_core: cannot listen on ${cfg.host}:${cfg.port} (${path})")
+    }
+    .Ok(move bound.0)
+}
+
+/// Generic, effect-polymorphic async poll server with a pre-body header guard (`head_guard`)
+/// invoked before `100 Continue` and before reading request bodies.
+/// Returning `.Some(res)` from `head_guard` immediately rejects the connection with `Connection: close`.
+@inline
+pub fn serve_polled_async_listener_guarded<S: ?Discard>(
+    listener: std.os.Fd,
+    mut state: S,
+    cfg: PolledServerConfig,
+    head_guard: (mut S, move HttpRequest) -> Option<HttpResponse>,
+    handler: (mut S, move HttpRequest, mut PolledContext) -> HandlerOutcome,
+    on_tick: (mut S, move Vec<ExtraFdEvent>, mut PolledContext) -> (),
+    sse_pull: (mut S, move SseStream) -> SseTick,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let .Some(rt) = move polled_loop_open(listener, cfg, true, true) else {
+        return .Err("web_core: poller unavailable for async polled server")
+    }
+    loop {
+        match move polled_loop_next(mut rt, listener) {
+            .GuardHead(pre) => { let v = head_guard(mut state, move pre); polled_loop_finish_guard(mut rt, move v) }
+            .HandleReq(req) => { let o = handler(mut state, move req, mut rt.ctx); polled_loop_finish_handler(mut rt, move o) }
+            .Tick(evs) => on_tick(mut state, move evs, mut rt.ctx)
+            .SsePull(s) => { let t = sse_pull(mut state, move s); polled_loop_finish_sse(mut rt, t) }
+            .Done => break
+        }
+    }
+    .Ok(polled_loop_close(move rt))
+}
+
+/// Generic, DB-less, effect-polymorphic async poll server sharing mutable `state: S` across
+/// `handler`, `on_tick`, and `sse_pull` without Blood closure alias conflicts or unused effects.
+@inline
+pub fn serve_polled_async_listener<S: ?Discard>(
+    listener: std.os.Fd,
+    mut state: S,
+    cfg: PolledServerConfig,
+    handler: (mut S, move HttpRequest, mut PolledContext) -> HandlerOutcome,
+    on_tick: (mut S, move Vec<ExtraFdEvent>, mut PolledContext) -> (),
+    sse_pull: (mut S, move SseStream) -> SseTick,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let .Some(rt) = move polled_loop_open(listener, cfg, true, false) else {
+        return .Err("web_core: poller unavailable for async polled server")
+    }
+    loop {
+        match move polled_loop_next(mut rt, listener) {
+            .GuardHead(_pre) => polled_loop_finish_guard(mut rt, .None)
+            .HandleReq(req) => { let o = handler(mut state, move req, mut rt.ctx); polled_loop_finish_handler(mut rt, move o) }
+            .Tick(evs) => on_tick(mut state, move evs, mut rt.ctx)
+            .SsePull(s) => { let t = sse_pull(mut state, move s); polled_loop_finish_sse(mut rt, t) }
+            .Done => break
+        }
+    }
+    .Ok(polled_loop_close(move rt))
+}
+
+/// Binds `cfg.host:cfg.port` and serves with generic mutable state `S`, async parking, and `on_tick`.
+@inline
+pub fn serve_polled_async<S: ?Discard>(
+    mut state: S,
+    cfg: PolledServerConfig,
+    handler: (mut S, move HttpRequest, mut PolledContext) -> HandlerOutcome,
+    on_tick: (mut S, move Vec<ExtraFdEvent>, mut PolledContext) -> (),
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let listener = bind_listener_or_err(cfg)?
+    defer std.sys.Net.close_quiet(move listener)
+    let .Some(rt) = move polled_loop_open(listener, cfg, true, false) else {
+        return .Err("web_core: poller unavailable for async polled server")
+    }
+    loop {
+        match move polled_loop_next(mut rt, listener) {
+            .GuardHead(_pre) => polled_loop_finish_guard(mut rt, .None)
+            .HandleReq(req) => { let o = handler(mut state, move req, mut rt.ctx); polled_loop_finish_handler(mut rt, move o) }
+            .Tick(evs) => on_tick(mut state, move evs, mut rt.ctx)
+            .SsePull(_s) => polled_loop_finish_sse(mut rt, sse_tick_done())
+            .Done => break
+        }
+    }
+    .Ok(polled_loop_close(move rt))
+}
+
+/// Async-capable poll server: handlers return `HandlerOutcome.Reply(res)` or `HandlerOutcome.Park(token)`,
+/// may register extra pollable fds via `ctx.register_extra_fd(...)`, and complete parked requests
+/// via `ctx.complete_parked(token, res)` from `on_tick` (or another handler) in the same Poller tick.
+pub fn serve_polled_async_listener_db(
+    listener: std.os.Fd,
+    mut db: bsqlite.Database,
+    cfg: PolledServerConfig,
+    handler: (mut bsqlite.Database, HttpRequest, mut PolledContext) -> HandlerOutcome,
+    on_tick: (mut bsqlite.Database, [ExtraFdEvent], mut PolledContext) -> (),
+    sse_pull: (mut bsqlite.Database, SseStream) -> SseTick,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    serve_polled_async_listener(
+        listener,
+        mut db,
+        cfg,
+        |mut hdb, move req, mut ctx| { handler(mut hdb, req, mut ctx) },
+        |mut hdb, move evs, mut ctx| { on_tick(mut hdb, evs.view_of(), mut ctx) },
+        |mut hdb, move s| { sse_pull(mut hdb, s) },
+    )
+}
+
+/// Binds `cfg.host:cfg.port` and serves with async request parking and extra-fd `on_tick` support.
+pub fn serve_polled_async_db(
+    mut db: bsqlite.Database,
+    cfg: PolledServerConfig,
+    handler: (mut bsqlite.Database, HttpRequest, mut PolledContext) -> HandlerOutcome,
+    on_tick: (mut bsqlite.Database, [ExtraFdEvent], mut PolledContext) -> (),
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let listener = bind_listener_or_err(cfg)?
+    defer std.sys.Net.close_quiet(move listener)
+    serve_polled_async_listener_db(listener, mut db, cfg, handler, on_tick, { _db, _s => sse_tick_done() })
+}
+
+/// Poll server with keep-alive, incremental non-blocking reads, resumable writes and file streaming.
+/// SSE responses are one-shot.
+pub fn serve_polled_listener_db(
+    listener: std.os.Fd,
+    mut db: bsqlite.Database,
+    cfg: PolledServerConfig,
+    handler: (mut bsqlite.Database, HttpRequest) -> HttpResponse,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    serve_polled_streaming_db(listener, mut db, cfg, handler, { _db, _s => sse_tick_done() })
+}
+
+/// The same server plus live SSE: a handler returns `sse_stream_response(key, cursor)` and the
+/// loop calls `sse_pull` every `sse_tick_ms` for each open stream until it reports `done`.
+pub fn serve_polled_streaming_db(
+    listener: std.os.Fd,
+    mut db: bsqlite.Database,
+    cfg: PolledServerConfig,
+    handler: (mut bsqlite.Database, HttpRequest) -> HttpResponse,
+    sse_pull: (mut bsqlite.Database, SseStream) -> SseTick,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let .Some(rt) = move polled_loop_open(listener, cfg, false, false) else {
+        return .Ok(fallback_loop_db(listener, mut db, cfg, handler))
+    }
+    loop {
+        match move polled_loop_next(mut rt, listener) {
+            .GuardHead(_pre_req) => polled_loop_finish_guard(mut rt, .None)
+            .HandleReq(req) => {
+                let outcome = HandlerOutcome.Reply(handler(mut db, req))
+                polled_loop_finish_handler(mut rt, move outcome)
+            }
+            .Tick(_evs) => ()
+            .SsePull(stream) => {
+                let tick = sse_pull(mut db, stream)
+                polled_loop_finish_sse(mut rt, tick)
+            }
+            .Done => break
+        }
+    }
+    .Ok(polled_loop_close(move rt))
+}
+
+pub fn serve_polled_db(
+    mut db: bsqlite.Database,
+    cfg: PolledServerConfig,
+    handler: (mut bsqlite.Database, HttpRequest) -> HttpResponse,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let listener = bind_listener_or_err(cfg)?
+    defer std.sys.Net.close_quiet(move listener)
+    serve_polled_listener_db(listener, mut db, cfg, handler)
+}

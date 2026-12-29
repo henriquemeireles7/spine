@@ -1,0 +1,127 @@
+namespace starter_app
+
+// Speed ledger for the hottest user-facing paths. Prints BENCH_ lines (run with --release -k bench).
+
+priv fn bench_us(t0: u64, t1: u64, n: u64) -> u64 { ((t1 - t0) / 1000u64) * 1000u64 / n }
+
+test "bench starter dashboard render pieces" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        let n = 300u64
+        let a = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = getzeny.ui.render_theme_css(cfg.ui_theme_id) }
+        let b = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = getzeny.ui.render_bloodui_theme_css_by_name(cfg.ui_theme_id) }
+        let c = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = getzeny.support.render_help_widget_markup(cfg.ui_theme_id, "/api/support") }
+        let d = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = query_dashboard_counts(mut db, cfg.project_id) }
+        let e = std.sys.Clock.now()
+        let html = ""
+        for _ in 0u64..n { html = render_dashboard_html(mut db, cfg) }
+        let f = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = handle_request(mut db, cfg, make_req("GET", "/healthz", "", "")) }
+        let g = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("BENCH_DASH ns_per_call theme_css=${bench_us(a, b, n)} bloodui_css=${bench_us(b, c, n)} help=${bench_us(c, d, n)} counts=${bench_us(d, e, n)} full_page=${bench_us(e, f, n)} healthz=${bench_us(f, g, n)} page_bytes=${html.len()}")
+        assert html.len() > 1000u64
+    }
+}
+
+test "bench starter request pipeline under live conditions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-bench-pipeline")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(dir.path(), "pipeline.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.route_gates = getzeny.contract.compile_route_gates(starter_contract_spec())
+        let n = 300u64
+        let cold = new_starter_observability()
+        let a = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = render_dashboard_html(mut db, cfg) }
+        let b = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = handle_request_observed(mut db, mut cold, cfg, make_req("GET", "/", "", "")) }
+        let c = std.sys.Clock.now()
+        let warm = new_starter_observability()
+        for i in 0u64..2000u64 {
+            let p = if i % 3u64 == 0u64 { "/healthz" } else if i % 3u64 == 1u64 { "/metrics" } else { "/" }
+            let _ = handle_request_observed(mut db, mut warm, cfg, make_req("GET", p, "", ""))
+        }
+        let d = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = handle_request_observed(mut db, mut warm, cfg, make_req("GET", "/", "", "")) }
+        let e = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = handle_request_observed(mut db, mut warm, cfg, make_req("GET", "/healthz", "", "")) }
+        let f = std.sys.Clock.now()
+        let primed = prime_static_pages(cfg.clone())
+        for _ in 0u64..n { let _ = handle_request_observed(mut db, mut warm, primed, make_req("GET", "/", "", "")) }
+        let g = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = handle_request_observed(mut db, mut warm, cfg, make_req("GET", "/api/openapi.json", "", "")) }
+        let h = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = handle_request_observed(mut db, mut warm, primed, make_req("GET", "/api/openapi.json", "", "")) }
+        let i2 = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("BENCH_PIPE ns_per_call file_render=${bench_us(a, b, n)} cold_dash=${bench_us(b, c, n)} warm_dash=${bench_us(d, e, n)} warm_healthz=${bench_us(e, f, n)} primed_dash=${bench_us(f, g, n)} openapi=${bench_us(g, h, n)} primed_openapi=${bench_us(h, i2, n)}")
+        assert warm.request_seq > 2000u64
+    }
+}
+
+test "bench dashboard counts as the jobs table grows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-bench-counts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(dir.path(), "counts.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        let n = 200u64
+        let one: Vec<bsqlite.OwnedVal> = [getzeny.web_core.sql_text(cfg.project_id)]
+        let a = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = try db.query("SELECT 1") }
+        let b = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = try db.query_params("SELECT COUNT(*) FROM auth_users WHERE project_id = ?1", one) }
+        let c = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = query_dashboard_counts(mut db, cfg.project_id) }
+        let d = std.sys.Clock.now()
+        let _ = db.exec("BEGIN")?
+        for i in 0u64..5000u64 {
+            let row: Vec<bsqlite.OwnedVal> = [getzeny.web_core.sql_text(cfg.project_id), getzeny.web_core.sql_text("job_${i}")]
+            let _ = db.exec_params("INSERT INTO spine_jobs(project_id, job_id, queue, kind, state) VALUES (?1, ?2, 'default', 'k', 'done')", row)?
+        }
+        let _ = db.exec("COMMIT")?
+        let e = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = query_dashboard_counts(mut db, cfg.project_id) }
+        let f = std.sys.Clock.now()
+        let q_done = "SELECT COUNT(*) FROM spine_jobs WHERE project_id = ?1 AND queue = 'default' AND state = 'done'"
+        let q_queued = "SELECT COUNT(*) FROM spine_jobs WHERE project_id = ?1 AND queue = 'default' AND state = 'queued'"
+        let q_capped = "SELECT COUNT(*) FROM (SELECT 1 FROM spine_jobs WHERE project_id = ?1 AND queue = 'default' AND state = 'done' LIMIT 1000)"
+        let q_users = "SELECT COUNT(*) FROM auth_users WHERE project_id = ?1"
+        let g = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = try db.query_params(q_done, one) }
+        let h = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = try db.query_params(q_queued, one) }
+        let i2 = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = try db.query_params(q_capped, one) }
+        let j2 = std.sys.Clock.now()
+        for _ in 0u64..n { let _ = try db.query_params(q_users, one) }
+        let k2 = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("BENCH_COUNTS_SPLIT done_5k=${bench_us(g, h, n)} queued_0=${bench_us(h, i2, n)} capped_1k=${bench_us(i2, j2, n)} users=${bench_us(j2, k2, n)}")
+        let (_, _, _, _, done, _) = query_dashboard_counts(mut db, cfg.project_id)
+        std.sys.Stdio.eprintln("BENCH_COUNTS ns_per_call select1=${bench_us(a, b, n)} one_count=${bench_us(b, c, n)} counts_empty=${bench_us(c, d, n)} counts_5k_jobs=${bench_us(e, f, n)} done=${done}")
+        assert done == 5000i64
+        // Write cost of the counters: the same 5k inserts again with the triggers removed.
+        let drops = std.bytes.Bytes.with_capacity(1024u64)
+        for name in ["users", "objects", "outbox", "jobs", "errors"] {
+            for kind in ["ins", "del", "own", "upd"] { drops.push_str("DROP TRIGGER IF EXISTS trg_dash_${name}_${kind}; ") }
+        }
+        let _ = db.exec(std.text.from_utf8_lossy(drops.view_of()))?
+        let x = std.sys.Clock.now()
+        let _ = db.exec("BEGIN")?
+        for i in 0u64..5000u64 {
+            let row: Vec<bsqlite.OwnedVal> = [getzeny.web_core.sql_text(cfg.project_id), getzeny.web_core.sql_text("job_b${i}")]
+            let _ = db.exec_params("INSERT INTO spine_jobs(project_id, job_id, queue, kind, state) VALUES (?1, ?2, 'default', 'k', 'done')", row)?
+        }
+        let _ = db.exec("COMMIT")?
+        let y = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("BENCH_COUNTS_WRITE ns_per_insert with_triggers=${bench_us(d, e, 5000u64)} without_triggers=${bench_us(x, y, 5000u64)}")
+    }
+}

@@ -1,0 +1,692 @@
+namespace getzeny.auth
+
+test "auth email normalization workspace slug and tenant validation" {
+    assert package_name() == "getzeny.auth"
+
+    assert normalize_email("  Alice.Smith+Tag@Example.COM ") == .Ok("alice.smith+tag@example.com")
+    assert normalize_email("").is_err()
+    assert normalize_email("not-an-email").is_err()
+    assert normalize_email("a@b@c.com").is_err()
+    assert normalize_email(".leading@example.com").is_err()
+    assert normalize_email("double..dot@example.com").is_err()
+    assert normalize_email("user@localhost").is_err()
+    assert normalize_email("user@-bad.com").is_err()
+    assert normalize_email("user@example.123").is_err()
+
+    assert validate_workspace_slug("  Acme-Studio-01 ") == .Ok("acme-studio-01")
+    assert validate_workspace_slug("a").is_err()
+    assert validate_workspace_slug("-bad").is_err()
+    assert validate_workspace_slug("bad-").is_err()
+    assert validate_workspace_slug("bad--slug").is_err()
+    assert validate_workspace_slug("../escape").is_err()
+
+    assert require_auth_tenant("eddy_prod-1") == .Ok("eddy_prod-1")
+    assert require_auth_tenant("../evil").is_err()
+}
+
+test "auth magic link issue redeem stores only hash and rejects replay expired and cross-tenant" {
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 1_800_000_000i64
+        let secret = "test-signing-key-for-auth-suite"
+        let issued_res = issue_magic_link(mut db, "eddy", "Creator@Example.com", "", 900i64, now)
+        assert issued_res.is_ok()
+        let issued = match issued_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert issued.raw_token.len() == 64u64
+        assert issued.token_hash.len() == 64u64
+        assert issued.raw_token != issued.token_hash
+
+        // Verify database stores ONLY hash, never raw token.
+        let check_rs = db.query("SELECT token_hash FROM auth_magic_links")?
+        assert check_rs.rows.len() == 1u64
+        let stored_hash = getzeny.web_core.row_str(check_rs.rows[0u64], 0u64)
+        assert stored_hash == issued.token_hash
+        assert stored_hash != issued.raw_token
+
+        // Cross-tenant redemption must fail.
+        assert redeem_magic_link(mut db, "stucky", issued.raw_token, secret, 3600i64, now + 10i64).is_err()
+
+        // Valid redemption succeeds, returns verifiable session token + HttpOnly cookie + redacted OTel span.
+        let sess_res = redeem_magic_link(mut db, "eddy", issued.raw_token, secret, 3600i64, now + 10i64)
+        assert sess_res.is_ok()
+        let sess = match sess_res {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert sess.email_norm == "creator@example.com"
+        assert sess.user_id.starts_with("usr_")
+        assert sess.set_cookie_header.contains("gz_session=")
+        assert sess.set_cookie_header.contains("HttpOnly; SameSite=Lax; Path=/; Max-Age=3600; Secure")
+        assert sess.audit_span_jsonl.contains("[REDACTED_EMAIL]")
+        assert !sess.audit_span_jsonl.contains("creator@example.com")
+
+        let verified = getzeny.web_core.verify_session_token(secret, sess.session_token, now + 20i64)
+        assert verified is .Some(c) && c.subject == sess.user_id && c.project_id == "eddy"
+
+        // Replay attack must be rejected and attempts incremented.
+        let replay = redeem_magic_link(mut db, "eddy", issued.raw_token, secret, 3600i64, now + 20i64)
+        assert replay.is_err()
+        let att_rs = db.query("SELECT attempts FROM auth_magic_links")?
+        assert getzeny.web_core.row_i64(att_rs.rows[0u64], 0u64) == 2i64
+
+        // Returning user login reuses same user_id without duplicating auth_users row.
+        let second_ml = match issue_magic_link(mut db, "eddy", "creator@example.com", "", 900i64, now + 30i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let sess2 = match redeem_magic_link(mut db, "eddy", second_ml.raw_token, secret, 3600i64, now + 35i64) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert sess2.user_id == sess.user_id
+
+        // Expired link must be rejected.
+        let exp_link = match issue_magic_link(mut db, "eddy", "expired@example.com", "", 60i64, now) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert redeem_magic_link(mut db, "eddy", exp_link.raw_token, secret, 3600i64, now + 60i64).is_err()
+    }
+}
+
+test "auth magic link enforces rate limit of 5 active links per email per 15 min" {
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 1_800_000_000i64
+        let i = 0i64
+        while i < 5i64 {
+            assert issue_magic_link(mut db, "eddy", "burst@example.com", "", 900i64, now + i).is_ok()
+            i += 1i64
+        }
+        // 6th active link inside 15 minutes must be rejected.
+        let blocked = issue_magic_link(mut db, "eddy", "burst@example.com", "", 900i64, now + 10i64)
+        assert blocked.is_err()
+
+        // Different tenant or different email is unaffected.
+        assert issue_magic_link(mut db, "stucky", "burst@example.com", "", 900i64, now + 10i64).is_ok()
+        assert issue_magic_link(mut db, "eddy", "other@example.com", "", 900i64, now + 10i64).is_ok()
+
+        // After 15 minutes window elapses, issuing succeeds again.
+        assert issue_magic_link(mut db, "eddy", "burst@example.com", "", 900i64, now + 910i64).is_ok()
+    }
+}
+
+test "auth workspaces rbac hierarchy memberships and tenant isolation" {
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+
+        // RBAC hierarchy checks
+        assert has_role_at_least("owner", "owner")
+        assert has_role_at_least("owner", "admin")
+        assert has_role_at_least("owner", "viewer")
+        assert has_role_at_least("admin", "member")
+        assert !has_role_at_least("admin", "owner")
+        assert has_role_at_least("member", "viewer")
+        assert !has_role_at_least("member", "admin")
+        assert has_role_at_least("viewer", "viewer")
+        assert !has_role_at_least("viewer", "member")
+        assert !has_role_at_least("superadmin", "viewer")
+
+        let now = 1_800_000_000i64
+        let ws = match create_workspace(mut db, "eddy", "usr_owner1", "studio-alpha", "Studio Alpha", "team", now) {
+            .Ok(w) => w
+            .Err(_) => { assert false; return }
+        }
+        assert ws.role == "owner"
+        assert ws.slug == "studio-alpha"
+        assert get_member_role(mut db, "eddy", ws.workspace_id, "usr_owner1") == .Some("owner")
+
+        // Duplicate slug in same tenant fails, same slug in different tenant succeeds.
+        assert create_workspace(mut db, "eddy", "usr_owner2", "studio-alpha", "Dup", "team", now).is_err()
+        assert create_workspace(mut db, "stucky", "usr_owner2", "studio-alpha", "Other Tenant", "team", now).is_ok()
+
+        // Add members, promote role, and reject invalid role.
+        assert add_member(mut db, "eddy", ws.workspace_id, "usr_admin1", "admin", now + 1i64).is_ok()
+        assert add_member(mut db, "eddy", ws.workspace_id, "usr_view1", "viewer", now + 2i64).is_ok()
+        assert add_member(mut db, "eddy", ws.workspace_id, "usr_view1", "admin", now + 2i64).is_ok()
+        assert get_member_role(mut db, "eddy", ws.workspace_id, "usr_view1") == .Some("admin")
+        assert add_member(mut db, "eddy", ws.workspace_id, "usr_bad", "root", now + 3i64).is_err()
+
+        // Magic link targeting non-existent or foreign workspace fails safely.
+        let bad_ws_ml = match issue_magic_link(mut db, "eddy", "ghost@example.com", "ws_nonexistent", 600i64, now + 4i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert redeem_magic_link(mut db, "eddy", bad_ws_ml.raw_token, "secret-key-xyz", 3600i64, now + 5i64).is_err()
+
+        // Cross-tenant membership injection must be blocked.
+        assert add_member(mut db, "stucky", ws.workspace_id, "usr_intruder", "owner", now + 4i64).is_err()
+        assert get_member_role(mut db, "stucky", ws.workspace_id, "usr_owner1") == .None
+
+        // Uninvited user targeting an existing workspace via magic link MUST be rejected (no self-enrollment).
+        let intruder_ml = match issue_magic_link(mut db, "eddy", "intruder@example.com", ws.workspace_id, 600i64, now + 5i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert redeem_magic_link(mut db, "eddy", intruder_ml.raw_token, "secret-key-xyz", 3600i64, now + 6i64).is_err()
+
+        // Existing workspace member can redeem a magic link scoped to their workspace.
+        let base_ml = match issue_magic_link(mut db, "eddy", "invitee@example.com", "", 600i64, now + 7i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let base_s = match redeem_magic_link(mut db, "eddy", base_ml.raw_token, "secret-key-xyz", 3600i64, now + 8i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert add_member(mut db, "eddy", ws.workspace_id, base_s.user_id, "member", now + 9i64).is_ok()
+        let ml = match issue_magic_link(mut db, "eddy", "invitee@example.com", ws.workspace_id, 600i64, now + 10i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let s = match redeem_magic_link(mut db, "eddy", ml.raw_token, "secret-key-xyz", 3600i64, now + 11i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert get_member_role(mut db, "eddy", ws.workspace_id, s.user_id) == .Some("member")
+
+        let list = list_user_workspaces(mut db, "eddy", s.user_id)
+        assert list.len() == 1u64
+        assert list[0u64].workspace_id == ws.workspace_id
+        assert list[0u64].role == "member"
+        assert list_user_workspaces(mut db, "stucky", s.user_id).is_empty()
+    }
+}
+
+test "auth api keys format constant time verification scope enforcement and revocation" {
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 1_800_000_000i64
+        let issued = match create_api_key(mut db, "eddy", "ws_123", "jobs:read,jobs:write", now) {
+            .Ok(k) => k
+            .Err(_) => { assert false; return }
+        }
+        assert issued.raw_key.len() == 61u64
+        assert issued.raw_key.starts_with("gza_")
+        assert issued.key_prefix.len() == 12u64
+        assert issued.raw_key.starts_with("${issued.key_prefix}_")
+
+        // Verify DB does not store raw key.
+        let krs = db.query("SELECT key_hash, key_prefix FROM auth_api_keys")?
+        assert krs.rows.len() == 1u64
+        let db_hash = getzeny.web_core.row_str(krs.rows[0u64], 0u64)
+        assert db_hash != issued.raw_key
+        assert db_hash.len() == 64u64
+
+        // Valid verification updates last_used_at.
+        let p = match verify_api_key(mut db, "eddy", issued.raw_key, "jobs:read", now + 50i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert p.key_id == issued.key_id
+        assert p.workspace_id == "ws_123"
+        assert p.last_used_at == now + 50i64
+
+        // Missing scope rejected.
+        assert verify_api_key(mut db, "eddy", issued.raw_key, "billing:refund", now + 51i64).is_err()
+
+        // Cross-tenant rejected.
+        assert verify_api_key(mut db, "stucky", issued.raw_key, "jobs:read", now + 52i64).is_err()
+
+        // Tampered secret rejected.
+        let tampered = "${issued.key_prefix}_000000000000000000000000000000000000000000000000"
+        assert verify_api_key(mut db, "eddy", tampered, "jobs:read", now + 53i64).is_err()
+
+        // Wildcard scope support
+        let wild = match create_api_key(mut db, "eddy", "ws_123", "jobs:*", now) {
+            .Ok(k) => k
+            .Err(_) => { assert false; return }
+        }
+        assert verify_api_key(mut db, "eddy", wild.raw_key, "jobs:write", now + 10i64).is_ok()
+        assert verify_api_key(mut db, "eddy", wild.raw_key, "", now + 11i64).is_ok()
+        assert verify_api_key(mut db, "eddy", wild.raw_key, "billing:write", now + 12i64).is_err()
+
+        // Revocation rejects subsequent verifications and cross-tenant revoke fails.
+        assert !revoke_api_key(mut db, "stucky", issued.key_id, now + 60i64)
+        assert revoke_api_key(mut db, "eddy", issued.key_id, now + 60i64)
+        assert !revoke_api_key(mut db, "eddy", issued.key_id, now + 61i64)
+        assert verify_api_key(mut db, "eddy", issued.raw_key, "jobs:read", now + 62i64).is_err()
+    }
+}
+
+test "hardening: auth rejects overflowing TTL math and matches mixed-case scopes" {
+    assert scopes_allow("Jobs:Read,Media:*", "jobs:read")
+    assert scopes_allow("Jobs:Read,Media:*", "MEDIA:render")
+    assert !scopes_allow("Jobs:Read", "billing:write")
+
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+        let huge = 9_223_372_036_854_775_700i64
+        assert issue_magic_link(mut db, "eddy", "a@example.com", "", 900i64, huge).is_err()
+
+        let ml = match issue_magic_link(mut db, "eddy", "a@example.com", "", 900i64, 1_800_000_000i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert redeem_magic_link(mut db, "eddy", ml.raw_token, "sec", 9_223_372_036_854_775_700i64, 1_800_000_010i64).is_err()
+    }
+}
+
+test "privacy consents ledger upserts validates kinds hashes raw ip and isolates tenants" {
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 1_800_000_100i64
+        let c1 = match record_user_consent(mut db, "eddy", "usr_alice", "terms", "2026-12-01", true, "203.0.113.42", now) {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+        assert c1.kind == "terms"
+        assert c1.granted
+        assert c1.ip_hash.len() == 64u64
+        assert !c1.ip_hash.contains("203.0.113.42")
+
+        assert record_user_consent(mut db, "eddy", "usr_alice", "privacy", "2026-12-01", true, c1.ip_hash, now + 1i64).is_ok()
+        assert record_user_consent(mut db, "eddy", "usr_alice", "marketing_email", "v1", true, "", now + 2i64).is_ok()
+        assert record_user_consent(mut db, "eddy", "usr_alice", "marketing_whatsapp", "v1", false, "", now + 3i64).is_ok()
+        assert record_user_consent(mut db, "eddy", "usr_alice", "cookies_analytics", "v1", true, "", now + 4i64).is_ok()
+
+        // Upsert revokes marketing_email without duplicating rows.
+        let revoked = match record_user_consent(mut db, "eddy", "usr_alice", "marketing_email", "v2", false, "", now + 10i64) {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+        assert !revoked.granted
+        assert revoked.version == "v2"
+
+        let list = get_user_consents(mut db, "eddy", "usr_alice")
+        assert list.len() == 5u64
+        assert get_user_consents(mut db, "stucky", "usr_alice").is_empty()
+
+        // Negative validation checks.
+        assert record_user_consent(mut db, "eddy", "usr_alice", "unknown_kind", "v1", true, "", now).is_err()
+        assert record_user_consent(mut db, "eddy", "usr_alice", "terms", "", true, "", now).is_err()
+        assert record_user_consent(mut db, "../evil", "usr_alice", "terms", "v1", true, "", now).is_err()
+        assert record_user_consent(mut db, "eddy", "usr_alice", "terms", "v1", true, "", 0i64).is_err()
+    }
+}
+
+test "privacy export excludes secret hashes and forget_user_data leaves zero residual PII" {
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 1_800_000_500i64
+        let secret = "gdpr-test-signing-secret"
+        let ml = match issue_magic_link(mut db, "eddy", "Maria.Silva@Example.org", "", 900i64, now) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let sess = match redeem_magic_link(mut db, "eddy", ml.raw_token, secret, 3600i64, now + 5i64) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert count_active_sessions(mut db, "eddy", sess.user_id) == 1i64
+
+        let ws = match create_workspace(mut db, "eddy", sess.user_id, "maria-studio", "Maria Studio", "personal", now + 6i64) {
+            .Ok(w) => w
+            .Err(_) => { assert false; return }
+        }
+        let key = match create_api_key(mut db, "eddy", ws.workspace_id, "projects:read", now + 7i64) {
+            .Ok(k) => k
+            .Err(_) => { assert false; return }
+        }
+        let ip_rec = match record_user_consent(mut db, "eddy", sess.user_id, "terms", "2026-12", true, "198.51.100.9", now + 8i64) {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+        assert record_user_consent(mut db, "eddy", sess.user_id, "marketing_email", "v1", true, "198.51.100.9", now + 8i64).is_ok()
+        assert record_user_consent(mut db, "eddy", sess.user_id, "cookies_analytics", "v1", true, "198.51.100.9", now + 8i64).is_ok()
+
+        // Also seed another tenant user to prove isolation during erasure.
+        let other_ml = match issue_magic_link(mut db, "stucky", "Maria.Silva@Example.org", "", 900i64, now) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let other_sess = match redeem_magic_link(mut db, "stucky", other_ml.raw_token, secret, 3600i64, now + 5i64) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+
+        // Export portable user JSON and verify no secrets leak.
+        let exported = match export_user_data(mut db, "eddy", sess.user_id) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(exported).view_of())
+        assert cur.field("schema")?.as_str()? == "getzeny.privacy.export.v1"
+        assert cur.field("user")?.field("email")?.as_str()? == "maria.silva@example.org"
+        assert exported.contains(ws.workspace_id)
+        assert exported.contains(key.key_prefix)
+        assert exported.contains("marketing_email")
+        assert !exported.contains(key.raw_key)
+        assert !exported.contains(ml.raw_token)
+        assert !exported.contains(ml.token_hash)
+        assert !exported.contains(sess.session_token)
+        assert !exported.contains("key_hash")
+        assert export_user_data(mut db, "stucky", sess.user_id).is_err()
+
+        // Execute one-click GDPR/LGPD erasure.
+        let receipt = match forget_user_data(mut db, "eddy", sess.user_id, now + 100i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert receipt.id.starts_with("ers_")
+        assert receipt.sha256_proof.len() == 64u64
+        assert receipt.sessions_deleted == 1i64
+        assert receipt.magic_links_deleted == 1i64
+        assert receipt.api_keys_deleted == 1i64
+        assert receipt.consents_deleted == 2i64
+
+        // Receipt JSON must contain ZERO PII.
+        let receipt_json = std.json.encode(receipt)
+        assert !receipt_json.contains("maria.silva")
+        assert !receipt_json.contains("example.org")
+        assert !receipt_json.contains("198.51.100.9")
+
+        // Verify ZERO residual PII across all eddy tables for this user.
+        assert count_active_sessions(mut db, "eddy", sess.user_id) == 0i64
+        assert verify_api_key(mut db, "eddy", key.raw_key, "projects:read", now + 110i64).is_err()
+        assert list_user_workspaces(mut db, "eddy", sess.user_id).is_empty()
+
+        let u_rs = db.query("SELECT email_norm, display_name, verified_at FROM auth_users WHERE project_id = 'eddy'")?
+        assert u_rs.rows.len() == 1u64
+        let erased_email = getzeny.web_core.row_str(u_rs.rows[0u64], 0u64)
+        let erased_name = getzeny.web_core.row_str(u_rs.rows[0u64], 1u64)
+        assert !erased_email.contains("maria.silva")
+        assert erased_email.ends_with("@erased.invalid")
+        assert erased_name.is_empty()
+        assert getzeny.web_core.row_i64(u_rs.rows[0u64], 2u64) == 0i64
+
+        let ml_rs = db.query("SELECT COUNT(*) FROM auth_magic_links WHERE project_id = 'eddy'")?
+        assert getzeny.web_core.row_i64(ml_rs.rows[0u64], 0u64) == 0i64
+
+        let rem_consents = get_user_consents(mut db, "eddy", sess.user_id)
+        assert rem_consents.len() == 1u64
+        assert rem_consents[0u64].kind == "terms"
+        assert rem_consents[0u64].ip_hash.is_empty()
+        assert rem_consents[0u64].ip_hash != ip_rec.ip_hash
+
+        // Other tenant's data must remain completely untouched.
+        assert count_active_sessions(mut db, "stucky", other_sess.user_id) == 1i64
+        let other_export = export_user_data(mut db, "stucky", other_sess.user_id)
+        assert other_export.is_ok()
+    }
+}
+
+pub fn bench_privacy_consents_and_export(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = match try open_auth_memory() {
+            .Ok(d) => move d
+            .Err(_) => return 0u64
+        }
+        defer bsqlite.Database.close(move db)
+        let now = 1_800_000_000i64
+        let _ = try db.exec("INSERT INTO auth_users (project_id, user_id, email_norm, display_name, verified_at, created_at) VALUES ('eddy', 'usr_bench', 'bench@example.com', 'bench', 1800000000, 1800000000)")
+        let _ = try db.exec("INSERT INTO auth_workspaces (project_id, workspace_id, slug, name, kind, created_at) VALUES ('eddy', 'ws_bench', 'bench-ws', 'Bench Studio', 'team', 1800000000)")
+        let _ = try db.exec("INSERT INTO auth_memberships (project_id, workspace_id, user_id, role, created_at) VALUES ('eddy', 'ws_bench', 'usr_bench', 'owner', 1800000000)")
+        let _ = record_user_consent(mut db, "eddy", "usr_bench", "terms", "2026-12", true, "", now + 2i64)
+        let _ = record_user_consent(mut db, "eddy", "usr_bench", "privacy", "2026-12", true, "", now + 2i64)
+        let _ = record_user_consent(mut db, "eddy", "usr_bench", "marketing_email", "v1", false, "", now + 2i64)
+        while b.step() {
+            let cs = get_user_consents(mut db, "eddy", "usr_bench")
+            acc = acc.wrapping_add(cs.len())
+            if export_user_data(mut db, "eddy", "usr_bench") is .Ok(j) {
+                acc = acc.wrapping_add(j.len())
+            }
+        }
+    }
+    acc
+}
+
+test "perf: idx_auth_api_keys_workspace scopes export and forget to the user's workspaces among many tenant keys" {
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+        let idx_rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_auth_api_keys_workspace'")?
+        assert getzeny.web_core.row_i64(idx_rs.rows[0u64], 0u64) == 1i64
+
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("INSERT INTO auth_users (project_id, user_id, email_norm, display_name, verified_at, created_at) VALUES ('eddy', 'usr_t', 't@example.com', 'T', 1800000000, 1800000000)")?
+        let _ = db.exec("INSERT INTO auth_workspaces (project_id, workspace_id, slug, name, kind, created_at) VALUES ('eddy', 'ws_t', 'ws-t', 'T', 'team', 1800000000), ('eddy', 'ws_shared', 'ws-shared', 'S', 'team', 1800000000), ('eddy', 'ws_bg', 'ws-bg', 'B', 'team', 1800000000), ('stucky', 'ws_t', 'ws-t', 'X', 'team', 1800000000)")?
+        let _ = db.exec("INSERT INTO auth_memberships (project_id, workspace_id, user_id, role, created_at) VALUES ('eddy', 'ws_t', 'usr_t', 'owner', 1800000000), ('eddy', 'ws_shared', 'usr_t', 'member', 1800000000), ('eddy', 'ws_shared', 'usr_o', 'owner', 1800000000), ('eddy', 'ws_bg', 'usr_o', 'owner', 1800000000), ('stucky', 'ws_t', 'usr_t', 'owner', 1800000000)")?
+        let i: i64 = 0i64
+        while i < 600i64 {
+            let ws = if i < 3i64 { "ws_t" } else if i < 5i64 { "ws_shared" } else { "ws_bg" }
+            let _ = db.exec_params(
+                "INSERT INTO auth_api_keys (project_id, key_id, workspace_id, key_prefix, key_hash, scopes, revoked_at, last_used_at, created_at) VALUES ('eddy', ?, ?, ?, ?, 'jobs:read', 0, 0, 1800000000)",
+                [getzeny.web_core.sql_text("key_${i}"), getzeny.web_core.sql_text(ws), getzeny.web_core.sql_text("pfx_${i}_"), getzeny.web_core.sql_text("hash_${i}")],
+            )?
+            i += 1i64
+        }
+        let _ = db.exec("INSERT INTO auth_api_keys (project_id, key_id, workspace_id, key_prefix, key_hash, scopes, revoked_at, last_used_at, created_at) VALUES ('stucky', 'key_x', 'ws_t', 'pfx_x_', 'hash_x', 'jobs:read', 0, 0, 1800000000)")?
+        let _ = db.exec("COMMIT")?
+
+        let exported = match export_user_data(mut db, "eddy", "usr_t") {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        // 3 owned + 2 shared keys exported; background and cross-tenant keys never leak.
+        assert exported.contains("pfx_0_") && exported.contains("pfx_2_") && exported.contains("pfx_4_")
+        assert !exported.contains("pfx_5_") && !exported.contains("pfx_599_") && !exported.contains("pfx_x_")
+        assert !exported.contains("hash_")
+
+        let receipt = match forget_user_data(mut db, "eddy", "usr_t", 1_800_000_500i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        // Only the sole-owned workspace keys go; shared (other owner) and background keys stay.
+        assert receipt.api_keys_deleted == 3i64
+        let left = db.query("SELECT COUNT(*) FROM auth_api_keys WHERE project_id = 'eddy'")?
+        assert getzeny.web_core.row_i64(left.rows[0u64], 0u64) == 597i64
+        let other = db.query("SELECT COUNT(*) FROM auth_api_keys WHERE project_id = 'stucky'")?
+        assert getzeny.web_core.row_i64(other.rows[0u64], 0u64) == 1i64
+    }
+}
+
+test "attack: magic link cannot self-enroll attacker into victim workspace or exceed SESSION_MAX_TTL_S" {
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+        let now = 1_800_000_000i64
+        let ws = match create_workspace(mut db, "eddy", "usr_victim", "victim-ws", "Victim WS", "team", now) {
+            .Ok(w) => w
+            .Err(_) => { assert false; return }
+        }
+        let attack_ml = match issue_magic_link(mut db, "eddy", "attacker@evil.example", ws.workspace_id, 600i64, now + 1i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert redeem_magic_link(mut db, "eddy", attack_ml.raw_token, "sec-key", 3600i64, now + 2i64).is_err()
+        let mem_cnt = db.query_params(
+            "SELECT COUNT(*) FROM auth_memberships WHERE project_id = 'eddy' AND workspace_id = ?",
+            [getzeny.web_core.sql_text(ws.workspace_id)],
+        )?
+        assert getzeny.web_core.row_i64(mem_cnt.rows[0u64], 0u64) == 1i64
+
+        // Session TTL cap: > 30 days rejected; exactly 30 days accepted.
+        let ttl_ml = match issue_magic_link(mut db, "eddy", "normal@example.com", "", 600i64, now + 3i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert redeem_magic_link(mut db, "eddy", ttl_ml.raw_token, "sec-key", SESSION_MAX_TTL_S + 1i64, now + 4i64).is_err()
+        assert redeem_magic_link(mut db, "eddy", ttl_ml.raw_token, "sec-key", SESSION_MAX_TTL_S, now + 4i64).is_ok()
+    }
+}
+
+test "hardening: revoke_api_key rejects non-positive timestamps and verify treats negative revoked_at as revoked" {
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+        let now = 1_800_000_000i64
+        let issued = match create_api_key(mut db, "eddy", "ws_123", "jobs:read", now) {
+            .Ok(k) => k
+            .Err(_) => { assert false; return }
+        }
+        assert !revoke_api_key(mut db, "eddy", issued.key_id, 0i64)
+        assert !revoke_api_key(mut db, "eddy", issued.key_id, -42i64)
+        assert verify_api_key(mut db, "eddy", issued.raw_key, "jobs:read", now + 5i64).is_ok()
+
+        // Even if a negative revoked_at exists in DB, verify_api_key treats any non-zero value as revoked.
+        let _ = db.exec_params(
+            "UPDATE auth_api_keys SET revoked_at = -1 WHERE project_id = 'eddy' AND key_id = ?",
+            [getzeny.web_core.sql_text(issued.key_id)],
+        )?
+        assert verify_api_key(mut db, "eddy", issued.raw_key, "jobs:read", now + 10i64).is_err()
+    }
+}
+
+test "parity: open_auth_memory uses bloodkit.sqlite hardening and isolates concurrent handles" {
+    provide { std.sys.Host } {
+        let db1 = open_auth_memory()?
+        defer bsqlite.Database.close(move db1)
+        let db2 = open_auth_memory()?
+        defer bsqlite.Database.close(move db2)
+
+        let fk1 = db1.query("PRAGMA foreign_keys")?
+        assert bloodkit.sqlite.row_i64(fk1.rows[0u64], 0u64) == 1i64
+        let bt1 = db1.query("PRAGMA busy_timeout")?
+        assert bloodkit.sqlite.row_i64(bt1.rows[0u64], 0u64) == bloodkit.sqlite.DEFAULT_BUSY_TIMEOUT_MS
+        let fk2 = db2.query("PRAGMA foreign_keys")?
+        assert bloodkit.sqlite.row_i64(fk2.rows[0u64], 0u64) == 1i64
+
+        let tbls = db1.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'auth_%'")?
+        assert bloodkit.sqlite.row_i64(tbls.rows[0u64], 0u64) == 8i64
+
+        let now = 1_800_000_000i64
+        assert issue_magic_link(mut db1, "eddy", "iso@example.com", "", 600i64, now).is_ok()
+        let c1 = db1.query("SELECT COUNT(*) FROM auth_magic_links WHERE project_id = 'eddy'")?
+        let c2 = db2.query("SELECT COUNT(*) FROM auth_magic_links WHERE project_id = 'eddy'")?
+        assert bloodkit.sqlite.row_i64(c1.rows[0u64], 0u64) == 1i64
+        assert bloodkit.sqlite.row_i64(c2.rows[0u64], 0u64) == 0i64
+
+        // Idempotent re-init preserves rows, and partial-schema drop is repaired automatically.
+        init_auth_schema(mut db1)?
+        let _ = db1.exec("DROP INDEX idx_auth_erasure_user")?
+        init_auth_schema(mut db1)?
+        let idx = db1.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_auth_erasure_user'")?
+        assert bloodkit.sqlite.row_i64(idx.rows[0u64], 0u64) == 1i64
+    }
+}
+
+test "parity: forget_user_data rowid-guarded deletes preserve exact counts, isolation, rollback, and integrity on reopened WAL DB" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("auth-forget-wal")?
+        let db_path = std.path.join(dir.path(), "auth.db")
+        defer std.test.TempDir.close_quiet(move dir)
+        let now = 1_800_000_900i64
+
+        {
+            let db = getzeny.web_core.open_wal_db(db_path.clone())?
+            defer bsqlite.Database.close(move db)
+            init_auth_schema(mut db)?
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            let _ = db.exec("INSERT INTO auth_users VALUES ('eddy', 'usr_full', 'full@example.com', 'Full', 1800000000, 1800000000), ('eddy', 'usr_bare', 'bare@example.com', 'Bare', 1800000000, 1800000000), ('eddy', 'usr_co', 'co@example.com', 'Co', 1800000000, 1800000000), ('stucky', 'usr_full', 'full@example.com', 'Stucky Full', 1800000000, 1800000000)")?
+            let _ = db.exec("INSERT INTO auth_sessions VALUES ('eddy', 's1', 'usr_full', 1900000000, 1800000000), ('eddy', 's2', 'usr_full', 1900000000, 1800000000), ('stucky', 's_st', 'usr_full', 1900000000, 1800000000)")?
+            let _ = db.exec("INSERT INTO auth_magic_links VALUES ('eddy', 'm1', 'full@example.com', '', 1900000000, 0, 0, 1800000000), ('eddy', 'm2', 'full@example.com', '', 1900000000, 0, 0, 1800000000), ('stucky', 'm_st', 'full@example.com', '', 1900000000, 0, 0, 1800000000)")?
+            let _ = db.exec("INSERT INTO auth_workspaces VALUES ('eddy', 'ws_own', 'ws-own', 'Own', 'team', 1800000000), ('eddy', 'ws_own_empty', 'ws-empty', 'Empty', 'team', 1800000000), ('eddy', 'ws_sole_mem', 'ws-sole', 'Sole', 'team', 1800000000), ('eddy', 'ws_shared', 'ws-shared', 'Shared', 'team', 1800000000), ('stucky', 'ws_own', 'ws-own', 'SOwn', 'team', 1800000000)")?
+            let _ = db.exec("INSERT INTO auth_memberships VALUES ('eddy', 'ws_own', 'usr_full', 'owner', 1800000000), ('eddy', 'ws_own_empty', 'usr_full', 'owner', 1800000000), ('eddy', 'ws_sole_mem', 'usr_full', 'member', 1800000000), ('eddy', 'ws_shared', 'usr_full', 'member', 1800000000), ('eddy', 'ws_shared', 'usr_co', 'owner', 1800000000), ('stucky', 'ws_own', 'usr_full', 'owner', 1800000000)")?
+            let _ = db.exec("INSERT INTO auth_api_keys VALUES ('eddy', 'k1', 'ws_own', 'gza_k1', 'hk1', 'jobs:read', 0, 0, 1800000000), ('eddy', 'k2', 'ws_own', 'gza_k2', 'hk2', 'jobs:read', 0, 0, 1800000000), ('eddy', 'k_sole', 'ws_sole_mem', 'gza_ks', 'hks', 'jobs:read', 0, 0, 1800000000), ('eddy', 'k_sh', 'ws_shared', 'gza_sh', 'hsh', 'jobs:read', 0, 0, 1800000000), ('stucky', 'k_st', 'ws_own', 'gza_st', 'hst', 'jobs:read', 0, 0, 1800000000)")?
+            let _ = db.exec("INSERT INTO auth_consents VALUES ('eddy', 'usr_full', 'terms', 'v1', 1, 'ip_full', 1800000000), ('eddy', 'usr_full', 'privacy', 'v1', 1, '', 1800000000), ('eddy', 'usr_full', 'marketing_email', 'v1', 1, 'ip_m1', 1800000000), ('eddy', 'usr_full', 'marketing_whatsapp', 'v1', 1, 'ip_m2', 1800000000), ('eddy', 'usr_full', 'cookies_analytics', 'v1', 1, 'ip_m3', 1800000000), ('stucky', 'usr_full', 'marketing_email', 'v1', 1, 'ip_st', 1800000000)")?
+            let _ = db.exec("COMMIT")?
+        }
+
+        // Reopen WAL DB cold: verify rollback atomicity, rich user erasure, bare user erasure, and cross-tenant isolation.
+        {
+            let db = getzeny.web_core.open_wal_db(db_path.clone())?
+            defer bsqlite.Database.close(move db)
+
+            // Caller-owned transaction rollback leaves all rows intact.
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            assert forget_user_data(mut db, "eddy", "usr_full", now).is_ok()
+            assert count_active_sessions(mut db, "eddy", "usr_full") == 0i64
+            let _ = db.exec("ROLLBACK")?
+            assert count_active_sessions(mut db, "eddy", "usr_full") == 2i64
+
+            // Full user erasure across all 6 tables.
+            let r_full = match forget_user_data(mut db, "eddy", "usr_full", now + 1i64) {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            assert r_full.sessions_deleted == 2i64
+            assert r_full.magic_links_deleted == 2i64
+            assert r_full.api_keys_deleted == 3i64
+            assert r_full.consents_deleted == 3i64
+            assert r_full.sha256_proof == clot.lib.authcrypto.hash_token_sha256("erasure|v1|eddy|usr_full|${r_full.id}|${now + 1i64}")
+
+            // Zero-secondary-row user erasure succeeds cleanly with all zero delete counts.
+            let r_bare = match forget_user_data(mut db, "eddy", "usr_bare", now + 2i64) {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            assert r_bare.sessions_deleted == 0i64
+            assert r_bare.magic_links_deleted == 0i64
+            assert r_bare.api_keys_deleted == 0i64
+            assert r_bare.consents_deleted == 0i64
+            assert r_bare.sha256_proof.len() == 64u64
+
+            // Verify zero residual PII for usr_full, shared workspace key preserved, and stucky untouched.
+            assert count_active_sessions(mut db, "eddy", "usr_full") == 0i64
+            assert list_user_workspaces(mut db, "eddy", "usr_full").is_empty()
+            let k_left = db.query("SELECT key_id FROM auth_api_keys WHERE project_id = 'eddy'")?
+            assert k_left.rows.len() == 1u64
+            assert getzeny.web_core.row_str(k_left.rows[0u64], 0u64) == "k_sh"
+            let c_left = get_user_consents(mut db, "eddy", "usr_full")
+            assert c_left.len() == 2u64
+            for c in c_left {
+                assert c.kind == "terms" || c.kind == "privacy"
+                assert c.ip_hash.is_empty()
+            }
+            assert count_active_sessions(mut db, "stucky", "usr_full") == 1i64
+            let st_keys = db.query("SELECT COUNT(*) FROM auth_api_keys WHERE project_id = 'stucky'")?
+            assert getzeny.web_core.row_i64(st_keys.rows[0u64], 0u64) == 1i64
+        }
+
+        // Second cold reopen: verify durability and B-tree/index integrity.
+        {
+            let db = getzeny.web_core.open_wal_db(db_path)?
+            defer bsqlite.Database.close(move db)
+            let ic = db.query("PRAGMA integrity_check")?
+            assert ic.rows.len() == 1u64 && getzeny.web_core.row_str(ic.rows[0u64], 0u64) == "ok"
+            let rcpts = db.query("SELECT COUNT(*) FROM auth_erasure_receipts WHERE project_id = 'eddy'")?
+            assert getzeny.web_core.row_i64(rcpts.rows[0u64], 0u64) == 2i64
+        }
+    }
+}
+
+test "cl-8389: explicit invitation enrolls once and preserves existing roles" {
+    provide { std.sys.Host } {
+        let db = open_auth_memory()?
+        defer bsqlite.Database.close(move db)
+        let now = 1_800_000_000i64
+        let .Ok(ws) = create_workspace(mut db, "eddy", "usr_owner", "test-team", "Team", "team", now) else { assert false; return }
+        let email = "invitee@example.com"
+        let secret = "test-signing-key-for-auth-suite"
+        assert issue_workspace_invite(mut db, "eddy", email, "", 600, now).is_err()
+        assert issue_workspace_invite(mut db, "other", email, ws.workspace_id, 600, now).is_err()
+        assert issue_magic_link(mut db, "eddy", email, "invite:${ws.workspace_id}", 600, now).is_err()
+        let .Ok(link) = issue_workspace_invite(mut db, "eddy", email, ws.workspace_id, 600, now) else { assert false; return }
+        assert db.query("SELECT user_id FROM auth_memberships")?.rows.len() == 1u64
+        let .Ok(joined) = redeem_magic_link(mut db, "eddy", link.raw_token, secret, 3600, now + 1) else { assert false; return }
+        assert joined.workspace_id == ws.workspace_id
+        assert get_member_role(mut db, "eddy", ws.workspace_id, joined.user_id) == .Some("member")
+        assert redeem_magic_link(mut db, "eddy", link.raw_token, secret, 3600, now + 2).is_err()
+        assert add_member(mut db, "eddy", ws.workspace_id, joined.user_id, "admin", now + 2).is_ok()
+        let .Ok(again) = issue_workspace_invite(mut db, "eddy", email, ws.workspace_id, 600, now + 3) else { assert false; return }
+        assert redeem_magic_link(mut db, "eddy", again.raw_token, secret, 3600, now + 4).is_ok()
+        assert get_member_role(mut db, "eddy", ws.workspace_id, joined.user_id) == .Some("admin")
+    }
+}

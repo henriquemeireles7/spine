@@ -1,0 +1,387 @@
+namespace spine.cli
+
+// ---------------------------------------------------------------------------
+// spine dev
+// ---------------------------------------------------------------------------
+
+pub fn cmd_dev(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    let dry_run = getzeny.mcp_kit.has_flag(args, "--dry-run")
+    let dir = resolve_project_dir(args, ".")
+    let manifest = match read_manifest_from_dir(dir) {
+        .Ok(m) => m
+        .Err(err) => return fail_output(err, as_json)
+    }
+    if !file_exists(std.path.join(dir, "package.blood")) {
+        return fail_output(make_cli_error(
+            "missing_package_blood",
+            "No package.blood found in '${dir}'",
+            "Run `spine new` or restore package.blood before starting dev mode",
+        ), as_json)
+    }
+    let host = match getzeny.mcp_kit.flag_value(args, "--host") {
+        .Some(h) => h.trim()
+        .None => "127.0.0.1"
+    }
+    if !is_loopback_host(host) {
+        return fail_output(make_cli_error(
+            "non_loopback_dev_host",
+            "Refusing to bind `spine dev` to non-loopback host '${host}'",
+            "Use --host 127.0.0.1, localhost, or ::1 for local development",
+        ), as_json)
+    }
+    let port_raw = getzeny.mcp_kit.flag_value(args, "--port") ?? "8080"
+    let port_u64 = parse_u64_or(port_raw, 0u64)
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        return fail_output(make_cli_error(
+            "invalid_port",
+            "Port '${port_raw}' must be an integer between 1 and 65535",
+            "Pass a valid port such as --port 8080",
+        ), as_json)
+    }
+    let port = port_u64.to_u16()
+    let ident = slug_to_ident(manifest.slug)
+    let sub = if manifest.profile == "site" { "dev" } else { "serve" }
+    let cmd_args: Vec<str> = ["run", "${ident}.main", "--", sub.clone(), "--host", host.clone(), "--port", "${port}"]
+    let cmd_str = "blood run ${ident}.main -- ${sub} --host ${host} --port ${port}"
+    let plan = DevPlan {
+        ok: true,
+        dry_run: dry_run,
+        dir: dir.clone(),
+        slug: manifest.slug.clone(),
+        profile: manifest.profile.clone(),
+        host: host.clone(),
+        port: port,
+        command: cmd_str.clone(),
+        args: cmd_args,
+    }
+    if as_json {
+        return CliOutput { code: 0u8, body: std.json.encode(plan) }
+    }
+    let tag = if dry_run { "dry-run" } else { "ready" }
+    CliOutput {
+        code: 0u8,
+        body: "spine dev (${tag}): ${cmd_str} [dir=${dir}, profile=${manifest.profile}]",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spine bench
+// ---------------------------------------------------------------------------
+
+priv fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+priv fn ops_per_sec(n: u64, ns: u64) -> f64 {
+    let safe_ns = if ns == 0u64 { 1u64 } else { ns }
+    (n.to_f64() * 1_000_000_000.0) / safe_ns.to_f64()
+}
+
+pub fn run_bench(iterations: u64) -> BenchReport needs { std.sys.Clock } {
+    let n = if iterations == 0u64 { 1000u64 } else if iterations > 100_000u64 { 100_000u64 } else { iterations }
+    let sample = SpineManifest {
+        schema: SPINE_SCHEMA_VERSION,
+        dag_layout: SPINE_DAG_VERSION,
+        slug: "bench-app",
+        name: "Bench App",
+        version: "0.1.0",
+        profile: "saas",
+        modules: default_modules_for_profile("saas"),
+        deploy_target: "bloodserver",
+        bundle_id: "com.getzeny.bench-app",
+        money_gated: true,
+        git_tag: "",
+    }
+    let sample_toml = encode_manifest_toml(sample)
+    let sample_pkg = render_package_blood(sample)
+
+    let t0 = std.sys.Clock.now()
+    let i = 0u64
+    while i < n {
+        let _files = build_scaffold_files(sample)
+        i += 1u64
+    }
+    let scaffold_ns = std.sys.Clock.now() - t0
+
+    let t1 = std.sys.Clock.now()
+    let j = 0u64
+    while j < n {
+        let _m = parse_manifest_toml(sample_toml)
+        j += 1u64
+    }
+    let parse_ns = std.sys.Clock.now() - t1
+
+    let t2 = std.sys.Clock.now()
+    let k = 0u64
+    while k < n {
+        let c: Vec<CheckItem> = []
+        let e: Vec<getzeny.mcp_kit.CliError> = []
+        check_profile_consistency(sample, sample_pkg, mut c, mut e)
+        let _s = text_contains_live_secret(sample_pkg)
+        k += 1u64
+    }
+    let doctor_ns = std.sys.Clock.now() - t2
+    let total_ns = scaffold_ns + parse_ns + doctor_ns
+
+    BenchReport {
+        ok: true,
+        iterations: n,
+        total_ms: ns_to_ms(total_ns),
+        scaffold_render_ms: ns_to_ms(scaffold_ns),
+        scaffold_ops_per_sec: ops_per_sec(n, scaffold_ns),
+        manifest_parse_ms: ns_to_ms(parse_ns),
+        manifest_ops_per_sec: ops_per_sec(n, parse_ns),
+        doctor_check_ms: ns_to_ms(doctor_ns),
+        doctor_ops_per_sec: ops_per_sec(n, doctor_ns),
+    }
+}
+
+pub fn cmd_bench(args: [str]) -> CliOutput needs { std.sys.Clock } {
+    let n_str = getzeny.mcp_kit.flag_value(args, "--n") ?? "1000"
+    let n = parse_u64_or(n_str, 1000u64)
+    let rep = run_bench(n)
+    CliOutput { code: 0u8, body: std.json.encode(rep) }
+}
+
+// ---------------------------------------------------------------------------
+// spine bundle
+// ---------------------------------------------------------------------------
+
+priv fn format_bundle_dry_run(
+    spec: getzeny.macos_shell.AppBundleSpec,
+    out_dir: str,
+    as_json: bool,
+) -> str {
+    let app_dir = std.path.join(out_dir, "${spec.app_name}.app")
+    let plist_path = std.path.join(app_dir, "Contents/Info.plist")
+    let launcher_path = std.path.join(app_dir, "Contents/MacOS/${spec.app_name}")
+    let icon_path = std.path.join(app_dir, "Contents/Resources/icon.svg")
+    let tree: Vec<str> = [plist_path.clone(), launcher_path.clone(), icon_path.clone()]
+    let plist_bytes = getzeny.macos_shell.render_info_plist(spec).len()
+    let launcher_bytes = getzeny.macos_shell.render_launcher_script(spec).len()
+    if as_json {
+        let w = std.json.Writer.with_capacity(512u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("dry_run", true)
+        w.field_bool("installed", false)
+        w.field_str("app_dir", app_dir)
+        w.field_str("app_name", spec.app_name)
+        w.field_str("bundle_id", spec.bundle_id)
+        w.field_str("version", spec.version)
+        w.field_u64("plist_bytes", plist_bytes)
+        w.field_u64("launcher_bytes", launcher_bytes)
+        try { w.field_raw("files", std.json.encode(tree))? } catch { std.json.Bad { .. } => () }
+        w.end_object()
+        return w.finish()
+    }
+    "spine bundle (dry-run): ${app_dir}\n  - ${plist_path} (${plist_bytes} bytes)\n  - ${launcher_path} (${launcher_bytes} bytes)\n  - ${icon_path}"
+}
+
+pub fn cmd_bundle(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Process } {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    let dry_run = getzeny.mcp_kit.has_flag(args, "--dry-run")
+    let dir = resolve_dir_flag(args)
+    let manifest = match read_manifest_from_dir(dir) {
+        .Ok(m) => m
+        .Err(err) => return fail_output(err, as_json)
+    }
+    let out_opt = getzeny.mcp_kit.flag_value(args, "--out")
+    let out_dir = match out_opt {
+        .Some(o) => o.trim()
+        .None => std.path.join(dir, "dist")
+    }
+    if !getzeny.macos_shell.is_safe_fs_path(out_dir) {
+        return fail_output(make_cli_error(
+            "unsafe_out_dir",
+            "Output directory '${out_dir}' contains path traversal or control characters",
+            "Pass a clean --out directory without '..' segments",
+        ), as_json)
+    }
+    let bin_path = match getzeny.mcp_kit.flag_value(args, "--bin") {
+        .Some(b) => b.trim()
+        .None => "/usr/local/bin/${manifest.slug}"
+    }
+    let bundle_id = match getzeny.mcp_kit.flag_value(args, "--bundle-id") {
+        .Some(id) => id.trim()
+        .None => if manifest.bundle_id.is_empty() { "com.getzeny.${manifest.slug}" } else { manifest.bundle_id.clone() }
+    }
+    let port_raw = getzeny.mcp_kit.flag_value(args, "--port") ?? "8080"
+    let port_u64 = parse_u64_or(port_raw, 0u64)
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        return fail_output(make_cli_error(
+            "invalid_port",
+            "Port '${port_raw}' must be an integer between 1 and 65535",
+            "Pass a valid port such as --port 8080",
+        ), as_json)
+    }
+    let port: u16 = port_u64.to_u16()
+    let spec = getzeny.macos_shell.AppBundleSpec {
+        app_name: manifest.name.clone(),
+        bundle_id: bundle_id,
+        version: manifest.version.clone(),
+        binary_path: bin_path,
+        icon_svg: getzeny.macos_shell.DEFAULT_FALLBACK_ICON_SVG,
+        port: port,
+        url_scheme: manifest.slug.clone(),
+    }
+    if getzeny.macos_shell.validate_bundle_spec(spec) is .Err(e) {
+        return fail_output(make_cli_error(
+            "invalid_bundle_spec",
+            e,
+            "Ensure spine.toml name, bundle_id, version, and --bin path are valid",
+        ), as_json)
+    }
+    if dry_run {
+        return CliOutput { code: 0u8, body: format_bundle_dry_run(spec, out_dir, as_json) }
+    }
+    match getzeny.macos_shell.install_app_bundle(spec, out_dir) {
+        .Ok(res) => {
+            if as_json {
+                return CliOutput { code: 0u8, body: std.json.encode(res) }
+            }
+            CliOutput {
+                code: 0u8,
+                body: "spine bundle: installed ${res.app_dir}\n  - ${res.plist_path}\n  - ${res.launcher_path}\n  - ${res.icon_path}",
+            }
+        }
+        .Err(e) => fail_output(make_cli_error(
+            "bundle_install_failed",
+            e,
+            "Pass a writable --out directory without path traversal",
+        ), as_json)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spine deploy (fail-closed dry-run planner)
+// ---------------------------------------------------------------------------
+
+priv fn build_static_edge_plan(manifest: SpineManifest, host: str) -> DeployPlan {
+    DeployPlan {
+        ok: true,
+        dry_run: true,
+        slug: manifest.slug.clone(),
+        profile: manifest.profile.clone(),
+        target: "static-edge",
+        host: host.clone(),
+        template_ref: "ops/bloodserver/static-edge.json.template",
+        artifacts: ["dist/index.html", "dist/sitemap.xml", "dist/robots.txt", "dist/_headers"],
+        steps: [
+            "Render static HTML, sitemap.xml, robots.txt, and _headers bundle",
+            "Verify zero server/SQLite/payment runtime secrets in dist/",
+            "Publish immutable static bundle to edge CDN (Cloudflare Pages) — zero VPS required",
+        ],
+        notes: ["Fail-closed dry-run only: no remote network mutation executed"],
+    }
+}
+
+priv fn build_bloodserver_plan(manifest: SpineManifest, host: str) -> DeployPlan {
+    DeployPlan {
+        ok: true,
+        dry_run: true,
+        slug: manifest.slug.clone(),
+        profile: manifest.profile.clone(),
+        target: "bloodserver",
+        host: host.clone(),
+        template_ref: "ops/bloodserver/spine-deploy.json.template",
+        artifacts: [
+            "build/${manifest.slug}",
+            "ops/caddy/Caddyfile",
+            "ops/systemd/${manifest.slug}.service",
+        ],
+        steps: [
+            "Build native release binary (`blood build ${slug_to_ident(manifest.slug)}.main --release -o build/${manifest.slug}`)",
+            "Take online SQLite WAL backup + SHA-256 verification (`ops/scripts/backup-sqlite.sh`)",
+            "Stage release + atomic symlink swap (`ops/scripts/deploy-app.sh`)",
+            "Reload Caddy TLS reverse proxy and hardened systemd unit",
+            "Run live /healthz + /readyz probe (`ops/scripts/probe-health.sh`) with automatic rollback on failure",
+        ],
+        notes: [
+            "Fail-closed dry-run only: hand verified plan to bloodserver for approved remote execution",
+            "Four-Stops Money Lock remains active (money_gated=${manifest.money_gated})",
+        ],
+    }
+}
+
+priv fn is_safe_deploy_host(host: str) -> bool {
+    let n = host.len()
+    if n == 0u64 || n > 253u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = host.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == ':'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn cmd_deploy(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    if getzeny.mcp_kit.has_flag(args, "--apply") || getzeny.mcp_kit.has_flag(args, "--live") {
+        return fail_output(make_cli_error(
+            "live_deploy_blocked",
+            "Live remote mutation (--apply / --live) is blocked by fail-closed safety policy",
+            "Run `spine deploy --dry-run` to produce the verified plan and execute remote rollout via bloodserver after approval",
+        ), as_json)
+    }
+    let dir = resolve_project_dir(args, ".")
+    let manifest = match read_manifest_from_dir(dir) {
+        .Ok(m) => m
+        .Err(err) => return fail_output(err, as_json)
+    }
+    let req_target = match getzeny.mcp_kit.flag_value(args, "--target") {
+        .Some(t) => t.trim().lower()
+        .None => "auto"
+    }
+    if req_target != "auto" && req_target != "static-edge" && req_target != "bloodserver" {
+        return fail_output(make_cli_error(
+            "invalid_deploy_target",
+            "Unknown deploy target '${req_target}'",
+            "Pass --target auto|static-edge|bloodserver",
+        ), as_json)
+    }
+    let resolved = if req_target == "auto" {
+        default_deploy_target_for_profile(manifest.profile)
+    } else {
+        req_target
+    }
+    if resolved == "static-edge" && is_stateful_profile(manifest.profile) {
+        return fail_output(make_cli_error(
+            "stateful_profile_on_static_edge",
+            "Profile '${manifest.profile}' requires SQLite WAL/server state and cannot deploy to static-edge",
+            "Pass --target bloodserver (or --target auto)",
+        ), as_json)
+    }
+    let host = match getzeny.mcp_kit.flag_value(args, "--host") {
+        .Some(h) => h.trim()
+        .None => if resolved == "static-edge" { "edge.cdn.local" } else { "vps.bloodserver.local" }
+    }
+    if !is_safe_deploy_host(host) {
+        return fail_output(make_cli_error(
+            "invalid_deploy_host",
+            "Deploy host '${host}' contains invalid characters",
+            "Pass a clean hostname or IP such as --host vps.example.com",
+        ), as_json)
+    }
+    let plan = if resolved == "static-edge" {
+        build_static_edge_plan(manifest, host)
+    } else {
+        build_bloodserver_plan(manifest, host)
+    }
+    if as_json {
+        return CliOutput { code: 0u8, body: std.json.encode(plan) }
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("spine deploy (dry-run): ${plan.slug} [${plan.profile}] -> ${plan.target} (${plan.host})\n")
+    out.push_str("Template: ${plan.template_ref}\nArtifacts:\n")
+    for a in plan.artifacts { out.push_str("  - ${a}\n") }
+    out.push_str("Steps:\n")
+    for s in plan.steps { out.push_str("  - ${s}\n") }
+    CliOutput { code: 0u8, body: std.text.from_utf8_lossy(out.view_of()) }
+}

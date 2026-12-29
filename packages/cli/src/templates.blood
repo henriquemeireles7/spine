@@ -1,0 +1,470 @@
+namespace spine.cli
+
+priv fn format_dep_line(pkg: str, path: str, caps: str, git_tag: str) -> str {
+    if git_tag.trim().is_empty() {
+        return "        Dep { name: \"${pkg}\", caps: [${caps}] }"
+    }
+    "        Dep { name: \"${pkg}\", source: .Git { url: \"${DEFAULT_SPINE_REPO}\", tag: \"${git_tag}\", path: \"${path}\" }, caps: [${caps}] }"
+}
+
+priv fn push_dep(mut out: std.bytes.Bytes, line: str) {
+    out.push_str(line)
+    out.push_byte('\n')
+}
+
+priv fn push_tool_core_deps(mut out: std.bytes.Bytes, git_tag: str) {
+    push_dep(mut out, "        Dep { name: \"bsqlite\", source: .Blood, caps: [.Clock, .Fs, .Stdio] }")
+    push_dep(mut out, format_dep_line("getzeny.web_core", "packages/web-core", ".Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler", git_tag))
+    push_dep(mut out, format_dep_line("getzeny.flows", "packages/flows", ".Fs, .Clock, .Random, .Stdio", git_tag))
+    push_dep(mut out, format_dep_line("getzeny.mcp_kit", "packages/mcp-kit", ".Fs, .Env, .Stdio, .Clock", git_tag))
+    push_dep(mut out, format_dep_line("getzeny.otel", "packages/otel", ".Fs, .Env, .Stdio, .Clock, .Net, .Random", git_tag))
+}
+
+priv fn push_saas_extra_deps(mut out: std.bytes.Bytes, git_tag: str) {
+    push_dep(mut out, format_dep_line("getzeny.auth", "packages/auth", ".Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler", git_tag))
+    push_dep(mut out, format_dep_line("getzeny.jobs", "packages/jobs", ".Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler", git_tag))
+    push_dep(mut out, format_dep_line("getzeny.payments", "packages/payments", ".Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler", git_tag))
+    push_dep(mut out, format_dep_line("getzeny.storage", "packages/storage", ".Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler", git_tag))
+    push_dep(mut out, format_dep_line("getzeny.connectors", "packages/connectors", ".Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler", git_tag))
+    push_dep(mut out, format_dep_line("getzeny.notify", "packages/notify", ".Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler", git_tag))
+    push_dep(mut out, format_dep_line("getzeny.ui", "packages/ui", ".Fs, .Stdio", git_tag))
+    push_dep(mut out, format_dep_line("getzeny.support", "packages/support", ".Fs, .Env, .Stdio, .Clock, .Net, .Random", git_tag))
+}
+
+pub fn render_package_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    let caps = if manifest.profile == "site" {
+        ".Fs, .Env, .Stdio"
+    } else if manifest.profile == "tool" {
+        ".Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler"
+    } else {
+        ".Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler"
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("Package {\n    name: \"${ident}\"\n    version: \"${manifest.version}\"\n    entry: \"${ident}.main\"\n    caps: [${caps}]\n    deps: [\n")
+    if manifest.profile == "site" {
+        push_dep(mut out, format_dep_line("getzeny.ui", "packages/ui", ".Fs, .Stdio", manifest.git_tag))
+    } else if manifest.profile == "tool" {
+        push_tool_core_deps(mut out, manifest.git_tag)
+    } else if manifest.profile == "desktop" {
+        push_tool_core_deps(mut out, manifest.git_tag)
+        push_dep(mut out, format_dep_line("getzeny.ui", "packages/ui", ".Fs, .Stdio", manifest.git_tag))
+        push_dep(mut out, format_dep_line("getzeny.macos_shell", "packages/macos-shell", ".Fs, .Env, .Stdio, .Process, .Clock", manifest.git_tag))
+    } else if manifest.profile == "saas" {
+        push_tool_core_deps(mut out, manifest.git_tag)
+        push_saas_extra_deps(mut out, manifest.git_tag)
+    } else if manifest.profile == "ai" {
+        push_tool_core_deps(mut out, manifest.git_tag)
+        push_saas_extra_deps(mut out, manifest.git_tag)
+        out.push_str("        // openvein AI router slot: add Dep { name: \"openvein\", ... } when wiring live local/API models\n")
+    } else if manifest.profile == "media" {
+        push_tool_core_deps(mut out, manifest.git_tag)
+        push_dep(mut out, format_dep_line("getzeny.media", "packages/media", ".Fs, .Env, .Stdio, .Process, .Clock, .Random", manifest.git_tag))
+    }
+    out.push_str("    ]\n}\n")
+    ensure_root_grants(std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn render_contract_json(manifest: SpineManifest) -> str {
+    encode_contract_spec_json(default_contract_spec(manifest))
+}
+
+pub fn render_contracts_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    "// Tier 0 (contracts): pure data contracts — imports NOTHING from higher tiers.\nnamespace ${ident}.contracts\n\npub const CONTRACT_APP: str = \"${manifest.slug}\"\npub const CONTRACT_PROFILE: str = \"${manifest.profile}\"\n\n@derive(std.Json, Eq, Show)\npub struct HealthContract {\n    pub app: str\n    pub ok: bool\n}\n"
+}
+
+pub fn render_domain_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    "// Tier 2 (domain): pure domain rules (caps: []) — imports Tier 0-1 ONLY.\nnamespace ${ident}.domain\n\npub const DOMAIN_APP: str = \"${manifest.slug}\"\n\npub fn is_healthy_state(ready: bool) -> bool {\n    ready\n}\n"
+}
+
+pub fn render_flows_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    "// Tier 2 (domain): durable business workflows composed on getzeny.flows.\nnamespace ${ident}.domain\n\npub fn registered_flows() -> Vec<str> {\n    [\"onboarding\", \"lifecycle\"]\n}\n"
+}
+
+pub fn render_data_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    if manifest.profile == "site" {
+        return "// Tier 3 (data): static site profile — zero SQLite/server state.\nnamespace ${ident}.data\n\npub const STORAGE_MODE: str = \"static-edge\"\n"
+    }
+    "// Tier 3 (data): SQLite WAL persistence — imports Tier 0-2 ONLY.\nnamespace ${ident}.data\n\npub const DEFAULT_DB_FILENAME: str = \"${manifest.slug}.db\"\n\npub fn db_pragmas() -> Vec<str> {\n    [\"PRAGMA journal_mode=WAL;\", \"PRAGMA foreign_keys=ON;\", \"PRAGMA busy_timeout=5000;\"]\n}\n"
+}
+
+pub fn render_surfaces_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    if manifest.profile == "site" {
+        return "// Tier 4 (surfaces): static HTTP/SEO surface — imports Tier 0-3 ONLY.\nnamespace ${ident}.surfaces\n\npub fn site_routes() -> Vec<str> {\n    [\"/\", \"/sitemap.xml\", \"/robots.txt\"]\n}\n"
+    }
+    "// Tier 4 (surfaces): HTTP, MCP, and CLI surface adapters — imports Tier 0-3 ONLY.\nnamespace ${ident}.surfaces\n\npub fn app_routes() -> Vec<str> {\n    [\"/\", \"/healthz\", \"/readyz\"]\n}\n"
+}
+
+pub fn render_ui_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    "// Tier 4 (surfaces): accessible UI surface composed on getzeny.ui / bloodui.\nnamespace ${ident}.surfaces\n\npub fn escape_html(raw: str) -> str {\n    raw.replace(\"&\", \"&amp;\").replace(\"<\", \"&lt;\").replace(\">\", \"&gt;\").replace(\"\\\"\", \"&quot;\").replace(\"'\", \"&#39;\")\n}\n\npub fn render_home_page(title: str) -> str {\n    let safe = escape_html(title)\n    \"<!doctype html><html lang=\\\"en\\\"><head><meta charset=\\\"utf-8\\\"/><title>$${safe}</title></head><body><main><h1>$${safe}</h1></main></body></html>\\n\"\n}\n"
+}
+
+pub fn render_macos_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    "// Tier 4 (surfaces): native macOS bundle surface composed on getzeny.macos_shell.\nnamespace ${ident}.surfaces\n\npub const BUNDLE_ID: str = \"${manifest.bundle_id}\"\npub const APP_DISPLAY_NAME: str = \"${manifest.name}\"\n"
+}
+
+pub fn render_ai_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    "// Tier 2 (domain): commercial LLM router slot (openvein).\nnamespace ${ident}.domain\n\npub const AI_ROUTER: str = \"openvein\"\npub const AI_DEFAULT_MODE: str = \"dry_run\"\n"
+}
+
+pub fn render_media_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    "// Tier 4 (surfaces): headless media pipeline slot (hollyblood / getzeny.media).\nnamespace ${ident}.surfaces\n\npub const MEDIA_ENGINE: str = \"hollyblood\"\npub const MEDIA_PACKAGE: str = \"getzeny.media\"\n"
+}
+
+pub fn render_app_main_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    if manifest.profile == "site" {
+        return "// Tier 5 (app): composition root — nothing imports app/.\nnamespace ${ident}\n\npub const APP_SLUG: str = \"${manifest.slug}\"\npub const APP_NAME: str = \"${manifest.name}\"\npub const APP_PROFILE: str = \"site\"\n\npub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {\n    let html = \"<!doctype html><title>${manifest.name}</title><h1>${manifest.name}</h1>\\n\"\n    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(html))\n    0u8\n}\n"
+    }
+    let money_line = "pub const MONEY_GATED: bool = true\npub const PAYMENT_MODE: str = \"test\"\n"
+    "// Tier 5 (app): composition root — nothing imports app/.\nnamespace ${ident}\n\npub const APP_SLUG: str = \"${manifest.slug}\"\npub const APP_NAME: str = \"${manifest.name}\"\npub const APP_PROFILE: str = \"${manifest.profile}\"\n${money_line}\npub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {\n    let args = std.os.args()\n    let _ = args\n    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(\"${manifest.name} (${manifest.profile}) ready\\n\"))\n    0u8\n}\n"
+}
+
+pub fn render_app_tests_blood(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    "namespace ${ident}\n\ntest \"${manifest.slug} manifest constants stay consistent\" {\n    assert APP_SLUG == \"${manifest.slug}\"\n    assert APP_PROFILE == \"${manifest.profile}\"\n}\n"
+}
+
+pub fn render_agent_map_json(manifest: SpineManifest) -> str {
+    let w = std.json.Writer.with_capacity(768u64)
+    w.begin_object()
+    w.field_str("schema", "spine.agent_map.v1")
+    w.field_str("slug", manifest.slug)
+    w.field_str("name", manifest.name)
+    w.field_str("profile", manifest.profile)
+    w.field_str("dag_layout", SPINE_DAG_VERSION)
+    w.field_str("entrypoint", "app/main.blood")
+    w.field_str("manifest", "spine.toml")
+    let tiers: Vec<str> = [
+        "0:contracts/",
+        "1:generated/",
+        "2:domain/",
+        "3:data/",
+        "4:surfaces/",
+        "5:app/",
+    ]
+    let commands: Vec<str> = [
+        "spine doctor --dir . --json",
+        "spine check-dag --dir . --json",
+        "spine check-gen --dir . --json",
+        "spine verify --dir . --json",
+    ]
+    try { w.field_raw("tiers", std.json.encode(tiers))? } catch { std.json.Bad { .. } => () }
+    try { w.field_raw("commands", std.json.encode(commands))? } catch { std.json.Bad { .. } => () }
+    w.end_object()
+    let raw = w.finish()
+    try { "${std.json.format_pretty(raw)?}\n" } catch { std.json.Bad { .. } => "${raw}\n" }
+}
+
+pub fn render_features_md(manifest: SpineManifest) -> str {
+    let target = default_deploy_target_for_profile(manifest.profile)
+    "# ${manifest.name} — Features & 5-Tier DAG Contract\n\n- **Slug:** `${manifest.slug}`\n- **Profile:** `${manifest.profile}`\n- **Deploy Target:** `${target}`\n- **Money Gate:** `money_gated = ${manifest.money_gated}`\n\n## 5-Tier Strict One-Way DAG\n\n| Tier | Folder | Allowed Dependencies |\n|---|---|---|\n| 0 | `contracts/` | None |\n| 1 | `generated/` | `contracts/` |\n| 2 | `domain/` | `contracts/`, `generated/` |\n| 3 | `data/` | `contracts/`, `generated/`, `domain/` |\n| 4 | `surfaces/` | `contracts/`, `generated/`, `domain/`, `data/` |\n| 5 | `app/` | Composition root (nothing imports `app/`) |\n"
+}
+
+pub fn render_bandage_toml(manifest: SpineManifest) -> str {
+    let ident = slug_to_ident(manifest.slug)
+    "# Bandage complexity & API guard for ${manifest.slug}\npublic_packages = [\n  \"${ident}\",\n]\n"
+}
+
+pub fn render_clot_json(manifest: SpineManifest) -> str {
+    let _ = manifest.slug
+    "{\n  \"version\": 1,\n  \"max_file_lines\": 600,\n  \"defaults\": true,\n  \"anti_cheat\": true,\n  \"hygiene\": true,\n  \"entropy_secrets\": true,\n  \"protected_paths\": [\".github/workflows/\"],\n  \"commit_conventional\": true,\n  \"required_trailers\": [\"Task:\", \"Why:\", \"Verified:\", \"Unchecked:\"],\n  \"steps\": [\n    { \"id\": \"blood-check\", \"cmd\": \"blood check\", \"timeout_s\": 180 },\n    { \"id\": \"blood-test\", \"cmd\": \"blood test\", \"timeout_s\": 300 },\n    { \"id\": \"bandage\", \"cmd\": \"bandage . && bandage complexity .\", \"timeout_s\": 120 },\n    { \"id\": \"clot-check\", \"cmd\": \"clot check . --strict && clot secrets .\", \"timeout_s\": 60 }\n  ],\n  \"land_branch\": \"main\"\n}\n"
+}
+
+pub fn render_gitignore(manifest: SpineManifest) -> str {
+    ".blood/\nbuild/\ndist/\n*.db\n*.db-wal\n*.db-shm\n.${manifest.slug}-storage/\n"
+}
+
+pub fn render_readme(manifest: SpineManifest) -> str {
+    let target = default_deploy_target_for_profile(manifest.profile)
+    "# ${manifest.name}\n\nScaffolded with `spine` CLI v${SPINE_CLI_VERSION} (profile: `${manifest.profile}`, deploy target: `${target}`, layout: 5-Tier Strict One-Way DAG).\n\n## Quick Start\n\n```sh\nspine doctor --dir . --json\nspine check-dag --dir . --json\nspine verify --dir . --json\nspine dev --dir . --dry-run\nspine deploy --dir . --dry-run\n```\n"
+}
+
+priv fn push_file(mut files: Vec<ScaffoldFile>, path: str, content: str) {
+    files.push(ScaffoldFile { path: path.clone(), bytes: content.len(), content: content.clone() })
+}
+
+pub fn build_scaffold_files(manifest: SpineManifest) -> Vec<ScaffoldFile> {
+    let files: Vec<ScaffoldFile> = []
+    let spec = default_contract_spec(manifest)
+    push_file(mut files, "package.blood", render_package_blood(manifest))
+    push_file(mut files, "spine.toml", encode_manifest_toml(manifest))
+    push_file(mut files, "FEATURES.md", render_features_md(manifest))
+    push_file(mut files, "clot.json", render_clot_json(manifest))
+    push_file(mut files, "bandage.toml", render_bandage_toml(manifest))
+    push_file(mut files, "contracts/app.contract.json", encode_contract_spec_json(spec))
+    push_file(mut files, "contracts/mod.blood", render_contracts_blood(manifest))
+    match getzeny.contract.generate_all_unhashed(spec) {
+        .Ok(gen_files) => {
+            for gf in gen_files {
+                push_file(mut files, gf.path, gf.content)
+            }
+        }
+        .Err(_) => {
+            push_file(mut files, "AGENT-MAP.json", render_agent_map_json(manifest))
+        }
+    }
+    push_file(mut files, "domain/mod.blood", render_domain_blood(manifest))
+    push_file(mut files, "data/mod.blood", render_data_blood(manifest))
+    push_file(mut files, "surfaces/mod.blood", render_surfaces_blood(manifest))
+    push_file(mut files, "surfaces/ui.blood", render_ui_blood(manifest))
+    push_file(mut files, "app/main.blood", render_app_main_blood(manifest))
+    push_file(mut files, "tests/app_tests.blood", render_app_tests_blood(manifest))
+    if is_stateful_profile(manifest.profile) {
+        push_file(mut files, "domain/flows.blood", render_flows_blood(manifest))
+    }
+    if manifest.profile == "desktop" {
+        push_file(mut files, "surfaces/macos.blood", render_macos_blood(manifest))
+    }
+    if manifest.profile == "ai" {
+        push_file(mut files, "domain/ai.blood", render_ai_blood(manifest))
+    }
+    if manifest.profile == "media" {
+        push_file(mut files, "surfaces/media.blood", render_media_blood(manifest))
+    }
+    push_file(mut files, ".gitignore", render_gitignore(manifest))
+    push_file(mut files, "README.md", render_readme(manifest))
+    files
+}
+
+pub fn module_package_name(module: str) -> str {
+    if module == "ui" { return "getzeny.ui" }
+    if module == "flows" { return "getzeny.flows" }
+    if module == "auth" { return "getzeny.auth" }
+    if module == "pay" { return "getzeny.payments" }
+    if module == "macos" { return "getzeny.macos_shell" }
+    if module == "observe" { return "getzeny.otel" }
+    if module == "contract" { return "getzeny.contract" }
+    if module == "guard" { return "getzeny.guard" }
+    if module == "ai" { return "openvein" }
+    if module == "media" { return "getzeny.media" }
+    ""
+}
+
+pub fn module_dep_line(module: str, git_tag: str) -> str {
+    if module == "ui" { return format_dep_line("getzeny.ui", "packages/ui", ".Fs, .Stdio", git_tag) }
+    if module == "flows" { return format_dep_line("getzeny.flows", "packages/flows", ".Fs, .Clock, .Random, .Stdio", git_tag) }
+    if module == "auth" { return format_dep_line("getzeny.auth", "packages/auth", ".Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler", git_tag) }
+    if module == "pay" { return format_dep_line("getzeny.payments", "packages/payments", ".Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler", git_tag) }
+    if module == "macos" { return format_dep_line("getzeny.macos_shell", "packages/macos-shell", ".Fs, .Env, .Stdio, .Process, .Clock", git_tag) }
+    if module == "observe" { return format_dep_line("getzeny.otel", "packages/otel", ".Fs, .Env, .Stdio, .Clock, .Net, .Random", git_tag) }
+    if module == "contract" { return format_dep_line("getzeny.contract", "packages/contract", "", git_tag) }
+    if module == "guard" { return format_dep_line("getzeny.guard", "packages/guard", "", git_tag) }
+    if module == "media" { return format_dep_line("getzeny.media", "packages/media", ".Fs, .Env, .Stdio, .Process, .Clock, .Random", git_tag) }
+    if module == "ai" { return "        // openvein slot: add Dep { name: \"openvein\", ... } when wiring commercial LLM router" }
+    ""
+}
+
+pub fn module_stub_file(manifest: SpineManifest, module: str) -> (str, str) {
+    let ident = slug_to_ident(manifest.slug)
+    if module == "ui" { return ("surfaces/ui.blood", render_ui_blood(manifest)) }
+    if module == "flows" { return ("domain/flows.blood", render_flows_blood(manifest)) }
+    if module == "macos" { return ("surfaces/macos.blood", render_macos_blood(manifest)) }
+    if module == "ai" { return ("domain/ai.blood", render_ai_blood(manifest)) }
+    if module == "media" { return ("surfaces/media.blood", render_media_blood(manifest)) }
+    if module == "auth" {
+        return ("data/auth.blood", "// Tier 3 (data): auth adapter composed on getzeny.auth.\nnamespace ${ident}.data\n\npub const AUTH_PROVIDER: str = \"getzeny.auth\"\npub const AUTH_MAGIC_LINK: bool = true\n")
+    }
+    if module == "pay" {
+        return ("data/payments.blood", "// Tier 3 (data): fail-closed payments adapter composed on getzeny.payments.\nnamespace ${ident}.data\n\npub const PAYMENT_PROVIDER: str = \"getzeny.payments\"\npub const PAYMENT_MODE: str = \"test\"\npub const MONEY_GATED: bool = true\n")
+    }
+    if module == "observe" {
+        return ("surfaces/observe.blood", "// Tier 4 (surfaces): telemetry & tracing composed on getzeny.otel.\nnamespace ${ident}.surfaces\n\npub const OTEL_PROVIDER: str = \"getzeny.otel\"\n")
+    }
+    if module == "contract" {
+        return ("contracts/app.contract.json", render_contract_json(manifest))
+    }
+    if module == "guard" {
+        return ("tests/dag_guard.blood", "namespace ${ident}\n\npub const DAG_GUARD_ENABLED: bool = true\n")
+    }
+    ("", "")
+}
+
+// Root grants an app OUTSIDE the spine workspace must approve for each spine
+// package's own dependencies; `blood pkg lock` refuses the app without them.
+// The "grant table matches package manifests" test keeps this in step.
+pub fn grant_owners() -> Vec<str> {
+    ["getzeny.web_core", "getzeny.flows", "getzeny.mcp_kit", "getzeny.otel", "getzeny.ui", "getzeny.storage", "getzeny.connectors", "getzeny.jobs"]
+}
+
+priv fn grant_line(via: str, caps: str) -> str {
+    "        Grant { via: [${via}], caps: [${caps}] }"
+}
+
+pub fn package_grant_lines(pkg: str) -> Vec<str> {
+    if pkg == "getzeny.web_core" {
+        return [
+            grant_line("\"getzeny.web_core\", \"bloodkit.http\"", ".Clock, .Fs, .Net, .Random, .Scheduler"),
+            grant_line("\"getzeny.web_core\", \"bloodkit.http\", \"tls\"", ".Fs"),
+            grant_line("\"getzeny.web_core\", \"bloodkit.http\", \"tls.io\"", ".Fs, .Net"),
+            grant_line("\"getzeny.web_core\", \"bloodkit.sqlite\"", ".Clock, .Fs, .Random, .Stdio"),
+        ]
+    }
+    if pkg == "getzeny.flows" { return [grant_line("\"getzeny.flows\", \"bloodflows.adapters\"", ".Clock, .Fs, .Random, .Stdio")] }
+    if pkg == "getzeny.mcp_kit" { return [grant_line("\"getzeny.mcp_kit\", \"bloodkit.mcp\"", ".Stdio")] }
+    if pkg == "getzeny.otel" {
+        return [
+            grant_line("\"getzeny.otel\", \"bloodkit.otel_sink\"", ".Clock, .Fs, .Random"),
+            grant_line("\"getzeny.otel\", \"bloodkit.otel_sink\", \"bloodkit.vault\"", ".Fs, .Random"),
+        ]
+    }
+    if pkg == "getzeny.ui" { return [grant_line("\"getzeny.ui\", \"bloodkit.visual\"", ".Fs")] }
+    if pkg == "getzeny.connectors" {
+        return [
+            grant_line("\"getzeny.connectors\", \"bloodkit.browser\"", ".Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio"),
+            grant_line("\"getzeny.connectors\", \"bloodkit.crawl\"", ".Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio"),
+            grant_line("\"getzeny.connectors\", \"bloodkit.crawl\", \"bloodkit.extract\"", ".Fs"),
+            grant_line("\"getzeny.connectors\", \"bloodkit.resilience\"", ".Clock, .Fs, .Random, .Stdio"),
+        ]
+    }
+    if pkg == "getzeny.jobs" { return [grant_line("\"getzeny.jobs\", \"bloodkit.queue\"", ".Clock, .Fs, .Random, .Stdio")] }
+    if pkg == "getzeny.storage" {
+        return [
+            grant_line("\"getzeny.storage\", \"bloodkit.extract\"", ".Fs"),
+            grant_line("\"getzeny.storage\", \"bloodkit.search\"", ".Clock, .Fs, .Random, .Stdio"),
+        ]
+    }
+    let none: Vec<str> = []
+    none
+}
+
+// Blood allows one grant per granted package (the last `via` entry), so a grant counts
+// as present when any grant already ends at the same package: `"leaf"]`.
+pub fn grant_key(line: str) -> str {
+    let start: u64 = try { line.find("via: [")? } catch { std.NotFound { .. } => return line.trim() }
+    let rest = line[(start + 6u64)..line.len()].clone()
+    let end: u64 = try { rest.find("]")? } catch { std.NotFound { .. } => return rest }
+    let via = rest[0u64..end].clone()
+    let parts = via.split(", ")
+    "${parts[parts.len() - 1u64].trim()}]"
+}
+
+// Adds every missing root grant for the git-sourced spine packages the app depends on.
+// Workspace-member deps need none (the workspace grants them), so those apps are left as-is.
+pub fn ensure_root_grants(pkg_text: str) -> str {
+    if !pkg_text.contains("source: .Git { url: \"${DEFAULT_SPINE_REPO}\"") {
+        return pkg_text.clone()
+    }
+    let block = ""
+    for owner in grant_owners() {
+        if !pkg_text.contains("name: \"${owner}\"") { continue }
+        for line in package_grant_lines(owner) {
+            let key = grant_key(line)
+            if pkg_text.contains(key) || block.contains(key) { continue }
+            block = "${block}${line}\n"
+        }
+    }
+    if block.is_empty() {
+        return pkg_text.clone()
+    }
+    let head = "    grants: [\n"
+    if pkg_text.contains(head) {
+        return pkg_text.replace(head, "${head}${block}")
+    }
+    let body = pkg_text.trim_end()
+    if !body.ends_with("}") {
+        return pkg_text.clone()
+    }
+    let open = body[0u64..(body.len() - 1u64)].clone()
+    "${open}${head}${block}    ]\n}\n"
+}
+
+priv fn caps_list_at(text: str, marker: str) -> (u64, u64) {
+    let at: u64 = try { text.find(marker)? } catch { std.NotFound { .. } => return (0u64, 0u64) }
+    let open = at + marker.len()
+    let rest = text[open..text.len()].clone()
+    let close: u64 = try { rest.find("]")? } catch { std.NotFound { .. } => return (0u64, 0u64) }
+    (open, open + close)
+}
+
+priv fn split_cap_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let tok = part.trim()
+        if !tok.is_empty() && !vec_contains_str(out.view_of(), tok) {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+priv fn append_extra_caps(src: [str], mut ordered: Vec<str>) {
+    for cap in src {
+        if !vec_contains_str(ordered.view_of(), cap) {
+            ordered.push(cap.clone())
+        }
+    }
+}
+
+// A package's own caps must cover every direct dep's caps; `spine add` widens them
+// in canonical order while preserving any extra capabilities (e.g. .Poll, .Dns).
+pub fn widen_package_caps(pkg_text: str, dep_line: str) -> str {
+    let (dep_open, dep_close) = caps_list_at(dep_line, "caps: [")
+    let (pkg_open, pkg_close) = caps_list_at(pkg_text, "\n    caps: [")
+    if dep_close == 0u64 || pkg_close == 0u64 {
+        return pkg_text.clone()
+    }
+    let want_caps = split_cap_tokens(dep_line[dep_open..dep_close].clone())
+    let have_raw = pkg_text[pkg_open..pkg_close].clone()
+    let have_caps = split_cap_tokens(have_raw)
+    let ordered: Vec<str> = []
+    for cap in [".Fs", ".Env", ".Stdio", ".Clock", ".Process", ".Net", ".Random", ".Scheduler"] {
+        if vec_contains_str(have_caps.view_of(), cap) || vec_contains_str(want_caps.view_of(), cap) {
+            ordered.push(cap.clone())
+        }
+    }
+    append_extra_caps(have_caps.view_of(), mut ordered)
+    append_extra_caps(want_caps.view_of(), mut ordered)
+    let joined = ""
+    for cap in ordered {
+        joined = if joined.is_empty() { cap.clone() } else { "${joined}, ${cap}" }
+    }
+    if joined == have_raw.trim() {
+        return pkg_text.clone()
+    }
+    let head = pkg_text[0u64..pkg_open].clone()
+    let tail = pkg_text[pkg_close..pkg_text.len()].clone()
+    "${head}${joined}${tail}"
+}
+
+// The shared server core every non-site profile ships with (see push_tool_core_deps).
+pub fn core_dep_names() -> Vec<str> {
+    ["bsqlite", "getzeny.web_core", "getzeny.flows", "getzeny.mcp_kit", "getzeny.otel"]
+}
+
+pub fn core_dep_line(name: str, git_tag: str) -> str {
+    if name == "bsqlite" { return "        Dep { name: \"bsqlite\", source: .Blood, caps: [.Clock, .Fs, .Stdio] }" }
+    if name == "getzeny.web_core" { return format_dep_line(name, "packages/web-core", ".Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler", git_tag) }
+    if name == "getzeny.flows" { return format_dep_line(name, "packages/flows", ".Fs, .Clock, .Random, .Stdio", git_tag) }
+    if name == "getzeny.mcp_kit" { return format_dep_line(name, "packages/mcp-kit", ".Fs, .Env, .Stdio, .Clock", git_tag) }
+    if name == "getzeny.otel" { return format_dep_line(name, "packages/otel", ".Fs, .Env, .Stdio, .Clock, .Net, .Random", git_tag) }
+    ""
+}
+
+// A git-pinned app that gains a server module also needs the shared core as direct deps,
+// so root grants stay on the short, known paths in package_grant_lines.
+pub fn module_needs_core(module: str, git_tag: str) -> bool {
+    !git_tag.trim().is_empty() && module != "ui" && module != "contract" && module != "guard" && module != "ai"
+}
+
+// Spine packages a module pulls in that must also be direct deps of a git-pinned app
+// (payments reaches connectors; granting it directly keeps grant paths short).
+pub fn module_peer_deps(module: str) -> Vec<str> {
+    if module == "pay" { return ["getzeny.connectors"] }
+    let none: Vec<str> = []
+    none
+}
+
+pub fn peer_dep_line(name: str, git_tag: str) -> str {
+    if name == "getzeny.connectors" { return format_dep_line(name, "packages/connectors", ".Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler", git_tag) }
+    ""
+}

@@ -1,0 +1,292 @@
+/// Pluggable support intake backend so Spine apps default to zero-external-dep `.LocalSqlite`
+/// and optionally opt into `.Webhook` or `.FreewillMcp` protocol adapters without hardcoding `freewill`.
+namespace getzeny.support
+
+/// Supported ticket intake backends.
+@derive(Copy, Eq, Show)
+pub enum SupportBackendKind {
+    LocalSqlite,
+    Webhook,
+    FreewillMcp,
+}
+
+/// Pluggable support backend configuration. Defaults to `.LocalSqlite`.
+@derive(Eq, Show)
+pub struct SupportBackendConfig {
+    pub kind: SupportBackendKind = .LocalSqlite
+    pub webhook_url: str = ""
+    pub freewill_mcp_url: str = ""
+    pub auth_token_env: str = ""
+    pub dry_run: bool = true
+}
+
+/// Structured dispatch receipt returned by `dispatch_support_ticket`.
+@derive(std.Json, Eq, Show)
+pub struct SupportDispatchReceipt {
+    pub ok: bool
+    pub backend: str
+    pub ticket_id: str
+    pub money_gated: bool
+    pub auto_heal_allowed: bool
+    pub dry_run: bool
+    pub target: str
+    pub payload_json: str = ""
+    pub error: str = ""
+}
+
+/// Returns the canonical slug for a `SupportBackendKind`.
+pub fn support_backend_kind_name(kind: SupportBackendKind) -> str {
+    match kind {
+        .LocalSqlite => "local_sqlite"
+        .Webhook => "webhook"
+        .FreewillMcp => "freewill_mcp"
+    }
+}
+
+/// Default self-contained SQLite backend (zero external dependency required).
+pub fn default_local_sqlite_backend() -> SupportBackendConfig {
+    SupportBackendConfig {
+        kind: .LocalSqlite,
+        dry_run: false,
+    }
+}
+
+/// Opt-in webhook protocol backend (defaults `dry_run: true`).
+pub fn opt_in_webhook_backend(webhook_url: str, auth_token_env: str, dry_run: bool) -> SupportBackendConfig {
+    SupportBackendConfig {
+        kind: .Webhook,
+        webhook_url: webhook_url.clone(),
+        auth_token_env: auth_token_env.trim(),
+        dry_run: dry_run,
+    }
+}
+
+/// Opt-in `freewill` MCP protocol backend (defaults `dry_run: true`, zero package coupling).
+pub fn opt_in_freewill_mcp_backend(mcp_url: str, auth_token_env: str, dry_run: bool) -> SupportBackendConfig {
+    SupportBackendConfig {
+        kind: .FreewillMcp,
+        freewill_mcp_url: mcp_url.clone(),
+        auth_token_env: auth_token_env.trim(),
+        dry_run: dry_run,
+    }
+}
+
+/// Validates a `SupportBackendConfig` fail-closed.
+pub fn validate_support_backend_config(cfg: SupportBackendConfig) -> Result<(), str> {
+    if !cfg.auth_token_env.trim().is_empty() && !getzeny.otel.is_safe_env_var_name(cfg.auth_token_env) {
+        return .Err("auth_token_env must be empty or an uppercase env var name (never a raw secret)")
+    }
+    match cfg.kind {
+        .LocalSqlite => .Ok(())
+        .Webhook => {
+            if !getzeny.otel.is_safe_https_endpoint(cfg.webhook_url) {
+                return .Err("webhook backend requires a valid https:// webhook_url")
+            }
+            .Ok(())
+        }
+        .FreewillMcp => {
+            if !getzeny.otel.is_safe_https_endpoint(cfg.freewill_mcp_url) {
+                return .Err("freewill_mcp backend requires a valid https:// freewill_mcp_url")
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Initializes the local `support_tickets` SQLite table for `.LocalSqlite` intake.
+pub fn init_support_tickets_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS support_tickets (
+            project_id TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            category TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            money_gated INTEGER NOT NULL DEFAULT 0,
+            created_ms INTEGER NOT NULL,
+            PRIMARY KEY (project_id, ticket_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_support_tickets_created
+            ON support_tickets(project_id, created_ms DESC);
+    """
+    let _ = db.exec(ddl)?
+}
+
+/// Stores a validated, secret/PII-redacted `SupportTicket` directly in local SQLite.
+pub fn store_ticket_local_sqlite(
+    mut db: bsqlite.Database,
+    t: SupportTicket,
+) -> Result<SupportDispatchReceipt, str> needs { std.sys.Fs } {
+    if (try validate_ticket(t)) is .Err(e) {
+        return .Err("invalid ticket: ${e}")
+    }
+    if (try init_support_tickets_schema(mut db)) is .Err(_) {
+        return .Err("failed initializing support_tickets table")
+    }
+    let clean_summary = getzeny.otel.redact_sensitive(t.summary)
+    let money_gated = is_money_gated_category(t.category)
+    let mg_int = if money_gated { 1i64 } else { 0i64 }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(t.project_id),
+        bloodkit.sqlite.sql_text(t.id),
+        bloodkit.sqlite.sql_text(t.category),
+        bloodkit.sqlite.sql_text(t.severity),
+        bloodkit.sqlite.sql_text(clean_summary),
+        bloodkit.sqlite.sql_int(mg_int),
+        bloodkit.sqlite.sql_int(t.created_ms.to_i64()),
+    ]
+    let sql = "INSERT OR IGNORE INTO support_tickets (project_id, ticket_id, category, severity, summary, money_gated, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    match try db.exec_params(sql, params) {
+        .Ok(changed) => {
+            if changed == 0i64 {
+                return .Err("duplicate support ticket_id already exists: ${t.id}")
+            }
+        }
+        .Err(_) => return .Err("failed writing ticket to local sqlite")
+    }
+    .Ok(SupportDispatchReceipt {
+        ok: true,
+        backend: "local_sqlite",
+        ticket_id: t.id.clone(),
+        money_gated: money_gated,
+        auto_heal_allowed: !money_gated,
+        dry_run: false,
+        target: "sqlite://support_tickets",
+    })
+}
+
+/// Lists persisted local support tickets for a project ordered newest-first.
+pub fn list_local_tickets(
+    mut db: bsqlite.Database,
+    project_id: str,
+    limit: i64,
+) -> Vec<SupportTicket> needs { std.sys.Fs } {
+    let lim = if limit <= 0i64 { 20i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(project_id.trim()),
+        bloodkit.sqlite.sql_int(lim),
+    ]
+    let sql = "SELECT ticket_id, project_id, category, severity, summary, created_ms FROM support_tickets WHERE project_id = ? ORDER BY created_ms DESC LIMIT ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        let out = Vec.with_capacity<SupportTicket>(rs.rows.len())
+        for row in rs.rows {
+            let ts = bloodkit.sqlite.row_i64(row, 5u64)
+            out.push(SupportTicket {
+                id: bloodkit.sqlite.row_str(row, 0u64),
+                project_id: bloodkit.sqlite.row_str(row, 1u64),
+                category: bloodkit.sqlite.row_str(row, 2u64),
+                severity: bloodkit.sqlite.row_str(row, 3u64),
+                summary: bloodkit.sqlite.row_str(row, 4u64),
+                created_ms: if ts < 0i64 { 0u64 } else { ts.to_u64() },
+            })
+        }
+        return out
+    }
+    []
+}
+
+priv fn ticket_to_webhook_json(t: SupportTicket) -> str {
+    let money_gated = is_money_gated_category(t.category)
+    let out = std.bytes.Bytes.with_capacity(256u64 + t.summary.len())
+    out.push_str("{\"event\":\"support.ticket.created\",\"id\":\"")
+    getzeny.otel.push_json_escaped(mut out, getzeny.otel.redact_sensitive(t.id))
+    out.push_str("\",\"project_id\":\"")
+    getzeny.otel.push_json_escaped(mut out, getzeny.otel.redact_sensitive(t.project_id))
+    out.push_str("\",\"category\":\"")
+    getzeny.otel.push_json_escaped(mut out, t.category)
+    out.push_str("\",\"severity\":\"")
+    getzeny.otel.push_json_escaped(mut out, t.severity)
+    out.push_str("\",\"summary\":\"")
+    getzeny.otel.push_json_escaped(mut out, getzeny.otel.redact_sensitive(t.summary))
+    out.push_str("\",\"created_ms\":")
+    out.push_u64(t.created_ms)
+    out.push_str(",\"money_gated\":")
+    out.push_str(if money_gated { "true" } else { "false" })
+    out.push_byte(125u8)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{}" }
+}
+
+priv fn fail_dispatch(backend: str, t: SupportTicket, dry_run: bool, err: str) -> SupportDispatchReceipt {
+    let mg = is_money_gated_category(t.category)
+    SupportDispatchReceipt {
+        ok: false,
+        backend: backend.clone(),
+        ticket_id: t.id.clone(),
+        money_gated: mg,
+        auto_heal_allowed: !mg,
+        dry_run: dry_run,
+        target: "",
+        error: err.clone(),
+    }
+}
+
+/// Dispatches a `SupportTicket` through the configured pluggable backend.
+/// Defaults to `.LocalSqlite`; `.Webhook` and `.FreewillMcp` are opt-in protocol adapters.
+pub fn dispatch_support_ticket(
+    cfg: SupportBackendConfig,
+    mut db: bsqlite.Database,
+    t: SupportTicket,
+) -> SupportDispatchReceipt needs { std.sys.Fs } {
+    let bname = support_backend_kind_name(cfg.kind)
+    if validate_support_backend_config(cfg) is .Err(e) {
+        return fail_dispatch(bname, t, cfg.dry_run, e)
+    }
+    if (try validate_ticket(t)) is .Err(e) {
+        return fail_dispatch(bname, t, cfg.dry_run, "invalid ticket: ${e}")
+    }
+    let money_gated = is_money_gated_category(t.category)
+    match cfg.kind {
+        .LocalSqlite => {
+            if cfg.dry_run {
+                return SupportDispatchReceipt {
+                    ok: true,
+                    backend: bname,
+                    ticket_id: t.id.clone(),
+                    money_gated: money_gated,
+                    auto_heal_allowed: !money_gated,
+                    dry_run: true,
+                    target: "sqlite://support_tickets",
+                    payload_json: ticket_to_webhook_json(t),
+                }
+            }
+            match store_ticket_local_sqlite(mut db, t) {
+                .Ok(r) => r
+                .Err(e) => fail_dispatch(bname, t, false, e)
+            }
+        }
+        .Webhook => {
+            if !cfg.dry_run {
+                return fail_dispatch(bname, t, false, "webhook live HTTP transport is not wired; use dry_run: true or .LocalSqlite")
+            }
+            SupportDispatchReceipt {
+                ok: true,
+                backend: bname,
+                ticket_id: t.id.clone(),
+                money_gated: money_gated,
+                auto_heal_allowed: !money_gated,
+                dry_run: true,
+                target: cfg.webhook_url.clone(),
+                payload_json: ticket_to_webhook_json(t),
+            }
+        }
+        .FreewillMcp => {
+            if !cfg.dry_run {
+                return fail_dispatch(bname, t, false, "freewill_mcp live HTTP transport is not wired; use dry_run: true or .LocalSqlite")
+            }
+            match try ticket_to_freewill_mcp_json(t) {
+                .Ok(payload) => SupportDispatchReceipt {
+                    ok: true,
+                    backend: bname,
+                    ticket_id: t.id.clone(),
+                    money_gated: money_gated,
+                    auto_heal_allowed: !money_gated,
+                    dry_run: true,
+                    target: cfg.freewill_mcp_url.clone(),
+                    payload_json: payload,
+                }
+                .Err(e) => fail_dispatch(bname, t, true, "mcp encode error: ${e}")
+            }
+        }
+    }
+}

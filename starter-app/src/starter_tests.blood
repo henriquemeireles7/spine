@@ -1,0 +1,469 @@
+namespace starter_app
+
+priv fn handle_request(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let obs = new_starter_observability()
+    let (resp, _log) = handle_request_observed(mut db, mut obs, cfg, req)
+    resp
+}
+
+priv fn make_req(method: str, path: str, query: str, body: str) -> getzeny.web_core.HttpRequest {
+    getzeny.web_core.HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        body: body.clone(),
+    }
+}
+
+/// Signs a short-lived member session so tests reach member routes the way a signed-in user does.
+priv fn member_token(cfg: StarterConfig) -> str needs { std.sys.Clock } {
+    match getzeny.web_core.sign_session_token(cfg.signing_secret, "usr_test_member", cfg.project_id, now_epoch_s() + 3600i64) {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+}
+
+priv fn make_member_req(cfg: StarterConfig, method: str, path: str, query: str, body: str) -> getzeny.web_core.HttpRequest needs { std.sys.Clock } {
+    getzeny.web_core.HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        body: body.clone(),
+        auth_header: "Bearer ${member_token(cfg)}",
+    }
+}
+
+priv fn recv_all_wire(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        if n == 0u64 { break }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn extract_json_str_field(json: str, key: str) -> str {
+    let fields = parse_body_fields(json)
+    field_str(fields, key, "")
+}
+
+test "starter dashboard healthz and readyz render cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-dash")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "starter.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.storage_dir = std.path.join(root, "blobs")
+        cfg.started_ms = getzeny.web_core.now_ms() - 50i64
+
+        let dash = handle_request(mut db, cfg, make_req("GET", "/", "", ""))
+        assert dash.status == 200u16
+        assert dash.content_type.contains("text/html")
+        assert dash.body.contains(APP_DISPLAY_NAME)
+        // The theme CSS is a separate, hash-versioned file cached for a year, not inline bytes.
+        assert !dash.body.contains("--gz-bg:")
+        let (_, ver) = dashboard_css(cfg)
+        assert dash.body.contains("<link rel=\"stylesheet\" href=\"/assets/starter.css?v=${ver}\">")
+        let css = handle_request(mut db, cfg, make_req("GET", "/assets/starter.css", "v=${ver}", ""))
+        assert css.status == 200u16 && css.content_type.contains("text/css")
+        assert css.body.contains("--gz-bg:") && css.body.contains("--bui-bg:")
+        assert css.cache_control == "public, max-age=31536000, immutable"
+        let stale = handle_request(mut db, cfg, make_req("GET", "/assets/starter.css", "v=0000000000000000", ""))
+        assert stale.status == 200u16 && stale.body == css.body && stale.cache_control == "no-cache"
+        let primed = prime_static_pages(cfg.clone())
+        assert handle_request(mut db, primed, make_req("GET", "/", "", "")).body == dash.body
+        let primed_css = handle_request(mut db, primed, make_req("GET", "/assets/starter.css", "v=${ver}", ""))
+        assert primed_css.body == css.body && primed_css.cache_control == css.cache_control
+        assert dash.body.contains("data-gz-theme-toggle")
+        assert dash.body.contains("gz-kpi")
+        assert dash.body.contains("gz-help-drawer")
+        assert dash.body.contains("application/ld+json")
+        assert dash.body.contains("og:title")
+        assert dash.extra_headers.contains("traceparent: 00-")
+
+        let hz = handle_request(mut db, cfg, make_req("GET", "/healthz", "", ""))
+        assert hz.status == 200u16
+        assert hz.body.contains("\"ok\":true")
+        assert hz.body.contains("\"app\":\"${APP_SLUG}\"")
+
+        let rz = handle_request(mut db, cfg, make_req("GET", "/readyz", "", ""))
+        assert rz.status == 200u16
+        assert rz.body.contains("\"db_ok\":true")
+    }
+}
+
+test "starter auth magic-link notify outbox redeem and workspace rbac" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-auth")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "auth.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.storage_dir = std.path.join(root, "blobs")
+
+        // 0. By default the raw sign-in token never comes back over HTTP (only by email).
+        let hidden = handle_request(mut db, cfg, make_req("POST", "/api/auth/magic-link", "", "{\"email\":\"someone@example.com\"}"))
+        assert hidden.status == 201u16
+        assert !hidden.body.contains("raw_token")
+        let outbox = db.query("SELECT subject FROM notify_outbox WHERE to_email_norm = 'someone@example.com'")?
+        assert outbox.rows.len() == 1u64
+
+        // 1. Issue magic link (local dev echo on) + verify dry-run email outbox row
+        cfg.dev_echo_tokens = true
+        let ml = handle_request(mut db, cfg, make_req("POST", "/api/auth/magic-link", "", "{\"email\":\"founder@example.com\"}"))
+        assert ml.status == 201u16
+        assert ml.body.contains("\"notify_status\":\"dry_run_queued\"")
+        let raw_tok = extract_json_str_field(ml.body, "raw_token")
+        assert raw_tok.len() == 64u64
+
+        // 2. Redeem magic link -> session cookie & bearer token
+        let red = handle_request(mut db, cfg, make_req("POST", "/api/auth/redeem", "", "{\"token\":\"${raw_tok}\"}"))
+        assert red.status == 200u16
+        assert red.extra_headers.contains("Set-Cookie: gz_session=")
+        let sess_tok = extract_json_str_field(red.body, "session_token")
+        assert !sess_tok.is_empty()
+
+        // 3. Unauthenticated workspace creation rejected (401)
+        let unauth = handle_request(mut db, cfg, make_req("POST", "/api/workspaces", "", "{\"slug\":\"acme\",\"name\":\"Acme\"}"))
+        assert unauth.status == 401u16
+
+        // 4. Authenticated via session cookie succeeds (201)
+        let ws_req = getzeny.web_core.HttpRequest {
+            method: "POST",
+            path: "/api/workspaces",
+            query: "",
+            cookie_header: "gz_session=${sess_tok}",
+            body: "{\"slug\":\"acme-core\",\"name\":\"Acme Core\"}",
+        }
+        let ws_res = handle_request(mut db, cfg, ws_req)
+        assert ws_res.status == 201u16
+        let ws_id = extract_json_str_field(ws_res.body, "workspace_id")
+        assert ws_id.starts_with("ws_")
+
+        // 5. Authenticated via scoped API key also succeeds (201)
+        let issued_key = getzeny.auth.create_api_key(mut db, cfg.project_id, ws_id, "workspaces:write", now_epoch_s())
+        assert issued_key is .Ok(_)
+        if issued_key is .Ok(ak) {
+            let api_req = getzeny.web_core.HttpRequest {
+                method: "POST",
+                path: "/api/workspaces",
+                query: "",
+                auth_header: "Bearer ${ak.raw_key}",
+                body: "{\"slug\":\"acme-api\",\"name\":\"Acme API\"}",
+            }
+            let api_res = handle_request(mut db, cfg, api_req)
+            assert api_res.status == 201u16
+            assert api_res.body.contains("\"slug\":\"acme-api\"")
+        }
+    }
+}
+
+test "starter jobs enqueue stats and SSE progress frame" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+
+        let enq = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/jobs", "", "{\"kind\":\"video.render\",\"queue\":\"media\",\"payload_json\":\"{\\\"clip\\\":1}\"}"))
+        assert enq.status == 201u16
+        let job_id = extract_json_str_field(enq.body, "job_id")
+        assert job_id.starts_with("job_")
+
+        let stats = handle_request(mut db, cfg, make_member_req(cfg, "GET", "/api/jobs/stats", "queue=media", ""))
+        assert stats.status == 200u16
+        assert stats.body.contains("\"queued\":1")
+
+        let prog = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/jobs/progress", "", "{\"job_id\":\"${job_id}\",\"progress_pct\":65,\"progress_msg\":\"encoding\"}"))
+        assert prog.status == 200u16
+        assert prog.is_sse
+        assert prog.content_type.contains("text/event-stream")
+        assert prog.body.contains("event: job.progress\n")
+        assert prog.body.contains("\"progress_pct\":65")
+    }
+}
+
+test "starter storage put share open with range and checkout and support routes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-store")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "store.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.storage_dir = std.path.join(root, "blobs")
+
+        // Storage put -> share -> open (full + Range 206)
+        let put = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/storage/put", "", "{\"filename\":\"hello.txt\",\"content_type\":\"text/plain\",\"content\":\"0123456789\"}"))
+        assert put.status == 201u16
+        let oid = extract_json_str_field(put.body, "object_id")
+        assert oid.starts_with("obj_")
+
+        let sh = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/storage/share", "", "{\"object_id\":\"${oid}\",\"ttl_s\":600,\"max_downloads\":3}"))
+        assert sh.status == 201u16
+        let tok = extract_json_str_field(sh.body, "token")
+        assert tok.starts_with("sh1.")
+
+        let open_full = handle_request(mut db, cfg, make_req("GET", "/api/storage/open", "t=${tok}", ""))
+        assert open_full.status == 200u16
+        assert open_full.body == "0123456789"
+
+        let range_req = getzeny.web_core.HttpRequest {
+            method: "GET",
+            path: "/api/storage/open",
+            query: "t=${tok}",
+            headers: [getzeny.web_core.HttpHeader { name: "range", value: "bytes=2-5" }],
+        }
+        let open_part = handle_request(mut db, cfg, range_req)
+        assert open_part.status == 206u16
+        assert open_part.body == "2345"
+
+        // Checkout: test mode allowed, live mode refused via MoneyGate
+        let ck_ok = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/checkout", "", "{\"customer_ref\":\"cust_1\",\"plan_code\":\"pro\",\"amount_cents\":2900}"))
+        assert ck_ok.status == 200u16
+        assert ck_ok.body.contains("\"mode\":\"test\"")
+        assert ck_ok.body.contains("\"money_gated\":true")
+        assert ck_ok.body.contains("\"dry_run\":true")
+        assert ck_ok.body.contains("\"session_id\":\"cs_test_")
+
+        let ck_live = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/checkout", "", "{\"mode\":\"live\",\"amount_cents\":2900}"))
+        assert ck_live.status == 403u16
+        assert ck_live.body.contains("MONEY_APPROVAL_REQUIRED")
+
+        // Support: validates, redacts secret-shaped input, emits OTel span
+        let secret_sample = "Bearer tok_demo_redaction_check_1234567890"
+        let sup = handle_request(mut db, cfg, make_req("POST", "/api/support", "", "{\"category\":\"bug\",\"severity\":\"high\",\"summary\":\"Crash with ${secret_sample}\"}"))
+        assert sup.status == 201u16
+        assert sup.body.contains("freewill.support.ingest")
+        assert sup.body.contains("freewill.otel.v1")
+        assert !sup.body.contains("tok_demo_redaction_check_1234567890")
+    }
+}
+
+test "live loopback HTTP server on port 0 serves healthz readyz and dashboard" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-http")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "live.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.storage_dir = std.path.join(root, "blobs")
+        cfg.started_ms = getzeny.web_core.now_ms()
+
+        let bound = getzeny.web_core.bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: getzeny.web_core.parse_ipv4("127.0.0.1"), port: port }
+
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        std.sys.Net.send(c1, std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c1)?
+
+        let c2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        std.sys.Net.send(c2, std.bytes.of_str("GET /readyz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c2)?
+
+        let c3 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c3)
+        std.sys.Net.send(c3, std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c3)?
+
+        let run_cfg = getzeny.web_core.PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 2_000i64,
+            idle_max_ms: 1_000i64,
+            idle_cap: 16u64,
+            max_requests: 3u64,
+            security: getzeny.web_core.default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            getzeny.web_core.serve_polled_listener_db(listener, mut db, run_cfg, { mut hdb, req => handle_request(mut hdb, cfg, req) })
+        }
+        assert served == .Ok(3u64)
+
+        let r1 = recv_all_wire(c1)?
+        assert r1.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r1.contains("Content-Security-Policy:")
+        assert r1.contains("\"app\":\"${APP_SLUG}\"")
+
+        let r2 = recv_all_wire(c2)?
+        assert r2.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r2.contains("\"db_ok\":true")
+
+        let r3 = recv_all_wire(c3)?
+        assert r3.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r3.contains(APP_DISPLAY_NAME)
+    }
+}
+
+test "mcp stdio dispatch doctor bundle and bench commands" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("starter-mcp")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_starter_db(std.path.join(root, "mcp.db"))?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+        cfg.db_path = std.path.join(root, "mcp.db")
+        cfg.storage_dir = std.path.join(root, "blobs")
+
+        // Doctor verifies all 16 spine packages, DAG, contract zero-drift, and test mode lock
+        let doc = doctor_json(cfg)
+        assert doc.contains("\"ok\":true")
+        assert doc.contains("\"spine_package_count\":16")
+        assert doc.contains("\"dag_ok\":true")
+        assert doc.contains("\"contract_ok\":true")
+        assert doc.contains("\"contract_checked\":8")
+        assert doc.contains("\"mode\":\"test\"")
+        assert doc.contains("\"money_gated\":true")
+        assert doc.contains("\"live_money_blocked\":true")
+        assert doc.contains("getzeny.guard")
+        assert doc.contains("getzeny.observe")
+        assert doc.contains("getzeny.flows")
+        assert doc.contains("getzeny.macos_shell")
+
+        // MCP initialize & tools/list
+        let init_r = dispatch_starter_mcp_line(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert init_r is .Some(s) && s.contains("\"protocolVersion\":\"2024-11-05\"")
+        let list_r = dispatch_starter_mcp_line(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
+        assert list_r is .Some(s) && s.contains("starter.health") && s.contains("starter.enqueue_job") && s.contains("starter.create_checkout") && s.contains("starter.create_share") && s.contains("starter.flow_transition")
+
+        // MCP tools/call: health, enqueue_job, create_checkout, create_share, flow_transition
+        let h_r = dispatch_starter_mcp_line(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"starter.health\",\"arguments\":{}}}")
+        assert h_r is .Some(s) && s.contains("\"isError\":false") && s.contains("\"dag_ok\":true")
+
+        let j_r = dispatch_starter_mcp_line(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"starter.enqueue_job\",\"arguments\":{\"kind\":\"mcp.sync\"}}}")
+        assert j_r is .Some(s) && s.contains("\"isError\":false") && s.contains("mcp.sync")
+
+        let c_r = dispatch_starter_mcp_line(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"starter.create_checkout\",\"arguments\":{\"amount_cents\":1500}}}")
+        assert c_r is .Some(s) && s.contains("\"isError\":false") && s.contains("cs_test_")
+
+        let put = handle_request(mut db, cfg, make_member_req(cfg, "POST", "/api/storage/put", "", "{\"filename\":\"a.txt\",\"content_type\":\"text/plain\",\"content\":\"abc\"}"))
+        let oid = extract_json_str_field(put.body, "object_id")
+        let s_r = dispatch_starter_mcp_line(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"starter.create_share\",\"arguments\":{\"object_id\":\"${oid}\"}}}")
+        assert s_r is .Some(s) && s.contains("\"isError\":false") && s.contains("sh1.")
+
+        let f_r = dispatch_starter_mcp_line(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"starter.flow_transition\",\"arguments\":{\"instance_id\":\"mcp-flow-1\"}}}")
+        assert f_r is .Some(s) && s.contains("\"isError\":false") && s.contains("mcp-flow-1")
+
+        // Flagship macOS Bundle plan + install into temp dir
+        let (p_code, p_json) = run_bundle_command(cfg, .None, "/usr/local/bin/${APP_SLUG}")
+        assert p_code == 0u8 && p_json.contains("\"flagship_chrome\":true") && p_json.contains("\"bundle_id\":\"com.getzeny.${APP_SLUG}\"")
+        let (i_code, i_json) = run_bundle_command(cfg, .Some(std.path.join(root, "dist")), "/usr/local/bin/${APP_SLUG}")
+        assert i_code == 0u8 && i_json.contains("Launcher.swift") && i_json.contains("desktop-chrome.css")
+
+        // Micro-benchmark sanity across all 8 subsystems
+        let bench = run_bench_json(cfg, 20u64)
+        assert bench.contains("\"ok\":true")
+        assert bench.contains("\"iterations\":20")
+        assert bench.contains("\"guard_us_per_op\":")
+        assert bench.contains("\"contract_us_per_op\":")
+        assert bench.contains("\"observe_us_per_op\":")
+    }
+}
+
+test "attack: starter POST routes block cross-origin CSRF and serve refuses non-loopback default signing secret" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_starter_config()
+
+        let evil_origin = getzeny.web_core.HttpRequest {
+            method: "POST",
+            path: "/api/jobs",
+            query: "",
+            host: "127.0.0.1:8080",
+            origin: "https://evil.example",
+            cookie_header: "gz_session=${member_token(cfg)}",
+            body: "{\"kind\":\"pwn\"}",
+        }
+        assert handle_request(mut db, cfg, evil_origin).status == 403u16
+
+        let evil_ref = getzeny.web_core.HttpRequest {
+            method: "POST",
+            path: "/api/jobs",
+            query: "",
+            host: "127.0.0.1:8080",
+            cookie_header: "gz_session=${member_token(cfg)}",
+            headers: [getzeny.web_core.HttpHeader { name: "referer", value: "https://evil.example/form" }],
+            body: "{\"kind\":\"pwn\"}",
+        }
+        assert handle_request(mut db, cfg, evil_ref).status == 403u16
+
+        let pub_cfg = default_starter_config()
+        pub_cfg.host = "0.0.0.0"
+        assert resolve_serve_signing_secret(pub_cfg).is_err()
+
+        let local_sec = resolve_serve_signing_secret(cfg)
+        assert local_sec is .Ok(sec) && sec != DEFAULT_SIGNING_SECRET && sec.len() == 64u64
+    }
+}
+
+priv struct CrossPkgAsyncState {
+    reqs: u64 = 0u64
+    guards: u64 = 0u64
+    paths: Vec<str> = []
+}
+
+priv fn run_cross_pkg_guarded_server(
+    listener: std.os.Fd,
+    cfg: getzeny.web_core.PolledServerConfig,
+) -> (Result<u64, str>, u64, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let st = CrossPkgAsyncState {}
+    let res = getzeny.web_core.serve_polled_async_listener_guarded(
+        listener,
+        mut st,
+        cfg,
+        { mut s, move _pre => s.guards += 1u64; .None },
+        { mut s, move req, mut _ctx =>
+            s.reqs += 1u64
+            s.paths.push(req.path.clone())
+            let _e = std.sys.Env.var("PATH")
+            getzeny.web_core.HandlerOutcome.Reply(getzeny.web_core.json_response(200u16, "{\"ok\":true,\"path\":\"${req.path}\"}"))
+        },
+        { _s, move _evs, mut _ctx => let _e = std.sys.Env.var("HOME") },
+        { _s, move _stream => getzeny.web_core.sse_tick_done() },
+    )
+    (res, st.guards, st.reqs)
+}
+
+test "cl-a44d cross-package: serve_polled_async_listener_guarded and close_db work from downstream app" {
+    provide { std.sys.Host } {
+        let db = getzeny.web_core.open_memory_db()?
+        getzeny.web_core.close_db(move db)
+
+        let (listener, port) = getzeny.web_core.bind_tcp_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: getzeny.web_core.parse_ipv4("127.0.0.1"), port: port }
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        std.sys.Net.send(c1, std.bytes.of_str("GET /ping HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(c1)?
+
+        let cfg = getzeny.web_core.PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            max_requests: 1u64,
+            allowed_hosts: ["127.0.0.1", "localhost"],
+        }
+        let (served, guards, reqs) = provide { std.sys.Poll.Live } {
+            run_cross_pkg_guarded_server(listener, cfg)
+        }
+        assert served == .Ok(1u64)
+        assert guards == 1u64
+        assert reqs == 1u64
+        let resp = recv_all_wire(c1)?
+        assert resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.contains("\"path\":\"/ping\"")
+    }
+}

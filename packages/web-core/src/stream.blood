@@ -1,0 +1,179 @@
+namespace getzeny.web_core
+
+// Resumable, short-write-safe response output.
+// A response becomes one OutBuf: header bytes plus an in-memory body, optionally followed by a
+// file region streamed in FILE_CHUNK_BYTES slices. flush_step never blocks: it sends until the
+// socket would block and reports Pending, so a poll loop can resume on Writable.
+
+pub const FILE_CHUNK_BYTES: u64 = 65_536u64
+pub const WRITE_TIMEOUT_MS: i64 = 30_000i64
+
+@derive(Eq, Show, Copy)
+pub enum FlushState { Done, Pending, Failed }
+
+pub struct OutBuf {
+    pub buf: std.bytes.Bytes
+    pub sent: u64 = 0u64
+    pub file_path: str = ""
+    pub file_pos: u64 = 0u64
+    pub file_end: u64 = 0u64
+}
+
+pub fn out_for_response(res: HttpResponse, head_only: bool) -> OutBuf {
+    let no_body = head_only || res.status == 304u16
+    let mem_len = if no_body || !res.body_file.is_empty() { 0u64 } else { response_body_len(res) }
+    let buf = std.bytes.Bytes.with_capacity(mem_len + res.extra_headers.len() + 512u64)
+    push_http_headers(mut buf, res)
+    if no_body { return OutBuf { buf: buf } }
+    if !res.body_file.is_empty() {
+        return OutBuf {
+            buf: buf,
+            file_path: res.body_file.clone(),
+            file_pos: res.body_file_offset,
+            file_end: res.body_file_offset + res.body_file_len,
+        }
+    }
+    if !res.body_bytes.is_empty() { buf.push_bytes(res.body_bytes.view_of()) } else { buf.push_bytes(res.body) }
+    OutBuf { buf: buf }
+}
+
+priv fn build_unsent_tail(hdr: [u8], body: [u8], wrote: u64) -> std.bytes.Bytes {
+    let total = hdr.len() + body.len()
+    let rem = if wrote < total { total - wrote } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(rem)
+    if wrote < hdr.len() {
+        out.push_bytes(hdr[wrote..hdr.len()])
+        if !body.is_empty() { out.push_bytes(body) }
+    } else if wrote < total {
+        out.push_bytes(body[(wrote - hdr.len())..body.len()])
+    }
+    out
+}
+
+/// Zero-copy vectored write fast path: sends headers + body in one `writev` syscall.
+/// Returns `.Ok(.None)` when completely sent, `.Ok(.Some(unsent))` on partial/WouldBlock, `.Err(())` on error.
+priv fn try_send_vectored_slices(fd: std.os.Fd, hdr: [u8], body: [u8]) -> Result<Option<std.bytes.Bytes>, ()> needs { std.sys.Net } {
+    let total = hdr.len() + body.len()
+    try {
+        let wrote = std.sys.Net.send_vectored2(fd, hdr, body)?
+        if wrote >= total { .Ok(.None) } else { .Ok(.Some(build_unsent_tail(hdr, body, wrote))) }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Ok(.Some(build_unsent_tail(hdr, body, 0u64))) } else { .Err(()) }
+    }
+}
+
+pub fn out_remaining(ob: OutBuf) -> u64 {
+    (ob.buf.len() - ob.sent) + (ob.file_end - ob.file_pos)
+}
+
+priv fn flush_mem(fd: std.os.Fd, mut ob: OutBuf) -> FlushState needs { std.sys.Net } {
+    while ob.sent < ob.buf.len() {
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(fd, ob.buf, ob.sent)?) } catch { e => .Err(e) }
+        match step {
+            .Ok(0u64) => return .Failed
+            .Ok(n) => ob.sent += n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock { return .Pending }
+                return .Failed
+            }
+        }
+    }
+    .Done
+}
+
+priv fn refill_from_file(mut ob: OutBuf) -> bool needs { std.sys.Fs } {
+    let want = std.num.min(FILE_CHUNK_BYTES, ob.file_end - ob.file_pos)
+    ob.buf.clear()
+    ob.sent = 0u64
+    let got = try {
+        let f = std.sys.Fs.open(ob.file_path, std.sys.OpenHow.Read)?
+        let n: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Fs.read_at(f, ob.file_pos, want, mut ob.buf)?) } catch { e => .Err(e) }
+        std.sys.Fs.close(move f)?
+        n?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if got == 0u64 || ob.buf.len() == 0u64 { return false }
+    ob.file_pos += got
+    true
+}
+
+/// Send as much of `ob` as the socket accepts right now. Never blocks on a non-blocking fd.
+pub fn flush_step(fd: std.os.Fd, mut ob: OutBuf) -> FlushState needs { std.sys.Net, std.sys.Fs } {
+    loop {
+        let st = flush_mem(fd, mut ob)
+        if !(st is .Done) { return st }
+        if ob.file_pos >= ob.file_end { return .Done }
+        if !refill_from_file(mut ob) { return .Failed }
+    }
+}
+
+/// Blocking drain with backoff: used by the one-shot servers and when a poll loop shuts down.
+pub fn flush_until(fd: std.os.Fd, mut ob: OutBuf, deadline_ms: i64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let spins: u64 = 0u64
+    loop {
+        match flush_step(fd, mut ob) {
+            .Done => return true
+            .Failed => return false
+            .Pending => {
+                if now_ms() >= deadline_ms { return false }
+                let wait_ns = if spins < 8u64 { 50_000i64 } else if spins < 24u64 { 200_000i64 } else { 1_000_000i64 }
+                spins += 1u64
+                std.time.sleep(std.time.Duration { ns: wait_ns })
+            }
+        }
+    }
+}
+
+/// Send every byte of `data` or fail: the short-write-safe primitive for small frames.
+pub fn send_all(fd: std.os.Fd, data: str, deadline_ms: i64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let ob = OutBuf { buf: std.bytes.Bytes.from_vec(std.bytes.of_str(data)) }
+    flush_until(fd, mut ob, deadline_ms)
+}
+
+/// Serve a file from disk without loading it into memory. Honors a single `Range: bytes=` spec.
+pub fn file_response(path: str, content_type: str, range_header: str) -> HttpResponse needs { std.sys.Fs } {
+    let total: Option<u64> = try {
+        let f = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        let n: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Fs.size(f)?) } catch { e => .Err(e) }
+        std.sys.Fs.close(move f)?
+        .Some(n?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let size = match total {
+        .Some(n) => n
+        .None => return error_response(404u16, "Not found")
+    }
+    let cleaned = clean_header_value(content_type)
+    let ct = if cleaned.is_empty() { "application/octet-stream" } else { cleaned }
+    if range_header.trim().is_empty() || size == 0u64 {
+        return file_region(200u16, ct, "Accept-Ranges: bytes\r\n", path, 0u64, size)
+    }
+    match parse_range_header(range_header, size) {
+        .Some(br) => {
+            let hdrs = "Accept-Ranges: bytes\r\nContent-Range: bytes ${br.start}-${br.end}/${size}\r\n"
+            file_region(206u16, ct, hdrs, path, br.start, br.end + 1u64 - br.start)
+        }
+        .None => HttpResponse {
+            status: 416u16,
+            status_text: status_reason(416u16),
+            content_type: "text/plain; charset=utf-8",
+            extra_headers: "Accept-Ranges: bytes\r\nContent-Range: bytes */${size}\r\n",
+            cache_control: "no-store",
+        }
+    }
+}
+
+priv fn file_region(status: u16, ct: str, hdrs: str, path: str, offset: u64, len: u64) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        status_text: status_reason(status),
+        content_type: ct.clone(),
+        extra_headers: hdrs.clone(),
+        cache_control: "no-cache",
+        body_file: path.clone(),
+        body_file_offset: offset,
+        body_file_len: len,
+    }
+}

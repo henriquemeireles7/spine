@@ -1,0 +1,272 @@
+namespace getzeny.macos_shell
+
+@derive(std.Json, Eq, Show)
+pub enum TestEvent {
+    Key(KeyStroke),
+    Click(f64, f64),
+    Resize(f64, f64),
+    Scroll(f64),
+    FrameWork(u64),
+    AdvanceMs(u64),
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HitRect {
+    pub id: str
+    pub rect: Rect
+    pub z_index: i32
+    pub focus_id: str
+    pub action: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TestAppContext {
+    pub now_ns: u64
+    pub viewport: Viewport
+    pub frame_monitor: FrameBudgetMonitor
+    pub focus_tree: FocusTree
+    pub keymap: Keymap
+    pub list_state: ListState
+    pub hit_rects: Vec<HitRect>
+    pub pending_events: Vec<TestEvent>
+    pub event_log: Vec<str>
+    pub actions_fired: Vec<str>
+    pub frame_count: u64
+}
+
+priv fn sanitize_viewport(vp: Viewport) -> Viewport {
+    let w = if std.f64.is_finite(vp.width) && vp.width > 0.0 { vp.width } else { 1280.0 }
+    let h = if std.f64.is_finite(vp.height) && vp.height > 0.0 { vp.height } else { 800.0 }
+    let s = if std.f64.is_finite(vp.scale_factor) && vp.scale_factor > 0.0 { vp.scale_factor } else { 2.0 }
+    Viewport { width: w, height: h, scale_factor: s }
+}
+
+/// Creates a deterministic headless UI test context with virtual clock and runtime primitives.
+pub fn new_test_app_context(viewport: Viewport, rate: RefreshRate) -> TestAppContext {
+    let safe_vp = sanitize_viewport(viewport)
+    let list = ListState {
+        item_count: 0u64,
+        item_height_px: 32.0,
+        viewport_height_px: safe_vp.height,
+        scroll_offset_px: 0.0,
+        overscan_items: 4u64,
+        selected_index: .None,
+        anchor_index: .None,
+    }
+    TestAppContext {
+        now_ns: 0u64,
+        viewport: safe_vp,
+        frame_monitor: default_frame_budget_monitor(rate),
+        focus_tree: new_focus_tree(),
+        keymap: new_keymap(),
+        list_state: list,
+        hit_rects: [],
+        pending_events: [],
+        event_log: [],
+        actions_fired: [],
+        frame_count: 0u64,
+    }
+}
+
+/// Registers an interactive hit-test rectangle used by dispatch_click.
+pub fn register_hit_rect(mut ctx: TestAppContext, hit: HitRect) {
+    ctx.hit_rects.push(hit.clone())
+}
+
+/// Appends an event to the context's deterministic FIFO event queue.
+pub fn enqueue_event(mut ctx: TestAppContext, ev: TestEvent) {
+    ctx.pending_events.push(ev.clone())
+}
+
+/// Dispatches a key stroke through the keymap (with Tab/Shift+Tab focus fallback) and logs it.
+pub fn dispatch_key(mut ctx: TestAppContext, stroke: KeyStroke) -> KeyDispatchResult {
+    let contexts = active_contexts(ctx.focus_tree)
+    let res = dispatch_key_event(mut ctx.keymap, stroke.clone(), contexts.view_of())
+    let label = format_key_stroke(stroke)
+    match res {
+        .Matched(act) => {
+            ctx.actions_fired.push(act.clone())
+            ctx.event_log.push("key:${label}->${act}")
+            .Matched(act)
+        }
+        .PendingChord(prefix) => {
+            ctx.event_log.push("key:${label}->chord:${prefix}")
+            .PendingChord(prefix)
+        }
+        .Unhandled => {
+            if stroke.key == "tab" && (stroke.mods == MOD_NONE || stroke.mods == MOD_SHIFT) {
+                let dir = if stroke.mods == MOD_SHIFT { FocusDirection.Prev } else { FocusDirection.Next }
+                let next_focus = advance_focus(mut ctx.focus_tree, dir)
+                let target = next_focus ?? "none"
+                ctx.event_log.push("key:${label}->focus:${target}")
+            } else {
+                ctx.event_log.push("key:${label}->unhandled")
+            }
+            .Unhandled
+        }
+    }
+}
+
+priv fn point_in_rect(x: f64, y: f64, r: Rect) -> bool {
+    if !std.f64.is_finite(r.x) || !std.f64.is_finite(r.y) || !std.f64.is_finite(r.width) || !std.f64.is_finite(r.height) {
+        return false
+    }
+    if r.width < 0.0 || r.height < 0.0 { return false }
+    x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height
+}
+
+/// Dispatches a pointer click to the highest z-index hit rectangle, updating focus and firing its action.
+pub fn dispatch_click(mut ctx: TestAppContext, x: f64, y: f64) -> Option<str> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        ctx.event_log.push("click:invalid")
+        return .None
+    }
+    let found_idx: Option<u64> = .None
+    let best_z: i32 = -2147483647i32
+    let i: u64 = 0u64
+    while i < ctx.hit_rects.len() {
+        let h = ctx.hit_rects[i]
+        if point_in_rect(x, y, h.rect) {
+            let take = match found_idx {
+                .None => true
+                .Some(_) => h.z_index >= best_z
+            }
+            if take {
+                best_z = h.z_index
+                found_idx = .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    match found_idx {
+        .Some(idx) => {
+            let hit = ctx.hit_rects[idx]
+            let trap_active = !ctx.focus_tree.active_trap_group.is_empty()
+            if !hit.focus_id.is_empty() {
+                let focused = set_focus(mut ctx.focus_tree, hit.focus_id)
+                if trap_active && !focused {
+                    ctx.event_log.push("click:blocked_by_trap:${hit.id}")
+                    return .None
+                }
+            } else if trap_active {
+                ctx.event_log.push("click:blocked_by_trap:${hit.id}")
+                return .None
+            }
+            if !hit.action.is_empty() {
+                ctx.actions_fired.push(hit.action.clone())
+            }
+            ctx.event_log.push("click:${hit.id}")
+            .Some(hit.id.clone())
+        }
+        .None => {
+            ctx.event_log.push("click:miss")
+            .None
+        }
+    }
+}
+
+priv fn sat_mul_ms_to_ns(ms: u64) -> u64 {
+    let max_ms: u64 = 18_446_744_073_709u64
+    if ms >= max_ms { 18_446_744_073_709_551_615u64 } else { ms * 1_000_000u64 }
+}
+
+/// Steps one deterministic frame, recording telemetry and advancing virtual clock by vsync intervals.
+pub fn step_frame(mut ctx: TestAppContext, work_ns: u64) -> FrameSample {
+    let sample = record_frame(mut ctx.frame_monitor, ctx.now_ns, work_ns)
+    let advance_slots = sat_add_u64(1u64, sample.missed_vsyncs.to_u64())
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    let delta_ns = if sample.budget_ns > 0u64 && advance_slots > max_u64 / sample.budget_ns {
+        max_u64
+    } else {
+        advance_slots * sample.budget_ns
+    }
+    ctx.now_ns = sat_add_u64(ctx.now_ns, delta_ns)
+    ctx.frame_count = sat_add_u64(ctx.frame_count, 1u64)
+    ctx.event_log.push("frame:${sample.frame_index}:${work_ns}")
+    sample
+}
+
+priv fn apply_test_event(mut ctx: TestAppContext, ev: TestEvent) {
+    match ev {
+        .Key(k) => {
+            let _r = dispatch_key(mut ctx, k)
+        }
+        .Click(x, y) => {
+            let _h = dispatch_click(mut ctx, x, y)
+        }
+        .Resize(w, h) => {
+            if std.f64.is_finite(w) && std.f64.is_finite(h) && w > 0.0 && h > 0.0 {
+                ctx.viewport.width = w
+                ctx.viewport.height = h
+                set_viewport_height(mut ctx.list_state, h)
+                ctx.event_log.push("resize:${w.to_u64()}x${h.to_u64()}")
+            } else {
+                ctx.event_log.push("resize:invalid")
+            }
+        }
+        .Scroll(delta) => {
+            scroll_by(mut ctx.list_state, delta)
+            ctx.event_log.push("scroll:${ctx.list_state.scroll_offset_px.to_u64()}")
+        }
+        .FrameWork(work_ns) => {
+            let _s = step_frame(mut ctx, work_ns)
+        }
+        .AdvanceMs(ms) => {
+            ctx.now_ns = sat_add_u64(ctx.now_ns, sat_mul_ms_to_ns(ms))
+            ctx.event_log.push("advance_ms:${ms}")
+        }
+    }
+}
+
+/// Processes queued events deterministically until the queue empties or max_steps is reached.
+pub fn run_until_idle(mut ctx: TestAppContext, max_steps: u64) -> u64 {
+    let processed: u64 = 0u64
+    let cursor: u64 = 0u64
+    while processed < max_steps && cursor < ctx.pending_events.len() {
+        let ev = ctx.pending_events[cursor].clone()
+        cursor = cursor + 1u64
+        apply_test_event(mut ctx, ev)
+        processed = processed + 1u64
+    }
+    let remaining: Vec<TestEvent> = []
+    let i = cursor
+    while i < ctx.pending_events.len() {
+        remaining.push(ctx.pending_events[i].clone())
+        i = i + 1u64
+    }
+    ctx.pending_events = remaining
+    processed
+}
+
+priv fn join_str_vec(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push_str(sep) }
+        out.push_str(items[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders a canonical deterministic snapshot string for replay assertions.
+pub fn snapshot_summary(ctx: TestAppContext) -> str {
+    let focus_s = ctx.focus_tree.focused ?? "none"
+    let sel_s = match ctx.list_state.selected_index {
+        .Some(idx) => "${idx}"
+        .None => "none"
+    }
+    let acts = join_str_vec(ctx.actions_fired.view_of(), ",")
+    let logs = join_str_vec(ctx.event_log.view_of(), "|")
+    let vp_w = ctx.viewport.width.to_u64()
+    let vp_h = ctx.viewport.height.to_u64()
+    let scroll_u = ctx.list_state.scroll_offset_px.to_u64()
+    "now_ns=${ctx.now_ns}\nviewport=${vp_w}x${vp_h}\nframes=${ctx.frame_count}\ndropped=${ctx.frame_monitor.dropped_frames}\nfocused=${focus_s}\nlist_scroll=${scroll_u}\nlist_selected=${sel_s}\nactions=${acts}\nevents=${logs}"
+}
+
+/// Asserts that the current context snapshot matches the expected canonical snapshot string.
+pub fn assert_deterministic_snapshot(ctx: TestAppContext, expected: str) -> Result<(), str> {
+    let actual = snapshot_summary(ctx)
+    if actual == expected { return .Ok(()) }
+    .Err("snapshot mismatch:\nexpected:\n${expected}\nactual:\n${actual}")
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "getzeny.notify"
+    version: "0.2.0"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodflows.core", source: .Git { url: "https://github.com/henriquemeireles7/bloodflows.git", rev: "ded58ef98ce58a8ac43439b176836dcbabf2a67c", path: "packages/core" }, caps: [] }
+        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ab6fe7ee157f961d686f9fd1c026197676358bab", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "getzeny.connectors", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+        Dep { name: "getzeny.otel", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random] }
+        Dep { name: "getzeny.web_core", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler] }
+    ]
+}

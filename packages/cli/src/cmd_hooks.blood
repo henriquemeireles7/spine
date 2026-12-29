@@ -1,0 +1,744 @@
+namespace spine.cli
+
+// ---------------------------------------------------------------------------
+// Direct wiring of `gen`, `check-gen`, `check-dag`, `verify` to
+// `getzeny.contract` (8-target deterministic codegen + drift detection) and
+// `getzeny.guard` (strict 5-tier DAG verifier + Live wiring + anti-slop).
+// ---------------------------------------------------------------------------
+
+priv fn list_dir_files_quiet(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names
+}
+
+pub fn collect_blood_files_under(
+    base_dir: str,
+    rel_prefix: str,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 6u64 { return }
+    let full_dir = std.path.join(base_dir, rel_prefix)
+    let entries = list_dir_files_quiet(full_dir)
+    for name in entries {
+        if name.starts_with(".") || name == "build" || name == "dist" || name == "target" {
+            continue
+        }
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "${rel_prefix}/${name}" }
+        if name.ends_with(".blood") {
+            out.push(rel)
+        } else {
+            collect_blood_files_under(base_dir, rel, depth + 1u64, mut out)
+        }
+    }
+}
+
+priv fn discover_contract_files(contracts_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = list_dir_files_quiet(contracts_dir)
+    let out: Vec<str> = []
+    for name in entries {
+        if name.ends_with(".contract.json") {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn resolve_contract_file(dir: str, contract_opt: Option<str>) -> Result<(str, Vec<str>), getzeny.mcp_kit.CliError> needs { std.sys.Fs } {
+    let contracts_dir = std.path.join(dir, "contracts")
+    if contract_opt is .Some(c) {
+        if !getzeny.macos_shell.is_safe_fs_path(c) {
+            return .Err(make_cli_error(
+                "unsafe_contract_path",
+                "Contract path '${c}' contains traversal or invalid characters",
+                "Pass a clean --contract path under contracts/",
+            ))
+        }
+        let resolved = if !c.starts_with("/") {
+            let in_dir = std.path.join(dir, c)
+            if file_exists(in_dir) { in_dir } else { c.clone() }
+        } else {
+            c.clone()
+        }
+        if !file_exists(resolved) {
+            return .Err(make_cli_error(
+                "missing_contract_file",
+                "Contract file '${c}' does not exist",
+                "Pass an existing --contract PATH under contracts/",
+            ))
+        }
+        return .Ok((resolved.clone(), [resolved]))
+    }
+    if !file_exists(contracts_dir) {
+        return .Err(make_cli_error(
+            "missing_contracts_dir",
+            "No Tier 0 contracts/ directory found in '${dir}'",
+            "Create contracts/app.contract.json or run `spine add contract --dir ${dir}`",
+        ))
+    }
+    let found = discover_contract_files(contracts_dir)
+    if found.is_empty() {
+        return .Err(make_cli_error(
+            "no_contracts_found",
+            "No *.contract.json files found in '${contracts_dir}'",
+            "Create contracts/app.contract.json before running `spine gen` or `spine check-gen`",
+        ))
+    }
+    let preferred = std.path.join(contracts_dir, "app.contract.json")
+    let chosen = if file_exists(preferred) { preferred } else { std.path.join(contracts_dir, found[0u64]) }
+    .Ok((chosen, found))
+}
+
+priv fn load_validated_contract(
+    dir: str,
+    contract_opt: Option<str>,
+) -> Result<(getzeny.contract.ContractSpec, Vec<str>), getzeny.mcp_kit.CliError> needs { std.sys.Fs } {
+    let (contract_path, found) = resolve_contract_file(dir, contract_opt)?
+    let raw = read_text_quiet(contract_path)
+    if raw.is_empty() {
+        return .Err(make_cli_error(
+            "unreadable_contract_file",
+            "Contract file '${contract_path}' is empty or unreadable",
+            "Verify UTF-8 contents of '${contract_path}'",
+        ))
+    }
+    let spec = match parse_contract_spec_json(raw) {
+        .Ok(s) => s
+        .Err(reason) => return .Err(make_cli_error(
+            "invalid_contract_json",
+            "${contract_path}: ${reason}",
+            "Fix '${contract_path}' to match spine.contract.v1 schema and re-run `spine gen`",
+        ))
+    }
+    match getzeny.contract.validate_contract(spec) {
+        .Ok(()) => .Ok((spec, found))
+        .Err(errs) => {
+            let joined = std.json.encode(errs)
+            .Err(make_cli_error(
+                "invalid_contract_spec",
+                "Contract validation failed for '${contract_path}': ${joined}",
+                "Fix the contract violations and re-run `spine gen`",
+            ))
+        }
+    }
+}
+
+priv fn artifact_dest_path(dir: str, out_override: Option<str>, artifact_rel: str) -> str {
+    if out_override is .Some(o) {
+        if artifact_rel.starts_with("generated/") {
+            let tail = artifact_rel[10u64..artifact_rel.len()].clone()
+            return std.path.join(o, tail)
+        }
+        return std.path.join(o, artifact_rel)
+    }
+    std.path.join(dir, artifact_rel)
+}
+
+priv fn drift_kind_key(kind: getzeny.contract.DriftKind) -> str {
+    match kind {
+        .Missing => "missing"
+        .Stale => "stale"
+        .HandEdited => "hand_edited"
+        .Unexpected => "unexpected"
+        .InvalidContract => "invalid_contract"
+    }
+}
+
+priv fn emit_generated_artifacts(
+    dir: str,
+    out_override: Option<str>,
+    dry_run: bool,
+    gen_files: [getzeny.contract.GeneratedFile],
+    mut artifacts: Vec<GeneratedArtifactSummary>,
+    mut errors: Vec<getzeny.mcp_kit.CliError>,
+) needs { std.sys.Fs } {
+    for gf in gen_files {
+        artifacts.push(GeneratedArtifactSummary {
+            path: gf.path.clone(),
+            bytes: gf.content.len(),
+            fnv64_hex: gf.fnv64_hex.clone(),
+        })
+        if dry_run { continue }
+        let dest = artifact_dest_path(dir, out_override, gf.path)
+        if write_file_ensuring_parent(dest, gf.content) is .Err(we) {
+            errors.push(make_cli_error(
+                "generated_write_failed",
+                we,
+                "Check write permissions for '${dest}'",
+            ))
+        }
+    }
+}
+
+priv fn execute_contract_codegen(
+    dir: str,
+    contract_opt: Option<str>,
+    out_override: Option<str>,
+    dry_run: bool,
+    mut found: Vec<str>,
+    mut artifacts: Vec<GeneratedArtifactSummary>,
+    mut errors: Vec<getzeny.mcp_kit.CliError>,
+) needs { std.sys.Fs } {
+    let (spec, cfiles) = match load_validated_contract(dir, contract_opt) {
+        .Ok(pair) => pair
+        .Err(err) => {
+            errors.push(err)
+            return
+        }
+    }
+    for f in cfiles { found.push(f.clone()) }
+    match getzeny.contract.generate_all(spec) {
+        .Err(verrs) => errors.push(make_cli_error(
+            "contract_codegen_failed",
+            "getzeny.contract.generate_all rejected contract: ${std.json.encode(verrs)}",
+            "Fix invalid contract fields in contracts/app.contract.json",
+        ))
+        .Ok(gen_files) => emit_generated_artifacts(dir, out_override, dry_run, gen_files.view_of(), mut artifacts, mut errors)
+    }
+}
+
+pub fn run_gen_hook(dir: str, contract_opt: Option<str>, out_override: Option<str>, dry_run: bool) -> ContractHookReport needs { std.sys.Fs } {
+    let errors: Vec<getzeny.mcp_kit.CliError> = []
+    let contracts_dir = std.path.join(dir, "contracts")
+    let generated_dir = match out_override {
+        .Some(o) => o.clone()
+        .None => std.path.join(dir, "generated")
+    }
+    if !getzeny.macos_shell.is_safe_fs_path(dir) || !getzeny.macos_shell.is_safe_fs_path(generated_dir) {
+        errors.push(make_cli_error(
+            "unsafe_dir_path",
+            "Project or generated path contains path traversal or invalid characters",
+            "Pass clean --dir and --out paths without '..' segments",
+        ))
+        return ContractHookReport {
+            ok: false, dry_run: dry_run, command: "gen", hook: "getzeny.contract",
+            status: "blocked", dir: dir.clone(), contracts_dir: contracts_dir,
+            generated_dir: generated_dir, errors: errors,
+        }
+    }
+    if read_manifest_from_dir(dir) is .Err(err) {
+        errors.push(err)
+    }
+    let found: Vec<str> = []
+    let artifacts: Vec<GeneratedArtifactSummary> = []
+    if errors.is_empty() {
+        execute_contract_codegen(dir, contract_opt, out_override, dry_run, mut found, mut artifacts, mut errors)
+    }
+    let status = if !errors.is_empty() { "failed" } else if dry_run { "dry_run" } else { "generated" }
+    let note = if dry_run {
+        "Dry-run preview via getzeny.contract.generate_all (0 files written)"
+    } else {
+        "Generated all 8 contract artifacts deterministically via getzeny.contract.generate_all"
+    }
+    ContractHookReport {
+        ok: errors.is_empty(),
+        dry_run: dry_run,
+        command: "gen",
+        hook: "getzeny.contract",
+        status: status,
+        dir: dir.clone(),
+        contracts_dir: contracts_dir,
+        generated_dir: generated_dir,
+        contracts: found,
+        artifacts: artifacts,
+        drift_diagnostics: [],
+        notes: [note],
+        errors: errors,
+    }
+}
+
+priv fn render_hook_output(
+    ok: bool,
+    json_body: str,
+    errors: [getzeny.mcp_kit.CliError],
+    ok_text: str,
+    as_json: bool,
+) -> CliOutput {
+    let code: u8 = if ok { 0u8 } else { 2u8 }
+    if as_json {
+        return CliOutput { code: code, body: json_body.clone() }
+    }
+    if !ok && !errors.is_empty() {
+        return fail_output(errors[0u64], false)
+    }
+    CliOutput { code: 0u8, body: ok_text.clone() }
+}
+
+pub fn cmd_gen(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    let dry_run = getzeny.mcp_kit.has_flag(args, "--dry-run")
+    let dir = resolve_target_dir(args)
+    let contract_opt = getzeny.mcp_kit.flag_value(args, "--contract")
+    let out_opt = getzeny.mcp_kit.flag_value(args, "--out")
+    let rep = run_gen_hook(dir, contract_opt, out_opt, dry_run)
+    let mode = if dry_run { "dry-run" } else { "generated" }
+    let ok_text = "spine gen (${mode}): ${rep.artifacts.len()} artifact(s) from ${rep.contracts.len()} contract(s) -> ${rep.generated_dir} [hook=${rep.hook}]"
+    render_hook_output(rep.ok, std.json.encode(rep), rep.errors.view_of(), ok_text, as_json)
+}
+
+priv fn read_existing_generated_artifacts(dir: str) -> Vec<getzeny.contract.GeneratedFile> needs { std.sys.Fs } {
+    let existing: Vec<getzeny.contract.GeneratedFile> = []
+    let gen_dir = std.path.join(dir, "generated")
+    let names = list_dir_files_quiet(gen_dir)
+    for name in names {
+        if name.starts_with(".") { continue }
+        let rel = "generated/${name}"
+        let full = std.path.join(gen_dir, name)
+        let content = read_text_quiet(full)
+        existing.push(getzeny.contract.GeneratedFile {
+            path: rel,
+            content: content,
+            fnv64_hex: "",
+        })
+    }
+    let agent_map_path = std.path.join(dir, "AGENT-MAP.json")
+    if file_exists(agent_map_path) {
+        existing.push(getzeny.contract.GeneratedFile {
+            path: "AGENT-MAP.json",
+            content: read_text_quiet(agent_map_path),
+            fnv64_hex: "",
+        })
+    }
+    existing
+}
+
+pub fn run_check_gen(dir: str) -> ContractHookReport needs { std.sys.Fs } {
+    let errors: Vec<getzeny.mcp_kit.CliError> = []
+    let contracts_dir = std.path.join(dir, "contracts")
+    let generated_dir = std.path.join(dir, "generated")
+    if !getzeny.macos_shell.is_safe_fs_path(dir) {
+        errors.push(make_cli_error(
+            "unsafe_dir_path",
+            "Directory '${dir}' failed path safety check",
+            "Pass a clean --dir path without '..' segments",
+        ))
+        return ContractHookReport {
+            ok: false, dry_run: true, command: "check-gen", hook: "getzeny.contract",
+            status: "blocked", dir: dir.clone(), contracts_dir: contracts_dir,
+            generated_dir: generated_dir, errors: errors,
+        }
+    }
+    if read_manifest_from_dir(dir) is .Err(err) {
+        errors.push(err)
+    }
+    let contracts: Vec<str> = []
+    let artifacts: Vec<GeneratedArtifactSummary> = []
+    let drift_items: Vec<ContractDriftItem> = []
+    if errors.is_empty() {
+        match load_validated_contract(dir, .None) {
+            .Err(err) => errors.push(err)
+            .Ok((spec, cfiles)) => {
+                contracts = cfiles
+                let existing = read_existing_generated_artifacts(dir)
+                let drift = getzeny.contract.check_drift(spec, existing.view_of())
+                for ex in existing {
+                    artifacts.push(GeneratedArtifactSummary {
+                        path: ex.path.clone(),
+                        bytes: ex.content.len(),
+                        fnv64_hex: getzeny.contract.fnv64_hex(ex.content),
+                    })
+                }
+                for d in drift.diagnostics {
+                    let kind_s = drift_kind_key(d.kind)
+                    drift_items.push(ContractDriftItem {
+                        path: d.path.clone(),
+                        kind: kind_s.clone(),
+                        expected_fnv64: d.expected_fnv64.clone(),
+                        actual_fnv64: d.actual_fnv64.clone(),
+                        violation: d.violation.clone(),
+                        why: d.why.clone(),
+                        fix: d.fix.clone(),
+                    })
+                    errors.push(make_cli_error(
+                        "contract_drift:${kind_s}:${d.path}",
+                        "${d.violation} ${d.why}",
+                        d.fix.clone(),
+                    ))
+                }
+            }
+        }
+    }
+    let status = if errors.is_empty() { "in_sync" } else { "drift_detected" }
+    ContractHookReport {
+        ok: errors.is_empty(),
+        dry_run: true,
+        command: "check-gen",
+        hook: "getzeny.contract",
+        status: status,
+        dir: dir.clone(),
+        contracts_dir: contracts_dir,
+        generated_dir: generated_dir,
+        contracts: contracts,
+        artifacts: artifacts,
+        drift_diagnostics: drift_items,
+        notes: ["Verified byte-for-byte FNV-1a parity across all 8 artifacts via getzeny.contract.check_drift"],
+        errors: errors,
+    }
+}
+
+pub fn cmd_check_gen(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    let dir = resolve_target_dir(args)
+    let rep = run_check_gen(dir)
+    let ok_text = "spine check-gen: ok (${rep.artifacts.len()} artifact(s) byte-for-byte in sync, hook=${rep.hook})"
+    render_hook_output(rep.ok, std.json.encode(rep), rep.errors.view_of(), ok_text, as_json)
+}
+
+// ---------------------------------------------------------------------------
+// `spine check-dag` wired directly to `getzeny.guard.parse_blood_source_imports`
+// + `getzeny.guard.check_dag`
+// ---------------------------------------------------------------------------
+
+priv fn tier_folder_to_enum(folder: str) -> getzeny.guard.Tier {
+    if folder == "contracts" { return .Contracts }
+    if folder == "generated" { return .Generated }
+    if folder == "domain" { return .Domain }
+    if folder == "data" { return .Data }
+    if folder == "surfaces" { return .Surfaces }
+    .App
+}
+
+priv fn rel_path_tier_folder(rel: str) -> str {
+    let parts = rel.split("/")
+    if parts.is_empty() { "" } else { parts[0u64].clone() }
+}
+
+priv fn surface_group_for_rel(rel: str) -> str {
+    let parts = rel.split("/")
+    if parts.len() < 2u64 || parts[0u64] != "surfaces" {
+        return ""
+    }
+    let seg = parts[1u64]
+    if seg.ends_with(".blood") && seg.len() > 6u64 {
+        return seg[0u64..(seg.len() - 6u64)].clone()
+    }
+    seg.clone()
+}
+
+priv fn is_external_root_pkg(root: str) -> bool {
+    root == "std" || root == "getzeny" || root == "bloodkit" || root == "bloodui"
+        || root == "bloodflows" || root == "bsqlite" || root == "openvein"
+        || root == "hollyblood" || root == "clot" || root == "spine"
+}
+
+priv fn is_tier_segment(seg: str) -> bool {
+    seg == "contracts" || seg == "generated" || seg == "domain"
+        || seg == "data" || seg == "surfaces" || seg == "app"
+}
+
+priv fn find_module_in_tier(modules: [getzeny.guard.ModuleSpec], tier_folder: str, stem_opt: Option<str>) -> Option<str> {
+    let prefix = "${tier_folder}/"
+    if stem_opt is .Some(stem) {
+        let exact = "${prefix}${stem}.blood"
+        for m in modules {
+            if m.name == exact { return .Some(m.name.clone()) }
+        }
+    }
+    for m in modules {
+        if m.name.starts_with(prefix) { return .Some(m.name.clone()) }
+    }
+    .None
+}
+
+priv fn resolve_tier_segment_target(
+    from_rel: str,
+    from_tier: str,
+    seg: str,
+    next_seg: Option<str>,
+    mut modules: Vec<getzeny.guard.ModuleSpec>,
+) -> Option<str> {
+    if seg == from_tier && seg != "surfaces" {
+        return .None
+    }
+    if find_module_in_tier(modules.view_of(), seg, next_seg) is .Some(found) {
+        return if found == from_rel { .None } else { .Some(found) }
+    }
+    let virtual_name = "${seg}/mod.blood"
+    modules.push(getzeny.guard.ModuleSpec {
+        name: virtual_name.clone(),
+        tier: tier_folder_to_enum(seg),
+        surface_group: if seg == "surfaces" { "mod" } else { "" },
+    })
+    .Some(virtual_name)
+}
+
+priv fn resolve_edge_target(
+    from_rel: str,
+    raw_target: str,
+    mut modules: Vec<getzeny.guard.ModuleSpec>,
+) -> Option<str> {
+    if raw_target.starts_with("std.sys.") && raw_target.ends_with(".Live") {
+        return .Some(raw_target.clone())
+    }
+    for m in modules {
+        if m.name == raw_target { return .Some(m.name.clone()) }
+    }
+    let segs = raw_target.split(".")
+    if segs.is_empty() || is_external_root_pkg(segs[0u64]) {
+        return .None
+    }
+    let from_tier = rel_path_tier_folder(from_rel)
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if is_tier_segment(seg) {
+            let next_seg: Option<str> = if i + 1u64 < segs.len() { .Some(segs[i + 1u64].clone()) } else { .None }
+            return resolve_tier_segment_target(from_rel, from_tier, seg, next_seg, mut modules)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_path_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+priv fn scan_line_qualified_edges(
+    from_rel: str,
+    source: str,
+    line_start: u64,
+    line_end: u64,
+    line_no: u64,
+    known_prefixes: [str],
+    mut out: Vec<getzeny.guard.ImportEdge>,
+) {
+    let i = line_start
+    let in_str = false
+    while i < line_end {
+        let b = source.byte(i)
+        if b == '"' && (i == line_start || source.byte(i - 1u64) != '\\') {
+            in_str = !in_str
+            i += 1u64
+            continue
+        }
+        if in_str { i += 1u64; continue }
+        if b == '/' && i + 1u64 < line_end && source.byte(i + 1u64) == '/' { break }
+        if !is_path_ident_byte(b) { i += 1u64; continue }
+        let j = i
+        let has_dot = false
+        while j < line_end && is_path_ident_byte(source.byte(j)) {
+            if source.byte(j) == '.' { has_dot = true }
+            j += 1u64
+        }
+        if has_dot {
+            let token = source[i..j].clone()
+            if token_is_pkg_tier_ref(token, known_prefixes) {
+                out.push(getzeny.guard.ImportEdge {
+                    from_module: from_rel.clone(),
+                    to_module: token,
+                    line: line_no,
+                })
+            }
+        }
+        i = j
+    }
+}
+
+priv fn extract_qualified_tier_edges(from_rel: str, source: str, known_prefixes: [str]) -> Vec<getzeny.guard.ImportEdge> {
+    let out: Vec<getzeny.guard.ImportEdge> = []
+    let n = source.len()
+    let pos: u64 = 0u64
+    let line_no: u64 = 1u64
+    while pos < n {
+        let nl = pos
+        while nl < n && source.byte(nl) != '\n' { nl += 1u64 }
+        if !line_skips_qualified_scan(source, pos, nl) {
+            scan_line_qualified_edges(from_rel, source, pos, nl, line_no, known_prefixes, mut out)
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+        line_no += 1u64
+    }
+    out
+}
+
+priv fn append_resolved_edges(
+    from_rel: str,
+    raw_edges: [getzeny.guard.ImportEdge],
+    mut modules: Vec<getzeny.guard.ModuleSpec>,
+    mut out_edges: Vec<getzeny.guard.ImportEdge>,
+    mut seen: std.Map<str, bool>,
+) {
+    for e in raw_edges {
+        if resolve_edge_target(from_rel, e.to_module, mut modules) is .Some(resolved) {
+            if !seen.contains(resolved) {
+                seen.insert(resolved.clone(), true)
+                out_edges.push(getzeny.guard.ImportEdge {
+                    from_module: from_rel.clone(),
+                    to_module: resolved,
+                    line: e.line,
+                })
+            }
+        }
+    }
+}
+
+priv fn tier_for_module(tier_of: [(str, str)], name: str) -> str {
+    for t in tier_of {
+        if t.0 == name { return t.1.clone() }
+    }
+    rel_path_tier_folder(name)
+}
+
+pub fn run_dag_check(dir: str) -> DagCheckReport needs { std.sys.Fs } {
+    let tiers: Vec<str> = ["contracts", "generated", "domain", "data", "surfaces", "app"]
+    let violations: Vec<DagViolation> = []
+    let errors: Vec<getzeny.mcp_kit.CliError> = []
+    if !getzeny.macos_shell.is_safe_fs_path(dir) {
+        errors.push(make_cli_error(
+            "unsafe_dir_path",
+            "Directory '${dir}' failed path safety check",
+            "Pass a clean --dir path without '..' segments",
+        ))
+        return DagCheckReport {
+            ok: false, hook: "getzeny.guard", dir: dir.clone(),
+            tiers_checked: tiers, files_scanned: 0u64, edges_checked: 0u64,
+            violations: violations, errors: errors,
+        }
+    }
+
+    let modules: Vec<getzeny.guard.ModuleSpec> = []
+    let file_rels: Vec<str> = []
+    let file_texts: Vec<(str, str)> = []
+    for tier in tiers {
+        let tier_files: Vec<str> = []
+        collect_blood_files_under(dir, tier, 0u64, mut tier_files)
+        for rel in tier_files {
+            let txt = read_text_quiet(std.path.join(dir, rel))
+            file_rels.push(rel.clone())
+            modules.push(getzeny.guard.ModuleSpec {
+                name: rel.clone(),
+                tier: tier_folder_to_enum(tier),
+                surface_group: surface_group_for_rel(rel),
+                caps: declared_caps(txt),
+                source: "",
+            })
+            file_texts.push((rel.clone(), txt))
+        }
+    }
+
+    let pkg_txt = read_text_quiet(std.path.join(dir, "package.blood"))
+    let known_prefixes = collect_namespace_prefixes(pkg_txt, file_texts.view_of())
+    let edges: Vec<getzeny.guard.ImportEdge> = []
+    for entry in file_texts {
+        let rel = entry.0
+        let txt = entry.1
+        let parsed = getzeny.guard.parse_blood_source_imports(rel, txt)
+        let seen: std.Map<str, bool> = std.Map.new()
+        append_resolved_edges(rel, parsed.view_of(), mut modules, mut edges, mut seen)
+        let qual = extract_qualified_tier_edges(rel, txt, known_prefixes.view_of())
+        append_resolved_edges(rel, qual.view_of(), mut modules, mut edges, mut seen)
+    }
+
+    let layout = "folders"
+    let tier_of: Vec<(str, str)> = []
+    if file_rels.is_empty() {
+        let flat = scan_flat_layout(dir, "src")
+        layout = "flat"
+        for m in flat.modules { file_rels.push(m.name.clone()); modules.push(m.clone()) }
+        for e in flat.edges { edges.push(e.clone()) }
+        for t in flat.tier_of { tier_of.push(t.clone()) }
+        for rel in flat.unmapped {
+            errors.push(make_cli_error(
+                "unmapped_file",
+                "File '${rel}' has no tier: its name matches no layer and its header names none",
+                "Rename it to <tier>_<name>.blood or start it with a comment like // Tier 3 (Surfaces)",
+            ))
+        }
+    }
+    if file_rels.is_empty() {
+        errors.push(make_cli_error(
+            "no_layered_files",
+            "No layered .blood files found under '${dir}', so nothing was checked",
+            "Put code in contracts/ generated/ domain/ data/ surfaces/ app/ folders, or in src/<tier>.blood files with main.blood as the app root",
+        ))
+    }
+
+    let report = getzeny.guard.check_dag(modules.view_of(), edges.view_of())
+    for v in report.violations {
+        let tier_s = tier_for_module(tier_of.view_of(), v.from_module)
+        violations.push(DagViolation {
+            rule: v.rule.clone(),
+            file: v.from_module.clone(),
+            tier: tier_s,
+            forbidden_ref: v.to_module.clone(),
+            violation: v.violation.clone(),
+            why: v.why.clone(),
+            fix: v.fix.clone(),
+        })
+        errors.push(make_cli_error(
+            "dag:${v.rule}",
+            "${v.violation} ${v.why}",
+            v.fix.clone(),
+        ))
+    }
+
+    DagCheckReport {
+        ok: report.ok && errors.is_empty(),
+        hook: "getzeny.guard",
+        dir: dir.clone(),
+        layout: layout,
+        tiers_checked: tiers,
+        files_scanned: file_rels.len(),
+        edges_checked: report.edge_count,
+        violations: violations,
+        errors: errors,
+    }
+}
+
+pub fn cmd_check_dag(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    let dir = resolve_target_dir(args)
+    let rep = run_dag_check(dir)
+    let ok_text = "spine check-dag: ok (${rep.files_scanned} file(s), ${rep.edges_checked} edge(s) verified across 5-tier DAG, 0 violations, hook=${rep.hook})"
+    render_hook_output(rep.ok, std.json.encode(rep), rep.errors.view_of(), ok_text, as_json)
+}
+
+pub fn cmd_verify(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    let dry_run = getzeny.mcp_kit.has_flag(args, "--dry-run")
+    let dir = resolve_target_dir(args)
+    let doc = run_doctor(dir)
+    let dag = run_dag_check(dir)
+    let gen_chk = run_check_gen(dir)
+
+    let checks: Vec<CheckItem> = []
+    let errors: Vec<getzeny.mcp_kit.CliError> = []
+    checks.push(CheckItem { id: "doctor", ok: doc.ok, detail: if doc.ok { "spine doctor passed (including getzeny.guard.audit_source)" } else { "spine doctor reported errors" } })
+    checks.push(CheckItem { id: "check-dag", ok: dag.ok, detail: if dag.ok { "5-tier DAG verified via getzeny.guard.check_dag (${dag.files_scanned} files)" } else { "5-tier DAG violation detected by getzeny.guard.check_dag" } })
+    checks.push(CheckItem { id: "check-gen", ok: gen_chk.ok, detail: if gen_chk.ok { "all 8 contract artifacts verified via getzeny.contract.check_drift" } else { "contract/generated drift detected by getzeny.contract.check_drift" } })
+    for e in doc.errors { errors.push(e.clone()) }
+    for e in dag.errors { errors.push(e.clone()) }
+    for e in gen_chk.errors { errors.push(e.clone()) }
+
+    let gate_steps: Vec<str> = [
+        "blood check",
+        "blood test",
+        "bandage . && bandage complexity .",
+        "clot check . --strict && clot secrets .",
+    ]
+    let ok = doc.ok && dag.ok && gen_chk.ok
+    let rep = VerifyReport {
+        ok: ok,
+        dry_run: dry_run,
+        dir: dir.clone(),
+        slug: doc.slug.clone(),
+        profile: doc.profile.clone(),
+        doctor_ok: doc.ok,
+        dag_ok: dag.ok,
+        gen_ok: gen_chk.ok,
+        checks: checks,
+        gate_steps: gate_steps,
+        errors: errors,
+    }
+    let ok_text = "spine verify: ok (doctor=pass, check-dag=pass, check-gen=pass, dir=${dir})"
+    render_hook_output(ok, std.json.encode(rep), rep.errors.view_of(), ok_text, as_json)
+}

@@ -1,0 +1,515 @@
+namespace getzeny.storage
+
+// ---------------------------------------------------------------------------
+// Content-Addressed Local Blob Storage with Tenant Isolation & Integrity
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 104_857_600u64
+priv const MAX_FILENAME_BYTES: u64 = 128u64
+
+pub fn package_name() -> str {
+    "getzeny.storage"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StorageConfig {
+    pub root_dir: str
+    pub max_object_bytes: u64 = 104_857_600u64
+    pub signing_secret: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StoredObject {
+    pub project_id: str
+    pub object_id: str
+    pub sha256: str
+    pub content_type: str
+    pub size_bytes: u64
+    pub filename: str
+    pub rel_path: str
+    pub created_ms: i64
+}
+
+pub fn default_storage_config(root_dir: str, signing_secret: str) -> StorageConfig {
+    StorageConfig {
+        root_dir: root_dir.clone(),
+        max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
+        signing_secret: signing_secret.clone(),
+    }
+}
+
+pub fn init_storage_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS storage_objects (
+            project_id TEXT NOT NULL,
+            object_id TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            filename TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            created_ms INTEGER NOT NULL,
+            PRIMARY KEY (project_id, object_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_storage_objects_sha
+            ON storage_objects(project_id, sha256);
+
+        CREATE TABLE IF NOT EXISTS storage_shares (
+            project_id TEXT NOT NULL,
+            share_id TEXT NOT NULL,
+            object_id TEXT NOT NULL,
+            expires_s INTEGER NOT NULL,
+            max_downloads INTEGER NOT NULL DEFAULT 0,
+            downloads_used INTEGER NOT NULL DEFAULT 0,
+            revoked_s INTEGER NOT NULL DEFAULT 0,
+            created_s INTEGER NOT NULL,
+            PRIMARY KEY (project_id, share_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_storage_shares_obj
+            ON storage_shares(project_id, object_id);
+    """
+    let _ = db.exec(ddl)?
+}
+
+// ---------------------------------------------------------------------------
+// Sanitization, Validation & Path Confinement
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn has_control_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn last_path_sep_end(s: str) -> u64 {
+    let start: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+    }
+    start
+}
+
+priv fn is_safe_filename_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8
+}
+
+priv fn clean_filename_bytes(base: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(base.len())
+    let prev_dot = false
+    for i in 0u64..base.len() {
+        let b = base.byte(i)
+        if b < 32u8 || b == 127u8 { continue }
+        let c = if is_safe_filename_byte(b) { b } else { 95u8 }
+        if c == 46u8 && (out.is_empty() || prev_dot) { continue }
+        prev_dot = c == 46u8
+        if out.len() < MAX_FILENAME_BYTES {
+            out.push_byte(c)
+        }
+    }
+    while !out.is_empty() && out.byte(out.len() - 1u64) == 46u8 {
+        out.truncate(out.len() - 1u64)
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn is_clean_filename_fast(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > MAX_FILENAME_BYTES { return false }
+    if s.byte(0u64) == 46u8 || s.byte(n - 1u64) == 46u8 { return false }
+    let prev_dot = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if !is_safe_filename_byte(b) { return false }
+        if b == 46u8 && prev_dot { return false }
+        prev_dot = b == 46u8
+        i += 1u64
+    }
+    true
+}
+
+pub fn sanitize_filename(raw: str) -> Result<str, str> {
+    if is_clean_filename_fast(raw) {
+        return .Ok(raw.clone())
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("filename must not be empty")
+    }
+    let start = last_path_sep_end(trimmed)
+    let base = trimmed[start..trimmed.len()]
+    let cleaned = clean_filename_bytes(base)
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return .Err("invalid filename")
+    }
+    .Ok(cleaned)
+}
+
+priv fn is_allowed_media_type(ct: str) -> bool {
+    if ct == "image/png" || ct == "image/jpeg" || ct == "image/webp" || ct == "image/gif" || ct == "image/avif" {
+        return true
+    }
+    if ct == "video/mp4" || ct == "video/webm" || ct == "video/quicktime" || ct == "video/x-matroska" {
+        return true
+    }
+    if ct == "audio/mpeg" || ct == "audio/mp4" || ct == "audio/wav" || ct == "audio/ogg" || ct == "audio/webm" || ct == "audio/flac" || ct == "audio/aac" {
+        return true
+    }
+    if ct == "application/pdf" || ct == "application/zip" || ct == "application/gzip" || ct == "application/json" || ct == "application/octet-stream" {
+        return true
+    }
+    ct == "text/plain" || ct == "text/csv" || ct == "text/vtt" || ct == "application/x-subrip" || ct == "font/woff2" || ct == "font/ttf"
+}
+
+priv fn scan_ct_flags(s: str) -> (bool, bool) {
+    let has_upper = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return (true, false) }
+        if b >= 65u8 && b <= 90u8 { has_upper = true }
+        i += 1u64
+    }
+    (false, has_upper)
+}
+
+pub fn validate_content_type(raw: str) -> Result<str, str> {
+    let trimmed = if !raw.is_empty() && raw.byte(0u64) > 32u8 && raw.byte(raw.len() - 1u64) > 32u8 {
+        raw.clone()
+    } else {
+        raw.trim()
+    }
+    if trimmed.is_empty() || trimmed.len() > 128u64 {
+        return .Err("invalid content_type")
+    }
+    let (bad_ctl, has_upper) = scan_ct_flags(trimmed)
+    if bad_ctl {
+        return .Err("invalid content_type")
+    }
+    let lowered = if has_upper { getzeny.web_core.ascii_lower_str(trimmed) } else { trimmed }
+    if !is_allowed_media_type(lowered) {
+        return .Err("content_type not allowed: ${lowered}")
+    }
+    .Ok(lowered)
+}
+
+priv fn is_safe_rel_path(rel_path: str) -> bool {
+    if rel_path.is_empty() || rel_path.starts_with("/") || has_control_or_nul(rel_path) {
+        return false
+    }
+    for seg in rel_path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+    }
+    clot.lib.pathguard.normalize_rel_path(rel_path).is_some()
+}
+
+priv fn validate_root_dir(root_dir: str) -> Result<str, str> {
+    let clean = root_dir.trim()
+    if clean.is_empty() || has_control_or_nul(clean) {
+        return .Err("invalid storage root_dir")
+    }
+    for seg in clean.split("/") {
+        if seg == ".." {
+            return .Err("storage root_dir must not contain path traversal")
+        }
+    }
+    .Ok(clean)
+}
+
+priv fn is_within_root(canon_root: str, target: str) -> bool {
+    if canon_root == "/" {
+        return target.starts_with("/") && target.len() > 1u64
+    }
+    let prefix = "${canon_root}/"
+    target.starts_with(prefix) && target.len() > prefix.len()
+}
+
+priv fn confine_under_canon_root(canon_root: str, rel_path: str) -> Result<str, str> {
+    if !is_safe_rel_path(rel_path) {
+        return .Err("unsafe storage relative path")
+    }
+    let joined = match clot.lib.pathguard.safe_join_under(canon_root, rel_path) {
+        .Some(p) => p
+        .None => return .Err("storage path escapes root_dir")
+    }
+    if !is_within_root(canon_root, joined) {
+        return .Err("storage path escapes root_dir")
+    }
+    .Ok(joined)
+}
+
+pub fn confine_storage_path(root_dir: str, rel_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let clean_root = validate_root_dir(root_dir)?
+    let canon_root = try { std.sys.Fs.resolve(clean_root)? } catch { std.sys.IoError { .. } => return .Err("storage root_dir cannot be resolved") }
+    confine_under_canon_root(canon_root, rel_path)
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers (Random IDs, Atomic Writes, SQL Decoding)
+// ---------------------------------------------------------------------------
+
+priv fn random_prefixed_id(prefix: str) -> Result<str, str> needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(12u64)? } catch { _ => return .Err("random entropy failure") }
+    .Ok("${prefix}_${std.enc.hex_str(raw.view_of())}")
+}
+
+priv fn bytes_to_vec(data: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn existing_blob_matches(canon_root: str, final_path: str, expected_sha: str, expected_len: u64) -> Result<bool, str> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(final_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .Ok(false) }
+    let resolved = try { std.sys.Fs.resolve(final_path)? } catch { std.sys.IoError { .. } => return .Err("failed to resolve existing blob") }
+    if !is_within_root(canon_root, resolved) {
+        return .Err("existing blob escapes storage root_dir")
+    }
+    let st = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return .Err("failed to stat existing blob") }
+    if st.len != expected_len { return .Ok(false) }
+    let raw = try { std.sys.Fs.read(resolved)? } catch { std.sys.IoError { .. } => return .Ok(false) }
+    let actual_sha = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+    .Ok(getzeny.web_core.constant_time_eq(actual_sha, expected_sha))
+}
+
+priv fn write_blob_atomic(canon_root: str, final_path: str, expected_sha: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    if existing_blob_matches(canon_root, final_path, expected_sha, data.len())? {
+        return .Ok(())
+    }
+    let parent = try { std.path.parent(final_path)? } catch { std.NotFound { .. } => return .Err("missing blob parent directory") }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return .Err("failed to create blob directory") }
+    let resolved_parent = try { std.sys.Fs.resolve(parent)? } catch { std.sys.IoError { .. } => return .Err("failed to resolve blob directory") }
+    if resolved_parent != canon_root && !is_within_root(canon_root, resolved_parent) {
+        return .Err("blob parent directory escapes storage root_dir")
+    }
+    let suffix = random_prefixed_id("tmp")?
+    let tmp_path = std.path.join(resolved_parent, ".${suffix}")
+    let write_res: Result<(), str> = try {
+        std.sys.Fs.write(tmp_path, bytes_to_vec(data))?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to write temporary blob")
+    }
+    if write_res is .Err(e) {
+        let _rm = try std.sys.Fs.remove(tmp_path)
+        return .Err(e)
+    }
+    let ren_res: Result<(), str> = try {
+        std.sys.Fs.rename(tmp_path, final_path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to commit blob rename")
+    }
+    if ren_res is .Err(e) {
+        let _rm = try std.sys.Fs.remove(tmp_path)
+        return .Err(e)
+    }
+    .Ok(())
+}
+
+priv fn decode_stored_object(row: bsqlite.OutRow) -> StoredObject {
+    StoredObject {
+        project_id: getzeny.web_core.row_str(row, 0u64),
+        object_id: getzeny.web_core.row_str(row, 1u64),
+        sha256: getzeny.web_core.row_str(row, 2u64),
+        content_type: getzeny.web_core.row_str(row, 3u64),
+        size_bytes: getzeny.web_core.row_i64(row, 4u64).to_u64(),
+        filename: getzeny.web_core.row_str(row, 5u64),
+        rel_path: getzeny.web_core.row_str(row, 6u64),
+        created_ms: getzeny.web_core.row_i64(row, 7u64),
+    }
+}
+
+pub fn get_object_record(
+    mut db: bsqlite.Database,
+    project_id: str,
+    object_id: str,
+) -> Result<StoredObject, str> needs { std.sys.Fs } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let oid = object_id.trim()
+    if oid.is_empty() || oid.len() > 128u64 {
+        return .Err("invalid object_id")
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(oid),
+    ]
+    let rs = try {
+        db.query_params(
+            "SELECT project_id, object_id, sha256, content_type, size_bytes, filename, rel_path, created_ms FROM storage_objects WHERE project_id = ? AND object_id = ? LIMIT 1",
+            params,
+        )?
+    } catch {
+        _ => return .Err("failed to query storage object")
+    }
+    if rs.rows.is_empty() {
+        return .Err("object not found")
+    }
+    .Ok(decode_stored_object(rs.rows[0u64]))
+}
+
+// ---------------------------------------------------------------------------
+// Public Local Blob API
+// ---------------------------------------------------------------------------
+
+pub fn put_blob_local(
+    mut db: bsqlite.Database,
+    cfg: StorageConfig,
+    project_id: str,
+    filename: str,
+    content_type: str,
+    data: [u8],
+    now_ms: i64,
+) -> Result<StoredObject, str> needs { std.sys.Fs, std.sys.Random } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let max_bytes = if cfg.max_object_bytes == 0u64 { DEFAULT_MAX_OBJECT_BYTES } else { cfg.max_object_bytes }
+    if data.len() > max_bytes {
+        return .Err("object exceeds max_object_bytes limit")
+    }
+    let safe_name = sanitize_filename(filename)?
+    let safe_ct = validate_content_type(content_type)?
+    if now_ms <= 0i64 {
+        return .Err("created_ms must be positive")
+    }
+    let clean_root = validate_root_dir(cfg.root_dir)?
+    try { std.sys.Fs.make_dir_all(clean_root)? } catch { std.sys.IoError { .. } => return .Err("failed to create storage root_dir") }
+    let canon_root = try { std.sys.Fs.resolve(clean_root)? } catch { std.sys.IoError { .. } => return .Err("storage root_dir cannot be resolved") }
+
+    let sha = std.enc.hex_32(std.crypto.sha256(data))
+    let rel_path = "${tenant}/blobs/${sha[0u64..2u64]}/${sha[2u64..4u64]}/${sha}"
+    let final_path = confine_under_canon_root(canon_root, rel_path)?
+    write_blob_atomic(canon_root, final_path, sha, data)?
+
+    let object_id = random_prefixed_id("obj")?
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(object_id),
+        getzeny.web_core.sql_text(sha),
+        getzeny.web_core.sql_text(safe_ct),
+        getzeny.web_core.sql_int(data.len().to_i64()),
+        getzeny.web_core.sql_text(safe_name),
+        getzeny.web_core.sql_text(rel_path),
+        getzeny.web_core.sql_int(now_ms),
+    ]
+    let ins_ok: bool = try {
+        let _ = db.exec_params(
+            "INSERT INTO storage_objects (project_id, object_id, sha256, content_type, size_bytes, filename, rel_path, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params,
+        )?
+        true
+    } catch {
+        _ => false
+    }
+    if !ins_ok {
+        return .Err("failed to insert storage object record")
+    }
+    .Ok(StoredObject {
+        project_id: tenant,
+        object_id: object_id,
+        sha256: sha,
+        content_type: safe_ct,
+        size_bytes: data.len(),
+        filename: safe_name,
+        rel_path: rel_path,
+        created_ms: now_ms,
+    })
+}
+
+pub fn read_verified_blob(
+    cfg: StorageConfig,
+    obj: StoredObject,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let clean_root = validate_root_dir(cfg.root_dir)?
+    let canon_root = try { std.sys.Fs.resolve(clean_root)? } catch { std.sys.IoError { .. } => return .Err("storage root_dir cannot be resolved") }
+    let confined = confine_under_canon_root(canon_root, obj.rel_path)?
+    let resolved = try { std.sys.Fs.resolve(confined)? } catch { std.sys.IoError { .. } => return .Err("blob file not found") }
+    if !is_within_root(canon_root, resolved) {
+        return .Err("resolved blob escapes storage root_dir")
+    }
+    let raw = try { std.sys.Fs.read(resolved)? } catch { std.sys.IoError { .. } => return .Err("failed to read blob file") }
+    if raw.len() != obj.size_bytes {
+        return .Err("blob integrity check failed: size mismatch")
+    }
+    let actual_sha = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+    if !getzeny.web_core.constant_time_eq(actual_sha, obj.sha256) {
+        return .Err("blob integrity check failed: sha256 mismatch")
+    }
+    .Ok(raw)
+}
+
+pub fn get_blob_local(
+    mut db: bsqlite.Database,
+    cfg: StorageConfig,
+    project_id: str,
+    object_id: str,
+) -> Result<(StoredObject, Vec<u8>), str> needs { std.sys.Fs } {
+    let obj = get_object_record(mut db, project_id, object_id)?
+    let raw = read_verified_blob(cfg, obj)?
+    .Ok((obj, raw))
+}
+
+pub fn delete_object_record(
+    mut db: bsqlite.Database,
+    project_id: str,
+    object_id: str,
+) -> bool needs { std.sys.Fs } {
+    let tenant = match getzeny.web_core.require_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return false
+    }
+    let oid = object_id.trim()
+    if oid.is_empty() { return false }
+    let qp: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(oid),
+    ]
+    let rs = match try db.query_params(
+        "SELECT rowid FROM storage_objects WHERE project_id = ?1 AND object_id = ?2 LIMIT 1",
+        qp,
+    ) {
+        .Ok(rows) => rows
+        .Err(_) => return false
+    }
+    if rs.rows.is_empty() { return false }
+    let rid = getzeny.web_core.row_i64(rs.rows[0u64], 0u64)
+    let dp: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_int(rid),
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(oid),
+    ]
+    try {
+        let _ = db.exec_params(
+            "DELETE FROM storage_objects WHERE rowid = ?1 AND project_id = ?2 AND object_id = ?3",
+            dp,
+        )?
+        db.changes() > 0i64
+    } catch {
+        _ => false
+    }
+}
+
+/// True when a storage error message means the server failed (disk, database,
+/// config, server clock, entropy, lost or corrupt blob), not that the caller sent bad input.
+/// Surfaces answer these with 5xx so they are tracked, and client mistakes with 4xx.
+pub fn storage_error_is_server_fault(msg: str) -> bool {
+    msg.starts_with("failed to")
+        || msg.contains("root_dir")
+        || msg.contains("signing_secret")
+        || msg.starts_with("random entropy")
+        || msg.contains("blob")
+        || msg.starts_with("now_s ")
+        || msg.starts_with("created_ms ")
+        || msg == "unsafe storage relative path"
+}

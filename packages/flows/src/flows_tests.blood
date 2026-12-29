@@ -1,0 +1,309 @@
+namespace getzeny.flows
+
+test "flows package exposes 30 bloodflows blueprints catalog" {
+    assert package_name() == "getzeny.flows"
+    assert bloodflows_version() == "0.1.0"
+    assert blueprint_count() == 30u64
+    let ids = list_blueprint_ids()
+    assert ids.len() == 30u64
+
+    let summaries = list_blueprint_summaries()
+    assert summaries.len() == 30u64
+    assert !summaries[0u64].id.is_empty()
+
+    let by_num = get_blueprint_by_number(1u64)
+    assert by_num is .Some(_)
+
+    let money = list_blueprints_by_category(.MoneyCommerce)
+    assert !money.is_empty()
+
+    let search = find_blueprints("approval")
+    assert !search.is_empty()
+
+    let missing = try compile_blueprint("nonexistent_blueprint_xyz")
+    assert missing is .Err(_)
+}
+
+test "flows SQLite store executes idempotent transitions, outbox drain, and UI models" {
+    provide { std.sys.Host } {
+        let ids = list_blueprint_ids()
+        let wf_id = ids[0u64].clone()
+        let .Some(spec) = get_blueprint(wf_id) else {
+            assert false
+            return
+        }
+        let compiled = compile_blueprint(wf_id)?
+        let first_role = if spec.roles.is_empty() { "admin" } else { spec.roles[0u64].clone() }
+
+        let flow_store = SpineFlowStore.open_memory()?
+        defer SpineFlowStore.close(move flow_store)
+        let created = flow_store.create_instance(
+            compiled,
+            bloodflows.core.CreateInstanceRequest {
+                id: "inst-001",
+                project_id: "proj-demo",
+                actor_id: "user-alice",
+                actor_role: first_role.clone(),
+                idempotency_key: "idem-create-1",
+                now_ms: 1_700_000_000_000i64,
+                is_test_mode: true,
+                note: .Some("Initial <script>note</script>"),
+            },
+        )?
+        assert created.instance.id == "inst-001"
+        assert created.instance.state == spec.initial_state
+        assert !created.replayed
+
+        // Idempotent replay returns same state cleanly
+        let replayed = flow_store.create_instance(
+            compiled,
+            bloodflows.core.CreateInstanceRequest {
+                id: "inst-001",
+                project_id: "proj-demo",
+                actor_id: "user-alice",
+                actor_role: first_role.clone(),
+                idempotency_key: "idem-create-1",
+                now_ms: 1_700_000_000_000i64,
+                is_test_mode: true,
+                note: .Some("Initial <script>note</script>"),
+            },
+        )?
+        assert replayed.replayed
+        assert replayed.instance.rev == created.instance.rev
+
+        // Pick first non-clock transition from initial state and execute it
+        let picked_action = ""
+        let picked_role = first_role.clone()
+        let needs_money = false
+        for tr in spec.transitions {
+            if tr.from == spec.initial_state && !tr.by_clock && !tr.allowed_roles.is_empty() {
+                picked_action = tr.action.clone()
+                picked_role = tr.allowed_roles[0u64].clone()
+                needs_money = tr.requires_money_approval
+                break
+            }
+        }
+        assert !picked_action.is_empty()
+
+        let exp_ver: Option<i64> = if spec.policy.require_version_match { .Some(created.instance.version) } else { .None }
+        let stepped = flow_store.transition(
+            compiled,
+            bloodflows.core.TransitionRequest {
+                instance_id: "inst-001",
+                project_id: "proj-demo",
+                action: picked_action,
+                actor_id: "user-bob",
+                actor_role: picked_role.clone(),
+                idempotency_key: "idem-step-1",
+                expected_rev: created.instance.rev,
+                expected_version: exp_ver,
+                now_ms: 1_700_000_005_000i64,
+                money_approved: needs_money,
+            },
+        )?
+        assert stepped.instance.rev > created.instance.rev
+
+        // Outbox drain runs cleanly with caller delivery closure
+        let delivered_count: u64 = 0u64
+        let outcome = flow_store.drain_outbox(
+            "proj-demo",
+            1_700_000_010_000i64,
+            20u64,
+            1_000i64,
+            true,
+            |_item| {
+                delivered_count += 1u64
+                .Ok(())
+            },
+        )?
+        assert outcome.dead_lettered == 0u64
+        assert outcome.delivered == delivered_count
+
+        // Events and UI adapters render cleanly with escaping
+        let events = flow_store.list_events(bloodflows.core.ListEventsQuery {
+            project_id: "proj-demo",
+            instance_id: "inst-001",
+            after_seq: .None,
+            limit: 50u64,
+        })?
+        assert events.len() >= 2u64
+
+        let panel = approval_panel_model(compiled, stepped.instance, "user-bob", picked_role.clone(), 1_700_000_010_000i64)
+        assert panel.instance_id == "inst-001"
+        let stepper = stepper_model(compiled, stepped.instance, events.view_of())
+        assert stepper.total_steps > 0u64
+        let inbox = inbox_card_model(compiled, stepped.instance, "user-bob", picked_role, 1_700_000_010_000i64)
+        assert inbox.instance_id == "inst-001"
+
+        let badge = render_status_badge_html(panel.status, stepped.instance.state)
+        assert badge.contains("spine-flow-badge")
+        let tl = timeline_model(stepped.instance, events.view_of())
+        let tl_html = render_timeline_html(tl)
+        assert tl_html.contains("spine-flow-timeline")
+        assert !tl_html.contains("<script>")
+        assert tl_html.contains("&lt;script&gt;")
+    }
+}
+
+test "flows SQLite store read_and_settle returns None for unknown instance" {
+    provide { std.sys.Host } {
+        let ids = list_blueprint_ids()
+        let compiled = compile_blueprint(ids[0u64])?
+        let flow_store = SpineFlowStore.open_memory()?
+        defer SpineFlowStore.close(move flow_store)
+        let missing = flow_store.read_and_settle(compiled, "proj-demo", "missing-inst", 1_700_000_000_000i64)?
+        assert missing is .None
+    }
+}
+
+test "flows SQLite WAL store persists across close and reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spine-flows-wal-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(std.test.TempDir.path(tmp), "flows.db")
+        let ids = list_blueprint_ids()
+        let wf_id = ids[0u64].clone()
+        let .Some(spec) = get_blueprint(wf_id) else {
+            assert false
+            return
+        }
+        let compiled = compile_blueprint(wf_id)?
+        let first_role = if spec.roles.is_empty() { "admin" } else { spec.roles[0u64].clone() }
+
+        {
+            let s1 = SpineFlowStore.open_wal(db_path.clone())?
+            defer SpineFlowStore.close(move s1)
+            let created = s1.create_instance(
+                compiled,
+                bloodflows.core.CreateInstanceRequest {
+                    id: "wal-inst-1",
+                    project_id: "proj-wal",
+                    actor_id: "alice",
+                    actor_role: first_role,
+                    idempotency_key: "wal-create-1",
+                    now_ms: 1_700_000_000_000i64,
+                    is_test_mode: true,
+                },
+            )?
+            assert created.instance.id == "wal-inst-1"
+        }
+
+        {
+            let s2 = SpineFlowStore.open_wal(db_path)?
+            defer SpineFlowStore.close(move s2)
+            let loaded = s2.read_and_settle(compiled, "proj-wal", "wal-inst-1", 1_700_000_001_000i64)?
+            assert loaded is .Some(_)
+        }
+    }
+}
+
+test "flows status badge renders escaped state and tone attributes" {
+    let ok_b = render_status_badge_html(.Approved, "approved")
+    assert ok_b.contains("data-tone=\"success\"")
+    assert ok_b.contains(">approved<")
+
+    let bad_b = render_status_badge_html(.Rejected, "<b>rejected</b>")
+    assert bad_b.contains("data-tone=\"danger\"")
+    assert !bad_b.contains("<b>")
+    assert bad_b.contains("&lt;b&gt;rejected&lt;/b&gt;")
+
+    let wait_b = render_status_badge_html(.Waiting, "pending_review")
+    assert wait_b.contains("data-tone=\"warning\"")
+}
+
+test "flows WAL checkpoint copies frames off the request path and stays safe in memory" {
+    provide { std.sys.Host } {
+        let ids = list_blueprint_ids()
+        let wf_id = ids[0u64].clone()
+        let .Some(spec) = get_blueprint(wf_id) else {
+            assert false
+            return
+        }
+        let compiled = compile_blueprint(wf_id)?
+        let first_role = if spec.roles.is_empty() { "admin" } else { spec.roles[0u64].clone() }
+
+        // In-memory store checkpoint succeeds cleanly without error.
+        let mem = SpineFlowStore.open_memory()?
+        defer SpineFlowStore.close(move mem)
+        let _ = mem.checkpoint()?
+
+        // WAL file store checkpoints committed frames explicitly and after drain_outbox.
+        let tmp = std.r#test.TempDir.with_prefix("spine-flows-ckpt-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(std.test.TempDir.path(tmp), "ckpt.db")
+        let s = SpineFlowStore.open_wal(db_path)?
+        defer SpineFlowStore.close(move s)
+
+        let created = s.create_instance(
+            compiled,
+            bloodflows.core.CreateInstanceRequest {
+                id: "ckpt-inst-1",
+                project_id: "proj-ckpt",
+                actor_id: "alice",
+                actor_role: first_role.clone(),
+                idempotency_key: "ckpt-create-1",
+                now_ms: 1_700_000_000_000i64,
+                is_test_mode: true,
+            },
+        )?
+        assert created.instance.id == "ckpt-inst-1"
+
+        let copied = s.checkpoint()?
+        assert copied >= 0i64
+        let again = s.checkpoint()?
+        assert again >= 0i64
+
+        // Pick a non-clock transition so outbox gets populated, then drain_outbox runs checkpoint().
+        let picked_action = ""
+        let picked_role = first_role.clone()
+        let needs_money = false
+        for tr in spec.transitions {
+            if tr.from == spec.initial_state && !tr.by_clock && !tr.allowed_roles.is_empty() {
+                picked_action = tr.action.clone()
+                picked_role = tr.allowed_roles[0u64].clone()
+                needs_money = tr.requires_money_approval
+                break
+            }
+        }
+        assert !picked_action.is_empty()
+        let exp_ver: Option<i64> = if spec.policy.require_version_match { .Some(created.instance.version) } else { .None }
+        let _ = s.transition(
+            compiled,
+            bloodflows.core.TransitionRequest {
+                instance_id: "ckpt-inst-1",
+                project_id: "proj-ckpt",
+                action: picked_action,
+                actor_id: "bob",
+                actor_role: picked_role,
+                idempotency_key: "ckpt-step-1",
+                expected_rev: created.instance.rev,
+                expected_version: exp_ver,
+                now_ms: 1_700_000_005_000i64,
+                money_approved: needs_money,
+            },
+        )?
+        let delivered: u64 = 0u64
+        s.checkpoint_every_drains = 1u64
+        let outcome = s.drain_outbox("proj-ckpt", 1_700_000_010_000i64, 16u64, 1_000i64, true, |_item| {
+            delivered += 1u64
+            .Ok(())
+        })?
+        assert outcome.delivered == delivered
+        assert s.drains_since_checkpoint == 0u64
+        // Cadence=2 increments on drain 1 and resets to 0 after checkpoint on drain 2.
+        s.checkpoint_every_drains = 2u64
+        let _ = s.drain_outbox("proj-ckpt", 1_700_000_011_000i64, 16u64, 1_000i64, true, |_item| { .Ok(()) })?
+        assert s.drains_since_checkpoint == 1u64
+        let _ = s.drain_outbox("proj-ckpt", 1_700_000_012_000i64, 16u64, 1_000i64, true, |_item| { .Ok(()) })?
+        assert s.drains_since_checkpoint == 0u64
+
+        // Cadence=0 disables auto-checkpoint in drain_outbox without error.
+        s.checkpoint_every_drains = 0u64
+        let _ = s.drain_outbox("proj-ckpt", 1_700_000_013_000i64, 16u64, 1_000i64, true, |_item| { .Ok(()) })?
+        assert s.drains_since_checkpoint == 0u64
+
+        // Explicit checkpoint also succeeds and resets drain counter.
+        let leftover = s.checkpoint()?
+        assert leftover >= 0i64
+    }
+}

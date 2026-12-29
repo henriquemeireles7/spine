@@ -1,0 +1,85 @@
+/// Spine workflow facade composing MIT `bloodflows` (`core`, `blueprints`, `adapters`).
+/// Zero duplicated state-machine logic: all specs, compilation, transitions, and storage delegate directly to `bloodflows`.
+namespace getzeny.flows
+
+/// Returns the canonical package name.
+pub fn package_name() -> str {
+    "getzeny.flows"
+}
+
+/// Returns the composed upstream `bloodflows.core` version.
+pub fn bloodflows_version() -> str {
+    bloodflows.core.version()
+}
+
+/// Compact summary of one reusable workflow blueprint from `bloodflows.blueprints`.
+@derive(std.Json, Eq, Show)
+pub struct BlueprintSummary {
+    pub num: u64
+    pub id: str
+    pub name: str
+    pub category: str
+    pub maturity: str
+    pub risk_family: str
+    pub summary: str
+    pub money_gated: bool
+}
+
+/// Returns the total number of reusable blueprints available in `bloodflows.blueprints`.
+pub fn blueprint_count() -> u64 {
+    bloodflows.blueprints.all_workflows().len()
+}
+
+/// Returns all canonical workflow blueprint IDs from `bloodflows.blueprints`.
+pub fn list_blueprint_ids() -> Vec<str> {
+    bloodflows.blueprints.all_workflow_ids()
+}
+
+/// Lists compact summaries for all 30 blueprints in `bloodflows.blueprints`.
+pub fn list_blueprint_summaries() -> Vec<BlueprintSummary> {
+    let specs = bloodflows.blueprints.all_workflows()
+    let out = Vec.with_capacity<BlueprintSummary>(specs.len())
+    for s in specs {
+        out.push(BlueprintSummary {
+            num: s.num,
+            id: s.id.clone(),
+            name: s.name.clone(),
+            category: bloodflows.core.category_key(s.category),
+            maturity: bloodflows.core.maturity_key(s.maturity),
+            risk_family: bloodflows.core.risk_family_key(s.risk_family),
+            summary: s.summary.clone(),
+            money_gated: s.policy.money_gated,
+        })
+    }
+    out
+}
+
+/// Looks up a blueprint specification by its canonical ID.
+pub fn get_blueprint(id: str) -> Option<bloodflows.core.WorkflowSpec> {
+    try {
+        .Some(bloodflows.blueprints.get_workflow_spec(id)?)
+    } catch {
+        bloodflows.core.WorkflowError { .. } => .None
+    }
+}
+
+/// Looks up a blueprint specification by catalog number (1..=30).
+pub fn get_blueprint_by_number(num: u64) -> Option<bloodflows.core.WorkflowSpec> {
+    bloodflows.blueprints.get_workflow_by_number(num)
+}
+
+/// Searches the `bloodflows.blueprints` catalog by keyword.
+pub fn find_blueprints(query: str) -> Vec<bloodflows.core.WorkflowSpec> {
+    bloodflows.blueprints.find_workflows(query)
+}
+
+/// Filters blueprints by `WorkflowCategory`.
+pub fn list_blueprints_by_category(cat: bloodflows.core.WorkflowCategory) -> Vec<bloodflows.core.WorkflowSpec> {
+    bloodflows.blueprints.list_workflows_by_category(cat)
+}
+
+/// Looks up a blueprint by ID and compiles it via `bloodflows.core.compile_workflow`.
+pub fn compile_blueprint(id: str) -> bloodflows.core.CompiledWorkflow fails { bloodflows.core.WorkflowError } {
+    let spec = bloodflows.blueprints.get_workflow_spec(id)?
+    bloodflows.core.compile_workflow(spec)?
+}

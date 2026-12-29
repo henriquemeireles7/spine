@@ -1,0 +1,71 @@
+# bloodspine Hardened systemd Service Template for Blood Apps
+#
+# Render with envsubst:
+#   export APP_NAME=eddy APP_USER=eddy APP_GROUP=eddy APP_PORT=8082
+#   envsubst '${APP_NAME} ${APP_USER} ${APP_GROUP} ${APP_PORT}' \
+#     < ops/systemd/blood-app.service.template \
+#     > /etc/systemd/system/getzeny-${APP_NAME}.service
+#   systemctl daemon-reload && systemctl enable --now getzeny-${APP_NAME}.service
+
+[Unit]
+Description=getzeny Blood App (${APP_NAME})
+Documentation=https://getzeny.app/ops
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_GROUP}
+WorkingDirectory=/var/lib/${APP_NAME}
+Environment=APP_NAME=${APP_NAME}
+Environment=APP_HOST=127.0.0.1
+Environment=APP_PORT=${APP_PORT}
+EnvironmentFile=/etc/getzeny/${APP_NAME}.env
+
+# Atomic symlink managed by ops/scripts/deploy-app.sh
+ExecStart=/opt/getzeny/${APP_NAME}/current/${APP_NAME} serve
+
+# Graceful shutdown & resilient restarts
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+KillSignal=SIGTERM
+KillMode=mixed
+
+# Resource limits
+MemoryMax=512M
+TasksMax=256
+LimitNOFILE=65536
+UMask=0027
+
+# Filesystem & kernel hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/${APP_NAME}
+ReadOnlyPaths=/opt/getzeny/${APP_NAME}
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Structured journald capture
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=getzeny-${APP_NAME}
+
+[Install]
+WantedBy=multi-user.target

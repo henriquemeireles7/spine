@@ -1,0 +1,374 @@
+namespace spine.cli
+
+pub const SPINE_CLI_VERSION: str = "1.0.0"
+pub const SPINE_SCHEMA_VERSION: str = "spine.manifest.v1"
+pub const SPINE_DAG_VERSION: str = "5-tier-one-way-dag.v1"
+pub const DEFAULT_SPINE_REPO: str = "https://github.com/henriquemeireles7/spine.git"
+
+@derive(std.Json, Eq, Show)
+pub struct SpineManifest {
+    pub schema: str = "spine.manifest.v1"
+    pub dag_layout: str = "5-tier-one-way-dag.v1"
+    pub slug: str
+    pub name: str
+    pub version: str = "0.1.0"
+    pub profile: str
+    pub modules: Vec<str> = []
+    pub deploy_target: str = "bloodserver"
+    pub bundle_id: str = ""
+    pub money_gated: bool = true
+    pub git_tag: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScaffoldFile {
+    pub path: str
+    pub bytes: u64
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScaffoldFilePlan {
+    pub path: str
+    pub bytes: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CheckItem {
+    pub id: str
+    pub ok: bool
+    pub detail: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DoctorReport {
+    pub ok: bool
+    pub dir: str
+    pub profile: str
+    pub slug: str
+    pub manifest_file: str = ""
+    pub checks: Vec<CheckItem> = []
+    pub errors: Vec<getzeny.mcp_kit.CliError> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DevPlan {
+    pub ok: bool
+    pub dry_run: bool
+    pub dir: str
+    pub slug: str
+    pub profile: str
+    pub host: str
+    pub port: u16
+    pub command: str
+    pub args: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeployPlan {
+    pub ok: bool
+    pub dry_run: bool
+    pub slug: str
+    pub profile: str
+    pub target: str
+    pub host: str
+    pub template_ref: str = ""
+    pub artifacts: Vec<str> = []
+    pub steps: Vec<str> = []
+    pub notes: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BenchReport {
+    pub ok: bool
+    pub iterations: u64
+    pub total_ms: f64
+    pub scaffold_render_ms: f64
+    pub scaffold_ops_per_sec: f64
+    pub manifest_parse_ms: f64
+    pub manifest_ops_per_sec: f64
+    pub doctor_check_ms: f64
+    pub doctor_ops_per_sec: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GeneratedArtifactSummary {
+    pub path: str
+    pub bytes: u64
+    pub fnv64_hex: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContractDriftItem {
+    pub path: str
+    pub kind: str
+    pub expected_fnv64: str
+    pub actual_fnv64: str
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContractHookReport {
+    pub ok: bool
+    pub dry_run: bool
+    pub command: str
+    pub hook: str
+    pub status: str
+    pub dir: str
+    pub contracts_dir: str
+    pub generated_dir: str
+    pub contracts: Vec<str> = []
+    pub artifacts: Vec<GeneratedArtifactSummary> = []
+    pub drift_diagnostics: Vec<ContractDriftItem> = []
+    pub notes: Vec<str> = []
+    pub errors: Vec<getzeny.mcp_kit.CliError> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DagViolation {
+    pub rule: str
+    pub file: str
+    pub tier: str
+    pub forbidden_ref: str
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DagCheckReport {
+    pub ok: bool
+    pub hook: str
+    pub dir: str
+    pub layout: str = "folders"
+    pub tiers_checked: Vec<str> = []
+    pub files_scanned: u64
+    pub edges_checked: u64 = 0u64
+    pub violations: Vec<DagViolation> = []
+    pub errors: Vec<getzeny.mcp_kit.CliError> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VerifyReport {
+    pub ok: bool
+    pub dry_run: bool
+    pub dir: str
+    pub slug: str
+    pub profile: str
+    pub doctor_ok: bool
+    pub dag_ok: bool
+    pub gen_ok: bool
+    pub checks: Vec<CheckItem> = []
+    pub gate_steps: Vec<str> = []
+    pub errors: Vec<getzeny.mcp_kit.CliError> = []
+}
+
+@derive(Eq, Show)
+pub struct CliOutput {
+    pub code: u8
+    pub body: str
+}
+
+pub fn make_cli_error(violation: str, why: str, fix: str) -> getzeny.mcp_kit.CliError {
+    getzeny.mcp_kit.CliError {
+        violation: violation.clone(),
+        why: why.clone(),
+        fix: fix.clone(),
+    }
+}
+
+pub fn format_error(err: getzeny.mcp_kit.CliError, as_json: bool) -> str {
+    if as_json {
+        return getzeny.mcp_kit.format_cli_error_json(err)
+    }
+    "error [${err.violation}]\n  why: ${err.why}\n  fix: ${err.fix}"
+}
+
+pub fn fail_output(err: getzeny.mcp_kit.CliError, as_json: bool) -> CliOutput {
+    CliOutput { code: 2u8, body: format_error(err, as_json) }
+}
+
+pub fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+pub fn is_valid_slug(slug: str) -> bool {
+    let n = slug.len()
+    if n < 2u64 || n > 48u64 { return false }
+    if slug.contains("..") || slug.contains("/") || slug.contains("\\") { return false }
+    let first = slug.byte(0u64)
+    if first < 'a' || first > 'z' { return false }
+    let last = slug.byte(n - 1u64)
+    let last_ok = (last >= 'a' && last <= 'z') || (last >= '0' && last <= '9')
+    if !last_ok { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = slug.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_valid_profile(profile: str) -> bool {
+    profile == "site" || profile == "tool" || profile == "desktop"
+        || profile == "saas" || profile == "ai" || profile == "media"
+}
+
+pub fn is_valid_module(module: str) -> bool {
+    module == "ui" || module == "flows" || module == "auth" || module == "pay"
+        || module == "macos" || module == "observe" || module == "contract"
+        || module == "guard" || module == "ai" || module == "media"
+}
+
+pub fn is_stateful_profile(profile: str) -> bool {
+    profile == "tool" || profile == "desktop" || profile == "saas"
+        || profile == "ai" || profile == "media"
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    let h = host.trim().lower()
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+pub fn slug_to_ident(slug: str) -> str {
+    slug.replace("-", "_")
+}
+
+pub fn slug_to_display_name(slug: str) -> str {
+    let parts = slug.split("-")
+    let out = std.bytes.Bytes.with_capacity(slug.len() + 4u64)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if !p.is_empty() {
+            if !out.is_empty() { out.push_byte(' ') }
+            let first = p.byte(0u64)
+            if first >= 'a' && first <= 'z' {
+                out.push_byte(first - 32u8)
+            } else {
+                out.push_byte(first)
+            }
+            if p.len() > 1u64 {
+                out.push_str(p[1u64..p.len()])
+            }
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn default_modules_for_profile(profile: str) -> Vec<str> {
+    if profile == "site" {
+        return ["ui", "contract", "guard"]
+    }
+    if profile == "tool" {
+        return ["flows", "observe", "contract", "guard"]
+    }
+    if profile == "desktop" {
+        return ["ui", "flows", "macos", "observe", "contract", "guard"]
+    }
+    if profile == "saas" {
+        return ["ui", "flows", "auth", "pay", "observe", "contract", "guard"]
+    }
+    if profile == "ai" {
+        return ["ui", "flows", "auth", "pay", "observe", "contract", "guard", "ai"]
+    }
+    if profile == "media" {
+        return ["flows", "observe", "contract", "guard", "media"]
+    }
+    []
+}
+
+pub fn default_deploy_target_for_profile(profile: str) -> str {
+    if profile == "site" { "static-edge" } else { "bloodserver" }
+}
+
+pub fn vec_contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+pub fn takes_value_flag(arg: str) -> bool {
+    arg == "--profile" || arg == "--name" || arg == "--dir" || arg == "--out"
+        || arg == "--git-tag" || arg == "--host" || arg == "--port" || arg == "--n"
+        || arg == "--bin" || arg == "--target" || arg == "--bundle-id" || arg == "--contract"
+}
+
+/// Extracts positional arguments while skipping known value-taking flags and boolean flags.
+pub fn extract_positionals(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let past_sep = false
+    while i < args.len() {
+        let a = args[i]
+        if !past_sep && a == "--" {
+            past_sep = true
+            i += 1u64
+            continue
+        }
+        if !past_sep && a.starts_with("-") {
+            if takes_value_flag(a) {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        out.push(a.clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn has_help_flag(args: [str]) -> bool {
+    getzeny.mcp_kit.has_flag(args, "--help") || getzeny.mcp_kit.has_flag(args, "-h")
+}
+
+pub fn resolve_dir_flag(args: [str]) -> str {
+    match getzeny.mcp_kit.flag_value(args, "--dir") {
+        .Some(d) => d.trim()
+        .None => "."
+    }
+}
+
+pub fn resolve_project_dir(args: [str], fallback: str) -> str {
+    if getzeny.mcp_kit.flag_value(args, "--dir") is .Some(d) {
+        return d.trim()
+    }
+    if getzeny.mcp_kit.flag_value(args, "--out") is .Some(o) {
+        return o.trim()
+    }
+    fallback.clone()
+}
+
+pub fn resolve_target_dir(args: [str]) -> str {
+    if getzeny.mcp_kit.flag_value(args, "--dir") is .Some(d) {
+        return d.trim()
+    }
+    let pos = extract_positionals(args)
+    if pos.len() >= 2u64 {
+        let p = pos[1u64].trim()
+        if !p.is_empty() {
+            return p
+        }
+    }
+    "."
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn read_text_quiet(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+pub fn live_secret_prefix(kind: str) -> str {
+    "${kind}_live_"
+}

@@ -1,0 +1,495 @@
+namespace getzeny.connectors
+
+// ---------------------------------------------------------------------------
+// Public-Only TLS Safety Fence, Path/Ref Validation & Safe Binary Discovery
+// ---------------------------------------------------------------------------
+
+priv const WB_MAX_REF_ID_LEN: u64 = 64u64
+priv const WB_MAX_PATH_LEN: u64 = 1024u64
+
+// Bitmask for shell metacharacters in ASCII 0..63:
+// ' '(32), '"'(34), '$'(36), '&'(38), '''(39), '('(40), ')'(41), '*'(42), ';'(59), '<'(60), '>'(62), '?'(63)
+priv const WB_SHELL_META_LO: u64 = 0xD80007D500000000u64
+// Bitmask for ASCII 64..127: '`'(96 -> bit 32), '|'(124 -> bit 60)
+priv const WB_SHELL_META_HI: u64 = 0x1000000100000000u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TlsFenceOutcome {
+    AllowPublic
+    EscalateTier2
+    BlockedUnsafeUrl
+    BlockedAuthOrPrivate
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TlsFenceCheck {
+    pub outcome: TlsFenceOutcome
+    pub normalized_host: str
+    pub reason: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebBridgeToolchain {
+    pub bareweb_path: str
+    pub webcrawl_path: str
+    pub bareweb_ok: bool
+    pub webcrawl_ok: bool
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation ASCII Byte Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn wb_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn wb_span_eq_ci(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s != lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if wb_lower(bs[s + i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wb_span_starts_ci(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s < lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if wb_lower(bs[s + i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wb_span_contains_ci(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if lb.len == 0u64 || e - s < lb.len { return false }
+    let limit = e - lb.len
+    let pos = s
+    while pos <= limit {
+        if wb_span_starts_ci(bs, pos, e, lit) { return true }
+        pos += 1u64
+    }
+    false
+}
+
+@inline
+priv fn wb_has_byte(bs: [u8], s: u64, e: u64, needle: u8) -> bool {
+    std.bytes.find_byte(bs, s, e, needle) < e
+}
+
+priv fn wb_hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8) + 10u8 }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8) + 10u8 }
+    255u8
+}
+
+priv fn wb_pct_decode_span(bs: [u8], s: u64, e: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(e - s)
+    let i = s
+    while i < e {
+        if bs[i] == 37u8 && i + 2u64 < e {
+            let hi = wb_hex_val(bs[i + 1u64])
+            let lo = wb_hex_val(bs[i + 2u64])
+            if hi != 255u8 && lo != 255u8 {
+                out.push((hi << 4u8) | lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push(bs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn wb_span_ends_ci(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s < lb.len { return false }
+    let start = e - lb.len
+    let i: u64 = 0u64
+    while i < lb.len {
+        if wb_lower(bs[start + i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wb_url_has_shell_metachar(url: str) -> bool {
+    let bs: [u8] = url
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 36u8 || b == 39u8 || b == 59u8 || b == 124u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Public-Only TLS Safety Fence
+// ---------------------------------------------------------------------------
+
+priv fn wb_is_sensitive_header(name: str) -> bool {
+    let bs: [u8] = name
+    let n = bs.len
+    if wb_span_contains_ci(bs, 0u64, n, "cookie")
+        || wb_span_contains_ci(bs, 0u64, n, "auth")
+        || wb_span_contains_ci(bs, 0u64, n, "api-key")
+    {
+        return true
+    }
+    wb_span_contains_ci(bs, 0u64, n, "token")
+        || wb_span_contains_ci(bs, 0u64, n, "secret")
+        || wb_span_contains_ci(bs, 0u64, n, "session")
+}
+
+priv fn wb_has_sensitive_headers(headers: [(str, str)]) -> bool {
+    for pair in headers {
+        if wb_is_sensitive_header(pair.0) { return true }
+    }
+    false
+}
+
+priv fn wb_is_provider_domain(bs: [u8], n: u64) -> bool {
+    if wb_span_ends_ci(bs, 0u64, n, ".stripe.com")
+        || wb_span_ends_ci(bs, 0u64, n, ".paypal.com")
+        || wb_span_ends_ci(bs, 0u64, n, ".okta.com")
+        || wb_span_ends_ci(bs, 0u64, n, ".auth0.com")
+    {
+        return true
+    }
+    wb_span_eq_ci(bs, 0u64, n, "accounts.google.com")
+        || wb_span_eq_ci(bs, 0u64, n, "login.microsoftonline.com")
+        || wb_span_eq_ci(bs, 0u64, n, "appleid.apple.com")
+}
+
+priv fn wb_is_sensitive_subdomain_prefix(bs: [u8], label_end: u64) -> bool {
+    if label_end == 0u64 { return false }
+    let b0 = wb_lower(bs[0u64])
+    if b0 == 97u8 {
+        return wb_span_eq_ci(bs, 0u64, label_end, "auth")
+            || wb_span_eq_ci(bs, 0u64, label_end, "admin")
+            || wb_span_eq_ci(bs, 0u64, label_end, "accounts")
+            || wb_span_eq_ci(bs, 0u64, label_end, "account")
+    }
+    if b0 == 98u8 { return wb_span_eq_ci(bs, 0u64, label_end, "billing") }
+    if b0 == 99u8 { return wb_span_eq_ci(bs, 0u64, label_end, "checkout") }
+    if b0 == 108u8 { return wb_span_eq_ci(bs, 0u64, label_end, "login") }
+    if b0 == 111u8 { return wb_span_eq_ci(bs, 0u64, label_end, "oauth") }
+    if b0 == 112u8 {
+        return wb_span_eq_ci(bs, 0u64, label_end, "pay")
+            || wb_span_eq_ci(bs, 0u64, label_end, "payments")
+    }
+    if b0 == 115u8 {
+        return wb_span_eq_ci(bs, 0u64, label_end, "sso")
+            || wb_span_eq_ci(bs, 0u64, label_end, "signin")
+    }
+    false
+}
+
+priv fn wb_is_payment_or_auth_host(host: str) -> bool {
+    let bs: [u8] = host
+    let n = bs.len
+    if wb_is_provider_domain(bs, n) { return true }
+    let dot: u64 = 0u64
+    while dot < n && bs[dot] != 46u8 { dot += 1u64 }
+    dot < n && wb_is_sensitive_subdomain_prefix(bs, dot)
+}
+
+priv fn wb_match_sensitive_seg_raw(bs: [u8], s: u64, e: u64) -> bool {
+    let b0 = wb_lower(bs[s])
+    if b0 == 97u8 {
+        return wb_span_starts_ci(bs, s, e, "auth")
+            || wb_span_starts_ci(bs, s, e, "account")
+            || wb_span_starts_ci(bs, s, e, "admin")
+    }
+    if b0 == 98u8 { return wb_span_starts_ci(bs, s, e, "billing") }
+    if b0 == 99u8 { return wb_span_starts_ci(bs, s, e, "checkout") }
+    if b0 == 108u8 { return wb_span_starts_ci(bs, s, e, "login") }
+    if b0 == 111u8 { return wb_span_starts_ci(bs, s, e, "oauth") }
+    if b0 == 112u8 {
+        return wb_span_starts_ci(bs, s, e, "payment")
+            || wb_span_eq_ci(bs, s, e, "pay")
+            || wb_span_starts_ci(bs, s, e, "pay-")
+            || wb_span_starts_ci(bs, s, e, "pay_")
+    }
+    if b0 == 115u8 { return wb_span_starts_ci(bs, s, e, "signin") }
+    if b0 == 119u8 { return wb_span_starts_ci(bs, s, e, "webhook") }
+    false
+}
+
+priv fn wb_is_sensitive_segment(bs: [u8], s: u64, e: u64) -> bool {
+    if s >= e { return false }
+    if !wb_has_byte(bs, s, e, 37u8) {
+        return wb_match_sensitive_seg_raw(bs, s, e)
+    }
+    let decoded = wb_pct_decode_span(bs, s, e)
+    let dv = decoded.view_of()
+    dv.len > 0u64 && wb_match_sensitive_seg_raw(dv, 0u64, dv.len)
+}
+
+priv fn wb_match_sensitive_qkey_raw(bs: [u8], s: u64, e: u64) -> bool {
+    wb_span_eq_ci(bs, s, e, "code")
+        || wb_span_contains_ci(bs, s, e, "token")
+        || wb_span_contains_ci(bs, s, e, "session")
+        || wb_span_contains_ci(bs, s, e, "key")
+}
+
+priv fn wb_is_sensitive_query_key(bs: [u8], s: u64, e: u64) -> bool {
+    if s >= e { return false }
+    if !wb_has_byte(bs, s, e, 37u8) {
+        return wb_match_sensitive_qkey_raw(bs, s, e)
+    }
+    let decoded = wb_pct_decode_span(bs, s, e)
+    let dv = decoded.view_of()
+    dv.len > 0u64 && wb_match_sensitive_qkey_raw(dv, 0u64, dv.len)
+}
+
+priv fn wb_has_sensitive_query(bs: [u8], start: u64) -> bool {
+    let n = bs.len
+    let pos = start
+    while pos < n {
+        let end = pos
+        while end < n && bs[end] != 38u8 && bs[end] != 35u8 && bs[end] != 63u8 {
+            end += 1u64
+        }
+        let eq = pos
+        while eq < end && bs[eq] != 61u8 { eq += 1u64 }
+        if eq < end && wb_is_sensitive_query_key(bs, pos, eq) {
+            return true
+        }
+        pos = end + 1u64
+    }
+    false
+}
+
+
+priv fn wb_has_inline_kv(bs: [u8], end: u64) -> bool {
+    if !wb_has_byte(bs, 0u64, end, 61u8) { return false }
+    wb_span_contains_ci(bs, 0u64, end, "token=")
+        || wb_span_contains_ci(bs, 0u64, end, "session=")
+        || wb_span_contains_ci(bs, 0u64, end, "key=")
+        || wb_span_contains_ci(bs, 0u64, end, "code=")
+}
+
+priv fn wb_has_sensitive_path(path: str) -> bool {
+    let bs: [u8] = path
+    let q_pos = bs.len
+    let pos: u64 = 0u64
+    while pos < q_pos {
+        while pos < q_pos && bs[pos] == 47u8 { pos += 1u64 }
+        let seg_e = pos
+        while seg_e < q_pos && bs[seg_e] != 47u8 { seg_e += 1u64 }
+        if wb_is_sensitive_segment(bs, pos, seg_e) { return true }
+        pos = seg_e
+    }
+    wb_has_inline_kv(bs, q_pos)
+}
+
+priv fn wb_fence_block(outcome: TlsFenceOutcome, host: str, reason: str) -> TlsFenceCheck {
+    TlsFenceCheck { outcome: outcome, normalized_host: host.clone(), reason: reason.clone() }
+}
+
+// Check encoded words against the upstream policy too. Keep reserved delimiters and
+// escaped whitespace unchanged so ordinary escaped document names still work.
+priv fn wb_decoded_policy_url(url: str) -> str {
+    let bs: [u8] = url
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == 37u8 && i + 2u64 < bs.len {
+            let hi = wb_hex_val(bs[i + 1u64])
+            let lo = wb_hex_val(bs[i + 2u64])
+            if hi < 16u8 && lo < 16u8 {
+                let b = (hi << 4u8) | lo
+                if wb_policy_char(b) {
+                    out.push_byte(b)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn wb_policy_char(b: u8) -> bool {
+    let lower = wb_lower(b)
+    (lower >= 97u8 && lower <= 122u8) || (b >= 48u8 && b <= 57u8)
+        || b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8
+}
+
+/// Evaluates the fail-closed public-only TLS safety fence for Tier-1 `bareweb` and `webcrawl`.
+pub fn evaluate_public_tls_fence(url: str, headers: [(str, str)], has_auth_context: bool) -> TlsFenceCheck {
+    if wb_url_has_shell_metachar(url) {
+        return wb_fence_block(.BlockedUnsafeUrl, "", "URL contains disallowed shell metacharacter")
+    }
+    let parsed = match parse_validated_outbound_raw(url, false) {
+        .Ok(p) => p
+        .Err(e) => return wb_fence_block(.BlockedUnsafeUrl, "", getzeny.otel.redact_sensitive(e))
+    }
+    if has_auth_context {
+        return wb_fence_block(.BlockedAuthOrPrivate, parsed.host, "authenticated context blocked by public-only TLS fence")
+    }
+    if wb_has_sensitive_headers(headers) {
+        return wb_fence_block(.BlockedAuthOrPrivate, parsed.host, "sensitive auth/session header blocked by public-only TLS fence")
+    }
+    if wb_is_payment_or_auth_host(parsed.host) {
+        return wb_fence_block(.BlockedAuthOrPrivate, parsed.host, "payment or identity processor host blocked by public-only TLS fence")
+    }
+    if wb_has_sensitive_path(parsed.path)
+        || wb_has_sensitive_query(parsed.query, 0u64)
+        || wb_has_sensitive_query(parsed.fragment, 0u64)
+    {
+        return wb_fence_block(.BlockedAuthOrPrivate, parsed.host, "auth/payment/account path or query parameter blocked by public-only TLS fence")
+    }
+    let bk = bloodkit.browser.check_tier1_public_url(url, false)
+    if !bk.allowed {
+        let outcome = if bk.decision is .BlockUnsafeOrPrivateHost {
+            TlsFenceOutcome.BlockedUnsafeUrl
+        } else {
+            TlsFenceOutcome.BlockedAuthOrPrivate
+        }
+        return wb_fence_block(outcome, parsed.host, getzeny.otel.redact_sensitive(bk.reason))
+    }
+    if url.contains("%") && !bloodkit.browser.check_tier1_public_url(wb_decoded_policy_url(url), false).allowed {
+        return wb_fence_block(.BlockedAuthOrPrivate, parsed.host, "encoded private surface blocked by public-only TLS fence")
+    }
+    TlsFenceCheck {
+        outcome: .AllowPublic,
+        normalized_host: parsed.host,
+        reason: "public https url allowed",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path, Ref ID & Safe Toolchain Binary Discovery
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn wb_is_shell_meta_byte(b: u8) -> bool {
+    if b < 64u8 {
+        return ((WB_SHELL_META_LO >> b.to_u64()) & 1u64) != 0u64
+    }
+    if b < 128u8 {
+        return ((WB_SHELL_META_HI >> (b - 64u8).to_u64()) & 1u64) != 0u64
+    }
+    false
+}
+
+priv fn wb_is_safe_path_bytes(path: str, reject_shell_meta: bool) -> bool {
+    let bs: [u8] = path
+    let n = bs.len
+    if n == 0u64 || n > WB_MAX_PATH_LEN || bs[0u64] == 45u8 { return false }
+    let seg_len: u64 = 0u64
+    let dots: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 || b == 92u8 { return false }
+        if reject_shell_meta && wb_is_shell_meta_byte(b) { return false }
+        if b == 47u8 {
+            if seg_len == 2u64 && dots == 2u64 { return false }
+            seg_len = 0u64
+            dots = 0u64
+        } else {
+            seg_len += 1u64
+            if b == 46u8 { dots += 1u64 }
+        }
+        i += 1u64
+    }
+    !(seg_len == 2u64 && dots == 2u64)
+}
+
+priv fn wb_is_valid_ref_id(ref_id: str) -> bool {
+    let bs: [u8] = ref_id
+    if bs.len == 0u64 || bs.len > WB_MAX_REF_ID_LEN || bs[0u64] == 45u8 { return false }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        let alnum = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+        let extra = b == 95u8 || b == 46u8 || b == 58u8 || b == 45u8
+        if !alnum && !extra { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wb_try_pair_in_dir(dir: str, primary: str, alt: str) -> str needs { std.sys.Fs } {
+    if !wb_is_safe_path_bytes(dir, true) { return "" }
+    let c1 = std.path.join(dir, primary)
+    if wb_is_safe_path_bytes(c1, true) && fs_path_exists(c1) { return c1 }
+    if !alt.is_empty() {
+        let c2 = std.path.join(dir, alt)
+        if wb_is_safe_path_bytes(c2, true) && fs_path_exists(c2) { return c2 }
+    }
+    ""
+}
+
+priv fn wb_resolve_tool_binary(env_key: str, bin_name: str, alt_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var(env_key) is .Some(raw) {
+        let clean = raw.trim()
+        if wb_is_safe_path_bytes(clean, true) && fs_path_exists(clean) { return clean }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let local_bin = std.path.join(home.trim(), ".local/bin")
+        let hit = wb_try_pair_in_dir(local_bin, bin_name, alt_name)
+        if !hit.is_empty() { return hit }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            let hit = wb_try_pair_in_dir(dir.trim(), bin_name, alt_name)
+            if !hit.is_empty() { return hit }
+        }
+    }
+    ""
+}
+
+priv fn wb_run_argv(bin: str, args: Vec<str>, timeout_ms: u64) -> (bool, str, str) needs { std.sys.Process } {
+    let full_argv: Vec<str> = [bin.clone()]
+    let i: u64 = 0u64
+    while i < args.len() {
+        full_argv.push(args[i].clone())
+        i += 1u64
+    }
+    let hard_ns = (timeout_ms + 5_000u64) * 1_000_000u64
+    let cmd = std.sys.argv_command(full_argv)
+    std.sys.timeout(mut cmd, hard_ns)
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.stdout = std.sys.Stream.Capture
+    try {
+        let o = std.sys.Process.run_status(cmd)?
+        if o.timed_out { return (false, "", "subprocess timed out") }
+        if !exit_ok(o.status) {
+            let err = getzeny.otel.redact_sensitive(o.stderr.trim())
+            return (false, o.stdout, if err.is_empty() { "subprocess exited non-zero" } else { err })
+        }
+        (true, o.stdout, "")
+    } catch {
+        std.sys.IoError { kind, path } => (false, "", getzeny.otel.redact_sensitive("process error: ${kind} ${path}"))
+    }
+}
+
+/// Probes host availability of `bareweb` and `bloodkit-crawl` (`webcrawl`) binaries safely.
+pub fn web_bridge_doctor() -> WebBridgeToolchain needs { std.sys.Fs, std.sys.Env } {
+    let bw = wb_resolve_bareweb_bin()
+    let wc = wb_resolve_tool_binary("BLOODKIT_WEBCRAWL_BIN", "bloodkit-crawl", "webcrawl")
+    WebBridgeToolchain {
+        bareweb_path: bw.clone(),
+        webcrawl_path: wc.clone(),
+        bareweb_ok: !bw.is_empty(),
+        webcrawl_ok: !wc.is_empty(),
+    }
+}

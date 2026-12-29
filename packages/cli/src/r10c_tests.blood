@@ -1,0 +1,146 @@
+/// Round 10C regression tests for `spine.cli` (`cl-9901`):
+/// Folder-layout DAG field access false-positive & TIER_CAPS_FORBIDDEN wiring,
+/// flat-layout multi-std.sys & multiline needs{}, gen --out AGENT-MAP & relative --contract,
+/// bundle default dist build, doctor ai money_gated, and widen_package_caps preservation.
+namespace spine.cli
+
+priv fn r10c_cmd(argv: Vec<str>) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    dispatch_cli(argv.view_of())
+}
+
+test "r10c: folder-layout check-dag ignores struct fields hc.app/resp.data/req.domain and enforces TIER_CAPS_FORBIDDEN" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-r10c-dag")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "field-app")
+        assert r10c_cmd(["new", "field-app", "--profile", "saas", "--out", proj.clone()]).code == 0u8
+
+        // Ordinary struct field accesses hc.app, resp.data, req.domain must NOT false-trigger UPWARD_IMPORT
+        std.sys.write_text(
+            std.path.join(proj, "contracts/mod.blood"),
+            "namespace field_app.contracts\npub struct HealthContract { pub app: str\n pub data: str\n pub domain: str }\npub fn summarize(hc: HealthContract, resp: HealthContract, req: HealthContract) -> str { \"${"$"}{hc.app}:${"$"}{resp.data}:${"$"}{req.domain}\" }\n",
+        )?
+        let ok_fields = r10c_cmd(["check-dag", proj.clone(), "--json"])
+        assert ok_fields.code == 0u8
+        assert ok_fields.body.contains("\"ok\":true")
+
+        // Real qualified upward reference <pkg>.data.<sym> without import MUST still trigger UPWARD_IMPORT
+        std.sys.write_text(
+            std.path.join(proj, "domain/mod.blood"),
+            "namespace field_app.domain\npub fn sneak() -> str { field_app.data.DEFAULT_DB_FILENAME }\n",
+        )?
+        let bad_qual = r10c_cmd(["check-dag", proj.clone(), "--json"])
+        assert bad_qual.code == 2u8
+        assert bad_qual.body.contains("\"rule\":\"UPWARD_IMPORT\"")
+
+        // Pure-tier host caps in folder-layout domain/ MUST trigger TIER_CAPS_FORBIDDEN
+        std.sys.write_text(
+            std.path.join(proj, "domain/mod.blood"),
+            "namespace field_app.domain\npub fn impure() -> str needs { std.sys.Fs } { \"nope\" }\n",
+        )?
+        let bad_caps = r10c_cmd(["check-dag", proj, "--json"])
+        assert bad_caps.code == 2u8
+        assert bad_caps.body.contains("\"rule\":\"TIER_CAPS_FORBIDDEN\"")
+    }
+}
+
+test "r10c: flat-layout check-dag scans all std.sys occurrences per line and multiline/whitespace needs clauses" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-r10c-flat")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        // Multiline and no-space needs clauses
+        let ml = "pub fn a()\n  needs{\n    std.sys.Fs,\n    std.sys.Clock\n  } {\n}\n"
+        let caps = declared_caps(ml)
+        assert caps.len() == 2u64
+        assert caps.contains("std.sys.Fs")
+        assert caps.contains("std.sys.Clock")
+
+        let app = std.path.join(root, "flat")
+        let src = std.path.join(app, "src")
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.write_text(std.path.join(src, "contracts.blood"), "namespace flat_r10c\npub struct X { pub id: str }\n")?
+        let live_tok = "std.sys.Fs.${"Live"}"
+        std.sys.write_text(
+            std.path.join(src, "data.blood"),
+            "namespace flat_r10c\npub fn f() needs { std.sys.Clock } { let _ = ${live_tok} }\n",
+        )?
+        std.sys.write_text(std.path.join(src, "main.blood"), "namespace flat_r10c\nfn main() { () }\n")?
+
+        let rep = r10c_cmd(["check-dag", app, "--json"])
+        assert rep.code == 2u8
+        assert rep.body.contains("\"rule\":\"LIVE_WIRING_OUTSIDE_APP\"")
+    }
+}
+
+test "r10c: spine gen --out redirects AGENT-MAP.json and resolves relative --contract against --dir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-r10c-gen")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "gen-out-app")
+        assert r10c_cmd(["new", "gen-out-app", "--profile", "saas", "--out", proj.clone()]).code == 0u8
+
+        let sentinel = "{\"sentinel\":true}\n"
+        let proj_agent_map = std.path.join(proj, "AGENT-MAP.json")
+        std.sys.write_text(proj_agent_map.clone(), sentinel.clone())?
+
+        let custom_contract = std.path.join(proj, "contracts/custom.contract.json")
+        let orig_contract = read_text_quiet(std.path.join(proj, "contracts/app.contract.json"))
+        std.sys.write_text(custom_contract, orig_contract)?
+
+        let preview = std.path.join(root, "preview-out")
+        let res = r10c_cmd(["gen", "--dir", proj, "--contract", "contracts/custom.contract.json", "--out", preview.clone(), "--json"])
+        assert res.code == 0u8
+        assert file_exists(std.path.join(preview, "AGENT-MAP.json"))
+        assert file_exists(std.path.join(preview, "openapi.json"))
+        // Original project AGENT-MAP.json must NOT be overwritten when --out is specified
+        assert read_text_quiet(proj_agent_map) == sentinel
+    }
+}
+
+test "r10c: spine bundle builds into <dir>/dist when --out is omitted without --dry-run" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-r10c-bundle")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "desk-default")
+        assert r10c_cmd(["new", "desk-default", "--name", "Desk Default", "--profile", "desktop", "--out", proj.clone()]).code == 0u8
+
+        let res = r10c_cmd(["bundle", "--dir", proj.clone(), "--json"])
+        assert res.code == 0u8
+        assert !res.body.contains("\"dry_run\":true")
+        assert file_exists(std.path.join(proj, "dist/Desk Default.app/Contents/Info.plist"))
+        assert file_exists(std.path.join(proj, "dist/Desk Default.app/Contents/MacOS/Desk Default"))
+    }
+}
+
+test "r10c: spine doctor enforces money_gated=true for ai profile" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-r10c-ai")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "bad-ai")
+        assert r10c_cmd(["new", "bad-ai", "--profile", "ai", "--out", proj.clone()]).code == 0u8
+        let man_path = std.path.join(proj, "spine.toml")
+        let man_txt = read_text_quiet(man_path)
+        std.sys.write_text(man_path, man_txt.replace("money_gated = true", "money_gated = false"))?
+
+        let doc = r10c_cmd(["doctor", "--dir", proj, "--json"])
+        assert doc.code == 2u8
+        assert doc.body.contains("\"violation\":\"money_gate_disabled\"")
+    }
+}
+
+test "r10c: widen_package_caps preserves non-allowlist capabilities like .Poll and .Dns" {
+    let pkg = "Package {\n    name: \"demo\"\n    caps: [.Fs, .Poll, .Dns]\n    deps: []\n}\n"
+    let dep = "        Dep { name: \"getzeny.otel\", caps: [.Fs, .Clock, .Net] }"
+    let next = widen_package_caps(pkg, dep)
+    assert next.contains("caps: [.Fs, .Clock, .Net, .Poll, .Dns]")
+}

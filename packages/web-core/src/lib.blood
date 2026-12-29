@@ -1,0 +1,13 @@
+namespace getzeny.web_core
+
+pub fn package_name() -> str {
+    "getzeny.web_core"
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    bloodkit.http.ascii_lower_str(s)
+}

@@ -1,0 +1,663 @@
+namespace getzeny.web_core
+
+// Live loopback tests and benchmarks for cl-a44d:
+// 1. Generic DB-less + linear-state serve_polled_async_listener<S: ?Discard> + minimal effects + close_db
+// 2. Write-timeout observability via PolledContext.take_write_timeouts
+// 3. Fresh-idle grace / accept-backlog backpressure at max_conns (12-client burst at cap=4 + grace expiry)
+// 4. Pre-100-Continue host/auth guard (serve_polled_async_listener_guarded + cfg.allowed_hosts)
+// 5. Dynamic next-tick wake budget (PolledContext.set_next_tick_ms) + RFC 9110 304 wire framing
+
+priv struct GenericAppState {
+    hits: u64 = 0u64
+    ticks: u64 = 0u64
+    parked_token: u64 = 0u64
+    parked_done: u64 = 0u64
+    wake_fd: i32 = -1i32
+    sse_pulls: u64 = 0u64
+    paths: Vec<str> = []
+}
+
+priv linear struct LinearAppState {
+    db: bsqlite.Database
+    hits: u64 = 0u64
+}
+
+priv fn async_v2_connect(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: port }
+    try { .Some(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn async_v2_send(fd: std.os.Fd, s: str) -> bool needs { std.sys.Net } {
+    let bs = std.bytes.of_str(s)
+    try {
+        let _ = std.sys.Net.send(fd, bs.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn async_v2_read_all(fd: std.os.Fd, timeout_ms: i64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let deadline = now_ms() + timeout_ms
+    while now_ms() < deadline {
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, 16_384u64)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(0u64) => break
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if !(kind is .WouldBlock) { break }
+                std.time.sleep(std.time.millis(2i64))
+            }
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn async_v2_read_until(fd: std.os.Fd, needle: str, timeout_ms: i64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let deadline = now_ms() + timeout_ms
+    while now_ms() < deadline {
+        let cur = std.text.from_utf8_lossy(buf.view_of())
+        if cur.contains(needle) { return cur }
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, 4096u64)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(0u64) => break
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if !(kind is .WouldBlock) { break }
+                std.time.sleep(std.time.millis(2i64))
+            }
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn async_v2_fd_count() -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.list("/proc/self/fd") {
+        .Ok(entries) => entries.len()
+        .Err(_) => 0u64
+    }
+}
+
+/// Proves minimal effects: NO Stdio, NO Random, NO Env required by serve_polled_async_listener<S>.
+priv fn run_minimal_effects_server(
+    listener: std.os.Fd,
+    wake_fd: i32,
+    cfg: PolledServerConfig,
+) -> (Result<u64, str>, GenericAppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let st = GenericAppState { wake_fd: wake_fd }
+    let res = serve_polled_async_listener(
+        listener,
+        mut st,
+        cfg,
+        |mut s, move req, mut ctx| {
+            s.hits += 1u64
+            s.paths.push(req.path.clone())
+            if req.path == "/park" {
+                let tok = ctx.alloc_park_token()
+                s.parked_token = tok
+                let _ = ctx.register_extra_fd(s.wake_fd, 99u64, .Read)
+                return .Park(tok)
+            }
+            if req.path == "/sse" {
+                return .Reply(sse_stream_response("feed", 0u64))
+            }
+            .Reply(json_response(200u16, "{\"hits\":${s.hits}}"))
+        },
+        |mut s, move evs, mut ctx| {
+            s.ticks += 1u64
+            for ev in evs {
+                if ev.tag == 99u64 && s.parked_token > 0u64 {
+                    let fd = std.os.from_raw(ev.raw_fd)
+                    let sink = std.bytes.Bytes.with_capacity(64u64)
+                    let _ = try std.sys.Net.recv_upto(fd, mut sink, 64u64)
+                    let _r = std.os.into_raw(move fd)
+                    let _ = ctx.unregister_extra_fd(ev.raw_fd)
+                    let tok = s.parked_token
+                    s.parked_token = 0u64
+                    if ctx.complete_parked(tok, json_response(200u16, "{\"parked\":true}")) {
+                        s.parked_done += 1u64
+                    }
+                }
+            }
+        },
+        |mut s, move stream| {
+            s.sse_pulls += 1u64
+            SseTick { frames: format_sse_frame("tick", "{\"n\":${s.sse_pulls},\"k\":\"${stream.key}\"}"), cursor: stream.cursor + 1u64, done: true }
+        },
+    )
+    (res, st)
+}
+
+/// Proves effect polymorphism with std.sys.Env inside handler and on_tick.
+priv fn run_env_effect_server(
+    listener: std.os.Fd,
+    cfg: PolledServerConfig,
+) -> (Result<u64, str>, u64, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let st = GenericAppState {}
+    let res = serve_polled_async_listener(
+        listener,
+        mut st,
+        cfg,
+        |mut s, move _req, mut _ctx| {
+            s.hits += 1u64
+            let _env = std.sys.Env.var("PATH")
+            .Reply(json_response(200u16, "{\"env_ok\":true}"))
+        },
+        |mut s, move _evs, mut _ctx| {
+            s.ticks += 1u64
+            let _env = std.sys.Env.var("HOME")
+        },
+        |_s, move _stream| { sse_tick_done() },
+    )
+    (res, st.hits, st.ticks)
+}
+
+test "cl-a44d: generic DB-less serve_polled_async_listener<S>, linear state, close_db, and minimal/Signals effects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. DB-less generic state shared across handler, on_tick, and sse_pull with minimal effects.
+        let (listener, port) = bind_tcp_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let (wake_l, wake_port) = bind_tcp_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move wake_l)
+        let wake_w = async_v2_connect(wake_port)
+        let .Some(wake_writer) = move wake_w else { assert false; return }
+        defer std.sys.Net.close_quiet(move wake_writer)
+        let wake_reader = std.sys.Net.accept(wake_l)?
+        let _nb = try std.sys.Net.set_nonblocking(wake_reader, true)
+        let wake_raw = wake_reader.borrow().raw_fd()
+        defer std.sys.Net.close_quiet(move wake_reader)
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            max_requests: 3u64,
+            sse_tick_ms: 15i64,
+            tick_interval_ms: 20i64,
+        }
+        scope {
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    run_minimal_effects_server(listener, wake_raw, cfg)
+                }
+            }
+            let .Some(c1) = move async_v2_connect(port) else { assert false; return }
+            defer std.sys.Net.close_quiet(move c1)
+            assert async_v2_send(c1, "GET /park HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            std.time.sleep(std.time.millis(25i64))
+            assert async_v2_send(wake_writer, "go")
+            let r1 = async_v2_read_all(c1, 1500i64)
+            assert r1.starts_with("HTTP/1.1 200 OK") && r1.contains("\"parked\":true")
+
+            let .Some(c2) = move async_v2_connect(port) else { assert false; return }
+            defer std.sys.Net.close_quiet(move c2)
+            assert async_v2_send(c2, "GET /sse HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            let r2 = async_v2_read_all(c2, 1500i64)
+            assert r2.starts_with("HTTP/1.1 200 OK") && r2.contains("event: tick") && r2.contains("\"k\":\"feed\"")
+
+            let .Some(c3) = move async_v2_connect(port) else { assert false; return }
+            defer std.sys.Net.close_quiet(move c3)
+            assert async_v2_send(c3, "GET /ok HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            let r3 = async_v2_read_all(c3, 1500i64)
+            assert r3.starts_with("HTTP/1.1 200 OK") && r3.contains("\"hits\":3")
+
+            let joined = std.tasks.Task.join_ok(move srv)
+            assert joined.0 is .Ok(3u64)
+            assert joined.1.hits == 3u64
+            assert joined.1.parked_done == 1u64
+            assert joined.1.sse_pulls == 1u64
+            assert joined.1.ticks >= 1u64
+            assert joined.1.paths.len() == 3u64
+        }
+
+        // 2. Linear state struct (<S: ?Discard>) + exported close_db.
+        let (l2, p2) = bind_tcp_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l2)
+        let cfg2 = PolledServerConfig { host: "127.0.0.1", port: p2, max_requests: 1u64 }
+        scope {
+            let srv2 = fork {
+                provide { std.sys.Poll.Live } {
+                    match move try open_memory_db() {
+                        .Err(_) => (Result<u64, str>.Err("open"), 0u64)
+                        .Ok(db) => {
+                            let _ = try db.exec("CREATE TABLE items (v TEXT)")
+                            let lin = LinearAppState { db: move db }
+                            let res = serve_polled_async_listener(
+                                l2,
+                                mut lin,
+                                cfg2,
+                                |mut s, move _req, mut _ctx| {
+                                    s.hits += 1u64
+                                    let _ = try s.db.exec("INSERT INTO items (v) VALUES ('ok')")
+                                    .Reply(json_response(200u16, "{\"lin\":${s.hits}}"))
+                                },
+                                |_s, move _evs, mut _ctx| { () },
+                                |_s, move _stream| { sse_tick_done() },
+                            )
+                            let LinearAppState { db: done_db, hits } = move lin
+                            close_db(move done_db)
+                            (res, hits)
+                        }
+                    }
+                }
+            }
+            let .Some(cl) = move async_v2_connect(p2) else { assert false; return }
+            defer std.sys.Net.close_quiet(move cl)
+            assert async_v2_send(cl, "GET /lin HTTP/1.1\r\nHost: 127.0.0.1:${p2}\r\nConnection: close\r\n\r\n")
+            let rl = async_v2_read_all(cl, 1500i64)
+            assert rl.starts_with("HTTP/1.1 200 OK") && rl.contains("\"lin\":1")
+            let j2 = std.tasks.Task.join_ok(move srv2)
+            assert j2.0 is .Ok(1u64) && j2.1 == 1u64
+        }
+
+        // 3. Effect-polymorphic std.sys.Env inside handler and on_tick (run on main thread since Env is non-shareable).
+        let (l3, p3) = bind_tcp_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l3)
+        let cfg3 = PolledServerConfig { host: "127.0.0.1", port: p3, max_requests: 1u64 }
+        let .Some(cs) = move async_v2_connect(p3) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cs)
+        assert async_v2_send(cs, "GET /env HTTP/1.1\r\nHost: 127.0.0.1:${p3}\r\nConnection: close\r\n\r\n")
+        let j3 = provide { std.sys.Poll.Live } { run_env_effect_server(l3, cfg3) }
+        let rs = async_v2_read_all(cs, 1500i64)
+        assert rs.starts_with("HTTP/1.1 200 OK") && rs.contains("\"env_ok\":true")
+        assert j3.0 is .Ok(1u64) && j3.1 == 1u64 && j3.2 >= 1u64
+    }
+}
+
+priv fn make_4mb_payload() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4_194_304u64)
+    b.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    while b.len() < 4_194_304u64 {
+        let cur = b.len()
+        let need = std.num.min(cur, 4_194_304u64 - cur)
+        let chunk = std.bytes.Bytes.with_capacity(need)
+        chunk.push_bytes(b.view_of()[0u64..need])
+        b.push_bytes(chunk.view_of())
+    }
+    b.into_vec()
+}
+
+priv struct WriteTimeoutState {
+    big_body: Vec<u8>
+    timeouts: Vec<u64> = []
+}
+
+test "cl-a44d: PolledContext.take_write_timeouts reports stalled writers with zero HoL and zero FD leak" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fds_before = async_v2_fd_count()
+        {
+            let (listener, port) = bind_tcp_listener("127.0.0.1", 0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let stop = std.sync.Atomic.new(false)
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                write_timeout_ms: 140i64,
+                tick_interval_ms: 25i64,
+            }
+            scope {
+                let srv = fork {
+                    provide { std.sys.Poll.Live } {
+                        let st = WriteTimeoutState { big_body: make_4mb_payload() }
+                        let res = serve_polled_async_listener(
+                            listener,
+                            mut st,
+                            cfg,
+                            |mut s, move req, mut _ctx| {
+                                if req.path == "/big" {
+                                    return .Reply(HttpResponse {
+                                        status: 200u16,
+                                        status_text: "OK",
+                                        content_type: "application/octet-stream",
+                                        body_bytes: s.big_body.clone(),
+                                    })
+                                }
+                                .Reply(json_response(200u16, "{\"ok\":true}"))
+                            },
+                            |mut s, move _evs, mut ctx| {
+                                let dropped = ctx.take_write_timeouts()
+                                for rem in dropped { s.timeouts.push(rem) }
+                                // Second call in same tick must be drained empty.
+                                assert ctx.take_write_timeouts().is_empty()
+                                if stop.load(std.sync.Ordering.Acquire) { ctx.request_stop() }
+                            },
+                            |_s, move _stream| { sse_tick_done() },
+                        )
+                        (res, st.timeouts)
+                    }
+                }
+
+                // Stalled reader requests 4 MiB and NEVER reads -> fills socket buffer & times out.
+                let .Some(stalled) = move async_v2_connect(port) else { assert false; return }
+                assert async_v2_send(stalled, "GET /big HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+                std.time.sleep(std.time.millis(30i64))
+
+                // Concurrent /healthz must stay instant (no HoL blocking).
+                let t0 = now_ms()
+                let .Some(hz) = move async_v2_connect(port) else { std.sys.Net.close_quiet(move stalled); assert false; return }
+                assert async_v2_send(hz, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+                let hz_resp = async_v2_read_all(hz, 1000i64)
+                let hz_ms = now_ms() - t0
+                std.sys.Net.close_quiet(move hz)
+                assert hz_resp.starts_with("HTTP/1.1 200 OK")
+                assert hz_ms < 250i64
+
+                // Wait past write_timeout_ms so expire_pending drops the stalled writer and on_tick observes it.
+                std.time.sleep(std.time.millis(220i64))
+                std.sys.Net.close_quiet(move stalled)
+                stop.store(true, std.sync.Ordering.Release)
+
+                let (res, timeouts) = std.tasks.Task.join_ok(move srv)
+                assert res is .Ok(_)
+                assert timeouts.len() == 1u64
+                assert timeouts[0u64] > 0u64
+            }
+        }
+        if fds_before > 0u64 {
+            assert async_v2_fd_count() == fds_before
+        }
+    }
+}
+
+test "cl-a44d: fresh_idle_grace_ms serves 12-client connect burst at max_conns=4 from backlog and evicts after grace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fds_before = async_v2_fd_count()
+        {
+            let (listener, port) = bind_tcp_listener("127.0.0.1", 0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let stop = std.sync.Atomic.new(false)
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                max_conns: 4u64,
+                idle_cap: 4u64,
+                fresh_idle_grace_ms: 80i64,
+                tick_interval_ms: 20i64,
+            }
+            scope {
+                let srv = fork {
+                    provide { std.sys.Poll.Live } {
+                        let st = GenericAppState {}
+                        serve_polled_async_listener(
+                            listener,
+                            mut st,
+                            cfg,
+                            |mut s, move _req, mut _ctx| {
+                                s.hits += 1u64
+                                .Reply(json_response(200u16, "{\"n\":${s.hits}}"))
+                            },
+                            |_s, move _evs, mut ctx| {
+                                if stop.load(std.sync.Ordering.Acquire) { ctx.request_stop() }
+                            },
+                            |_s, move _stream| { sse_tick_done() },
+                        )
+                    }
+                }
+
+                // Part A: 12 clients connect before sending ANY request byte (3x max_conns=4).
+                let held = Vec.new<i32>()
+                for _ in 0u64..12u64 {
+                    if move async_v2_connect(port) is .Some(s) {
+                        held.push(std.os.into_raw(move s))
+                    }
+                }
+                assert held.len() == 12u64
+                std.time.sleep(std.time.millis(10i64))
+                for raw in held {
+                    let fd = std.os.from_raw(raw)
+                    let _ = async_v2_send(fd, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+                    let _keep = std.os.into_raw(move fd)
+                }
+                let ok_count = 0u64
+                for raw in held {
+                    let fd = std.os.from_raw(raw)
+                    if async_v2_read_all(fd, 2000i64).starts_with("HTTP/1.1 200 OK") {
+                        ok_count += 1u64
+                    }
+                    std.sys.Net.close_quiet(move fd)
+                }
+                assert ok_count == 12u64
+
+                // Part B: 4 silent idle clients outlive fresh_idle_grace_ms (80ms) -> 5th client succeeds.
+                let sleepers = Vec.new<i32>()
+                for _ in 0u64..4u64 {
+                    if move async_v2_connect(port) is .Some(s) {
+                        sleepers.push(std.os.into_raw(move s))
+                    }
+                }
+                std.time.sleep(std.time.millis(110i64))
+                let .Some(fifth) = move async_v2_connect(port) else { assert false; return }
+                assert async_v2_send(fifth, "GET /after-grace HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+                let r5 = async_v2_read_all(fifth, 1500i64)
+                std.sys.Net.close_quiet(move fifth)
+                for raw in sleepers { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+                assert r5.starts_with("HTTP/1.1 200 OK")
+
+                stop.store(true, std.sync.Ordering.Release)
+                assert std.tasks.Task.join_ok(move srv) is .Ok(13u64)
+            }
+        }
+        if fds_before > 0u64 {
+            assert async_v2_fd_count() == fds_before
+        }
+    }
+}
+
+priv struct GuardState {
+    api_token: str
+    guard_calls: u64 = 0u64
+    handler_calls: u64 = 0u64
+}
+
+test "cl-a44d: pre-100-Continue head_guard and allowed_hosts reject 401/403 without sending 100 Continue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_tcp_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.Atomic.new(false)
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            allowed_hosts: ["127.0.0.1:${port}", "localhost", "[::1]"],
+            tick_interval_ms: 20i64,
+        }
+        scope {
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    let st = GuardState { api_token: "Bearer top-secret" }
+                    let res = serve_polled_async_listener_guarded(
+                        listener,
+                        mut st,
+                        cfg,
+                        |mut s, move pre_req| {
+                            s.guard_calls += 1u64
+                            if pre_req.path.starts_with("/api/") && pre_req.auth_header != s.api_token {
+                                return .Some(error_response(401u16, "Unauthorized: invalid API token"))
+                            }
+                            if get_header(pre_req, "sec-fetch-site") == "cross-site" {
+                                return .Some(error_response(403u16, "Forbidden: cross-site"))
+                            }
+                            .None
+                        },
+                        |mut s, move req, mut _ctx| {
+                            s.handler_calls += 1u64
+                            .Reply(json_response(200u16, "{\"len\":${req.body.len()},\"path\":\"${req.path}\"}"))
+                        },
+                        |_s, move _evs, mut ctx| {
+                            if stop.load(std.sync.Ordering.Acquire) { ctx.request_stop() }
+                        },
+                        |_s, move _stream| { sse_tick_done() },
+                    )
+                    (res, st.guard_calls, st.handler_calls)
+                }
+            }
+
+            // 1. Untrusted Host with Expect: 100-continue -> 403 from allowed_hosts BEFORE 100 Continue.
+            let .Some(c1) = move async_v2_connect(port) else { assert false; return }
+            assert async_v2_send(c1, "POST /api/upload HTTP/1.1\r\nHost: evil.example\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n")
+            let r1 = async_v2_read_all(c1, 1000i64)
+            std.sys.Net.close_quiet(move c1)
+            assert r1.starts_with("HTTP/1.1 403") && !r1.contains("100 Continue")
+
+            // 2. Wrong port on port-pinned allowed_hosts entry -> 403 BEFORE 100 Continue.
+            let .Some(c1b) = move async_v2_connect(port) else { assert false; return }
+            assert async_v2_send(c1b, "POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n")
+            let r1b = async_v2_read_all(c1b, 1000i64)
+            std.sys.Net.close_quiet(move c1b)
+            assert r1b.starts_with("HTTP/1.1 403") && !r1b.contains("100 Continue")
+
+            // 3. Valid Host (localhost) but missing token with Expect: 100-continue -> 401 from head_guard BEFORE 100 Continue.
+            let .Some(c2) = move async_v2_connect(port) else { assert false; return }
+            assert async_v2_send(c2, "POST /api/upload HTTP/1.1\r\nHost: localhost:${port}\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n")
+            let r2 = async_v2_read_all(c2, 1000i64)
+            std.sys.Net.close_quiet(move c2)
+            assert r2.starts_with("HTTP/1.1 401") && !r2.contains("100 Continue")
+
+            // 4. Valid Host ([::1]) + valid token + split headers + Expect: 100-continue -> 100 Continue then 200 OK!
+            let .Some(c3) = move async_v2_connect(port) else { assert false; return }
+            assert async_v2_send(c3, "POST /api/upload HTTP/1.1\r\nHost: [::1]:${port}\r\nAuthorization: Bearer top-secret\r\n")
+            std.time.sleep(std.time.millis(15i64))
+            assert async_v2_send(c3, "Expect: 100-continue\r\nContent-Length: 10\r\nConnection: close\r\n\r\n")
+            let cont = async_v2_read_until(c3, "100 Continue\r\n\r\n", 1000i64)
+            assert cont.contains("HTTP/1.1 100 Continue\r\n\r\n")
+            assert async_v2_send(c3, "0123456789")
+            let r3 = async_v2_read_all(c3, 1000i64)
+            std.sys.Net.close_quiet(move c3)
+            assert r3.contains("HTTP/1.1 200 OK") && r3.contains("\"len\":10")
+
+            // 5. Single-packet GET with cross-site Sec-Fetch-Site -> 403 from head_guard, handler NOT called.
+            let .Some(c4) = move async_v2_connect(port) else { assert false; return }
+            assert async_v2_send(c4, "GET /api/data HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer top-secret\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n")
+            let r4 = async_v2_read_all(c4, 1000i64)
+            std.sys.Net.close_quiet(move c4)
+            assert r4.starts_with("HTTP/1.1 403")
+
+            // 6. Single-packet GET with valid token -> 200 OK, guard called once.
+            let .Some(c5) = move async_v2_connect(port) else { assert false; return }
+            assert async_v2_send(c5, "GET /api/data HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer top-secret\r\nConnection: close\r\n\r\n")
+            let r5 = async_v2_read_all(c5, 1000i64)
+            std.sys.Net.close_quiet(move c5)
+            assert r5.starts_with("HTTP/1.1 200 OK") && r5.contains("\"path\":\"/api/data\"")
+
+            stop.store(true, std.sync.Ordering.Release)
+            let (res, g_calls, h_calls) = std.tasks.Task.join_ok(move srv)
+            assert res is .Ok(6u64)
+            // Requests 1 & 1b rejected by static allowed_hosts; 2, 3, 4, 5 hit head_guard exactly once each (4 calls).
+            assert g_calls == 4u64
+            // Only requests 3 and 5 passed guard and reached handler (2 calls).
+            assert h_calls == 2u64
+        }
+    }
+}
+
+priv struct DynamicTickState {
+    busy: bool = false
+    idle_ticks: u64 = 0u64
+    busy_ticks: u64 = 0u64
+}
+
+test "cl-a44d: PolledContext.set_next_tick_ms toggles 5ms busy vs 250ms idle and 304 omits Content-Length/Content-Type" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_tcp_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.Atomic.new(false)
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            tick_interval_ms: 250i64,
+        }
+        scope {
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    let st = DynamicTickState {}
+                    let res = serve_polled_async_listener(
+                        listener,
+                        mut st,
+                        cfg,
+                        |mut s, move req, mut ctx| {
+                            if req.path == "/busy-on" {
+                                s.busy = true
+                                ctx.set_next_tick_ms(5i64)
+                                return .Reply(json_response(200u16, "{\"busy\":true}"))
+                            }
+                            if req.path == "/busy-off" {
+                                s.busy = false
+                                return .Reply(json_response(200u16, "{\"busy\":false}"))
+                            }
+                            if req.path == "/asset" {
+                                return .Reply(not_modified_response("W/\"v1\"", "public, max-age=60"))
+                            }
+                            if req.path == "/asset-bad-body" {
+                                return .Reply(HttpResponse {
+                                    status: 304u16,
+                                    status_text: "Not Modified",
+                                    content_type: "",
+                                    body: "MUST-NOT-BE-SENT",
+                                    extra_headers: "ETag: \"v2\"\r\n",
+                                })
+                            }
+                            .Reply(json_response(200u16, "{\"ok\":true}"))
+                        },
+                        |mut s, move _evs, mut ctx| {
+                            if s.busy {
+                                s.busy_ticks += 1u64
+                                ctx.set_next_tick_ms(5i64)
+                            } else {
+                                s.idle_ticks += 1u64
+                            }
+                            if stop.load(std.sync.Ordering.Acquire) { ctx.request_stop() }
+                        },
+                        |_s, move _stream| { sse_tick_done() },
+                    )
+                    (res, st.idle_ticks, st.busy_ticks)
+                }
+            }
+
+            // 1. Live RFC 9110 304 wire framing (empty body, no Content-Length, no Content-Type).
+            let .Some(c304) = move async_v2_connect(port) else { assert false; return }
+            assert async_v2_send(c304, "GET /asset HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            let r304 = async_v2_read_all(c304, 1000i64)
+            std.sys.Net.close_quiet(move c304)
+            assert r304.starts_with("HTTP/1.1 304 Not Modified\r\n")
+            assert r304.contains("ETag: W/\"v1\"\r\n")
+            assert !r304.contains("Content-Length:")
+            assert !r304.contains("Content-Type:")
+            assert r304.ends_with("\r\n\r\n")
+
+            // 2. 304 with accidental non-empty body never sends body bytes on the wire.
+            let .Some(c304b) = move async_v2_connect(port) else { assert false; return }
+            assert async_v2_send(c304b, "GET /asset-bad-body HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            let r304b = async_v2_read_all(c304b, 1000i64)
+            std.sys.Net.close_quiet(move c304b)
+            assert r304b.starts_with("HTTP/1.1 304 Not Modified\r\n")
+            assert !r304b.contains("MUST-NOT-BE-SENT")
+            assert !r304b.contains("Content-Length:")
+            assert r304b.ends_with("\r\n\r\n")
+
+            // 3. Idle sleep ~110ms -> at 250ms tick_interval_ms, idle_ticks stays tiny.
+            std.time.sleep(std.time.millis(110i64))
+
+            // 4. Turn busy ON (5ms dynamic next_tick_ms) for 80ms -> must fire >= 6 busy ticks.
+            let .Some(cb1) = move async_v2_connect(port) else { assert false; return }
+            assert async_v2_send(cb1, "GET /busy-on HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            assert async_v2_read_all(cb1, 1000i64).starts_with("HTTP/1.1 200 OK")
+            std.sys.Net.close_quiet(move cb1)
+
+            std.time.sleep(std.time.millis(80i64))
+
+            // 5. Turn busy OFF and stop cleanly.
+            let .Some(cb2) = move async_v2_connect(port) else { assert false; return }
+            assert async_v2_send(cb2, "GET /busy-off HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            assert async_v2_read_all(cb2, 1000i64).starts_with("HTTP/1.1 200 OK")
+            std.sys.Net.close_quiet(move cb2)
+
+            stop.store(true, std.sync.Ordering.Release)
+            let (res, idle_ticks, busy_ticks) = std.tasks.Task.join_ok(move srv)
+            assert res is .Ok(4u64)
+            assert busy_ticks >= 6u64
+            assert idle_ticks <= 6u64
+        }
+    }
+}

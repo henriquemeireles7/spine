@@ -1,0 +1,581 @@
+namespace getzeny.web_core
+
+pub const DEFAULT_CSP: str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+pub const DEFAULT_PERMISSIONS_POLICY: str = "camera=(), microphone=(), geolocation=()"
+pub const DEFAULT_REFERRER_POLICY: str = "strict-origin-when-cross-origin"
+pub const DEFAULT_HSTS_VALUE: str = "max-age=31536000; includeSubDomains"
+pub const DEFAULT_RATE_LIMIT_MAX_KEYS: u64 = 4_096u64
+
+@derive(Eq, Show)
+pub struct SecurityPolicy {
+    pub content_security_policy: str = DEFAULT_CSP
+    pub permissions_policy: str = DEFAULT_PERMISSIONS_POLICY
+    pub content_type_options: str = "nosniff"
+    pub frame_options: str = "DENY"
+    pub referrer_policy: str = DEFAULT_REFERRER_POLICY
+    pub cors_origin: str = ""
+    pub enable_hsts: bool = false
+}
+
+pub fn default_security_policy() -> SecurityPolicy {
+    SecurityPolicy {}
+}
+
+priv fn has_ctl_or_outer_ws(s: str) -> bool {
+    if s.is_empty() { return false }
+    if s.byte(0u64) <= 32u8 || s.byte(s.len() - 1u64) <= 32u8 { return true }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn clean_header_value(raw: str) -> str {
+    if !has_ctl_or_outer_ws(raw) { return raw.clone() }
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn line_starts_with_ci(raw: str, start: u64, end: u64, lower_prefix: str) -> bool {
+    let lo = start
+    while lo < end && raw.byte(lo) <= 32u8 { lo += 1u64 }
+    let plen = lower_prefix.len()
+    if end - lo < plen { return false }
+    for i in 0u64..plen {
+        if std.text.ascii_lower(raw.byte(lo + i)) != lower_prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn raw_headers_contain(raw: str, lower_prefix: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 { return false }
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = find_byte_in_range(raw, pos, n, '\n')
+        if line_starts_with_ci(raw, pos, end, lower_prefix) { return true }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    false
+}
+
+priv fn append_header_if_absent(mut out: std.bytes.Bytes, existing: str, name: str, lower_prefix: str, value: str) {
+    if value.is_empty() { return }
+    if !existing.is_empty() && raw_headers_contain(existing, lower_prefix) { return }
+    if !has_ctl_or_outer_ws(value) {
+        out.push_bytes(name)
+        out.push_bytes(": ")
+        out.push_bytes(value)
+        out.push_bytes("\r\n")
+        return
+    }
+    let lo: u64 = 0u64
+    let hi = value.len()
+    while lo < hi && value.byte(lo) <= 32u8 { lo += 1u64 }
+    while hi > lo && value.byte(hi - 1u64) <= 32u8 { hi -= 1u64 }
+    if lo >= hi { return }
+    let start_len = out.len()
+    out.push_bytes(name)
+    out.push_bytes(": ")
+    let val_start = out.len()
+    let i = lo
+    while i < hi {
+        let b = value.byte(i)
+        if b >= 32u8 && b != 127u8 { out.push_byte(b) }
+        i += 1u64
+    }
+    if out.len() == val_start {
+        out.truncate(start_len)
+        return
+    }
+    out.push_bytes("\r\n")
+}
+
+priv fn is_wildcard_cors(raw: str) -> bool {
+    let lo: u64 = 0u64
+    let hi = raw.len()
+    while lo < hi && raw.byte(lo) <= 32u8 { lo += 1u64 }
+    while hi > lo && raw.byte(hi - 1u64) <= 32u8 { hi -= 1u64 }
+    hi - lo == 1u64 && raw.byte(lo) == '*'
+}
+
+priv const DEFAULT_SECURITY_HEADERS_WIRE: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n"
+
+priv fn is_default_policy(p: SecurityPolicy) -> bool {
+    !p.enable_hsts
+        && p.cors_origin.is_empty()
+        && p.content_type_options == "nosniff"
+        && p.frame_options == "DENY"
+        && p.referrer_policy == DEFAULT_REFERRER_POLICY
+        && p.permissions_policy == DEFAULT_PERMISSIONS_POLICY
+        && p.content_security_policy == DEFAULT_CSP
+}
+
+/// Adds the security headers in place. Every other response field (keep-alive, file
+/// streaming, SSE cursor, binary body) is carried through untouched and the body is not copied.
+pub fn secure_response(move res: HttpResponse, policy: SecurityPolicy) -> HttpResponse {
+    let out = move res
+    out.extra_headers = security_header_wire(out.extra_headers, policy)
+    out.security_applied = true
+    move out
+}
+
+/// Copying form of `secure_response` for callers that keep using the original response.
+pub fn apply_security_headers(res: HttpResponse, policy: SecurityPolicy) -> HttpResponse {
+    secure_response(res.clone(), policy)
+}
+
+priv fn security_header_wire(existing: str, policy: SecurityPolicy) -> str {
+    if existing.is_empty() && is_default_policy(policy) {
+        return DEFAULT_SECURITY_HEADERS_WIRE
+    }
+    let out = std.bytes.Bytes.with_capacity(existing.len() + 448u64)
+    if !existing.is_empty() {
+        out.push_bytes(existing)
+        if !existing.ends_with("\r\n") { out.push_bytes("\r\n") }
+    }
+    append_header_if_absent(mut out, existing, "X-Content-Type-Options", "x-content-type-options:", policy.content_type_options)
+    append_header_if_absent(mut out, existing, "X-Frame-Options", "x-frame-options:", policy.frame_options)
+    append_header_if_absent(mut out, existing, "Referrer-Policy", "referrer-policy:", policy.referrer_policy)
+    append_header_if_absent(mut out, existing, "Permissions-Policy", "permissions-policy:", policy.permissions_policy)
+    append_header_if_absent(mut out, existing, "Content-Security-Policy", "content-security-policy:", policy.content_security_policy)
+    if !policy.cors_origin.is_empty() {
+        let before = out.len()
+        append_header_if_absent(mut out, existing, "Access-Control-Allow-Origin", "access-control-allow-origin:", policy.cors_origin)
+        if out.len() > before && !is_wildcard_cors(policy.cors_origin) {
+            append_header_if_absent(mut out, existing, "Vary", "vary:", "Origin")
+        }
+    }
+    if policy.enable_hsts {
+        append_header_if_absent(mut out, existing, "Strict-Transport-Security", "strict-transport-security:", DEFAULT_HSTS_VALUE)
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn is_mutation_method(method: str) -> bool {
+    bloodkit.http.is_mutating_method(method)
+}
+
+priv fn normalize_origin(raw: str) -> str {
+    let s = ascii_lower_str(raw.trim())
+    if s.ends_with("/") && s.len() > 1u64 {
+        return s[0u64..(s.len() - 1u64)].clone()
+    }
+    s
+}
+
+priv fn effective_origin(req: HttpRequest) -> str {
+    if !req.origin.trim().is_empty() {
+        return normalize_origin(req.origin)
+    }
+    normalize_origin(get_header(req, "origin"))
+}
+
+priv fn effective_host(req: HttpRequest) -> str {
+    if !req.host.trim().is_empty() {
+        return ascii_lower_str(req.host.trim())
+    }
+    ascii_lower_str(get_header(req, "host").trim())
+}
+
+priv fn origin_from_referer(referer: str) -> Option<str> {
+    let clean = referer.trim()
+    if clean.is_empty() { return .None }
+    let parsed = clot.lib.netguard.parse_url(clean)?
+    if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.is_empty() {
+        return .None
+    }
+    let default_port = if parsed.scheme == "https" { 443u16 } else { 80u16 }
+    let host_part = if parsed.host.contains(":") { "[${parsed.host}]" } else { parsed.host }
+    if parsed.port == default_port {
+        return .Some("${parsed.scheme}://${host_part}")
+    }
+    .Some("${parsed.scheme}://${host_part}:${parsed.port}")
+}
+
+priv fn validate_origin_against(req: HttpRequest, origin: str, allowed_origin: str) -> Result<(), HttpResponse> {
+    if origin == "null" {
+        return .Err(error_response(403u16, "Null origin rejected"))
+    }
+    let allowed = normalize_origin(allowed_origin)
+    if !allowed.is_empty() {
+        let allow_list: Vec<str> = [allowed]
+        if clot.lib.netguard.is_allowed_origin(origin, allow_list.view_of()) { return .Ok(()) }
+        return .Err(error_response(403u16, "Origin mismatch"))
+    }
+    let host = effective_host(req)
+    if !host.is_empty() {
+        let host_origins: Vec<str> = ["http://${host}", "https://${host}"]
+        if clot.lib.netguard.is_allowed_origin(origin, host_origins.view_of()) {
+            return .Ok(())
+        }
+    }
+    .Err(error_response(403u16, "Origin mismatch"))
+}
+
+pub fn check_same_origin_mutation(req: HttpRequest, allowed_origin: str) -> Result<(), HttpResponse> {
+    if !is_mutation_method(req.method) { return .Ok(()) }
+    let fetch_site = ascii_lower_str(get_header(req, "sec-fetch-site").trim())
+    if !fetch_site.is_empty() && fetch_site != "same-origin" && fetch_site != "none" {
+        return .Err(error_response(403u16, "Cross-site mutation rejected"))
+    }
+    // Headerless clients can omit Origin. A blank browser value must not fall through.
+    for h in req.headers {
+        if h.value.trim().is_empty() && ascii_lower_str(h.name.trim()) == "origin" {
+            return .Err(error_response(403u16, "Empty Origin header rejected"))
+        }
+    }
+    let origin = effective_origin(req)
+    if !origin.is_empty() {
+        return validate_origin_against(req, origin, allowed_origin)
+    }
+    let referer = get_header(req, "referer").trim()
+    if referer.is_empty() { return .Ok(()) }
+    match origin_from_referer(referer) {
+        .Some(ref_origin) => validate_origin_against(req, ref_origin, allowed_origin)
+        .None => .Err(error_response(403u16, "Malformed Referer origin rejected"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded in-memory rate limiter
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct RateBucket {
+    pub window_start_ms: i64
+    pub count: u64
+}
+
+pub struct RateLimiter {
+    pub max_requests: u64
+    pub window_ms: i64
+    pub max_keys: u64
+    pub buckets: Map<str, RateBucket>
+    pub keys: Vec<str>
+    pub head: u64 = 0u64
+}
+
+pub fn new_rate_limiter(max_requests: u64, window_ms: i64) -> RateLimiter {
+    new_rate_limiter_bounded(max_requests, window_ms, DEFAULT_RATE_LIMIT_MAX_KEYS)
+}
+
+pub fn new_rate_limiter_bounded(max_requests: u64, window_ms: i64, max_keys: u64) -> RateLimiter {
+    let win = if window_ms <= 0i64 { 1_000i64 } else { window_ms }
+    let cap = if max_keys == 0u64 { 1u64 } else { max_keys }
+    RateLimiter {
+        max_requests: max_requests,
+        window_ms: win,
+        max_keys: cap,
+        buckets: Map.new<str, RateBucket>(),
+        keys: Vec.new<str>(),
+        head: 0u64,
+    }
+}
+
+priv fn bucket_expired(b: RateBucket, now_ms: i64, window_ms: i64) -> bool {
+    if now_ms < b.window_start_ms { return true }
+    if b.window_start_ms < 0i64 && now_ms > 9_223_372_036_854_775_807i64 + b.window_start_ms {
+        return true
+    }
+    now_ms - b.window_start_ms >= window_ms
+}
+
+priv fn should_requeue_refreshed(rl: RateLimiter, head_start_ms: i64) -> bool {
+    let next_idx = rl.head + 1u64
+    if next_idx >= rl.keys.len() { return false }
+    if rl.buckets.lookup(rl.keys[next_idx]) is .Some(next_b) {
+        return next_b.window_start_ms < head_start_ms
+    }
+    false
+}
+
+priv fn drain_expired_front(mut rl: RateLimiter, now_ms: i64, target_len: u64) {
+    let requeued: u64 = 0u64
+    while rl.head < rl.keys.len() && rl.buckets.len() > target_len {
+        let k = rl.keys[rl.head]
+        match rl.buckets.lookup(k) {
+            .None => {
+                rl.head += 1u64
+            }
+            .Some(b) => {
+                if bucket_expired(b, now_ms, rl.window_ms) {
+                    let _ = rl.buckets.remove(k)
+                    rl.head += 1u64
+                } else if rl.buckets.len() >= rl.max_keys
+                    && requeued < 8u64
+                    && should_requeue_refreshed(rl, b.window_start_ms)
+                {
+                    rl.keys.push(k.clone())
+                    rl.head += 1u64
+                    requeued += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn force_evict_oldest(mut rl: RateLimiter, target_len: u64) {
+    while rl.head < rl.keys.len() && rl.buckets.len() > target_len {
+        let k = rl.keys[rl.head]
+        let _ = rl.buckets.remove(k)
+        rl.head += 1u64
+    }
+    if rl.buckets.len() >= rl.max_keys {
+        rl.buckets = Map.new<str, RateBucket>()
+        rl.keys = Vec.new<str>()
+        rl.head = 0u64
+    }
+}
+
+priv fn compact_rate_keys(mut rl: RateLimiter) {
+    if rl.head < 64u64 || rl.head < rl.keys.len() - rl.head { return }
+    let rem = rl.keys.len() - rl.head
+    let kept = Vec.with_capacity<str>(rem)
+    let i = rl.head
+    while i < rl.keys.len() {
+        kept.push(rl.keys[i].clone())
+        i += 1u64
+    }
+    rl.keys = kept
+    rl.head = 0u64
+}
+
+priv fn evict_rate_buckets(mut rl: RateLimiter, now_ms: i64) {
+    if rl.head > rl.keys.len() { rl.head = rl.keys.len() }
+    let target_free = std.num.max(1u64, rl.max_keys / 4u64)
+    let target_len = if rl.max_keys > target_free { rl.max_keys - target_free } else { 0u64 }
+    drain_expired_front(mut rl, now_ms, target_len)
+    if rl.buckets.len() >= rl.max_keys {
+        force_evict_oldest(mut rl, target_len)
+    }
+    compact_rate_keys(mut rl)
+}
+
+pub fn allow(mut rl: RateLimiter, key: str, now_ms: i64) -> (bool, u64) {
+    if rl.max_requests == 0u64 { return (false, 0u64) }
+    let idx_opt: Option<u64> = try { .Some(rl.buckets.index_of(key)?) } catch { std.NotFound { .. } => .None }
+    if idx_opt is .Some(idx) {
+        let vals = rl.buckets.values_view_mut()
+        let b = vals[idx]
+        if bucket_expired(b, now_ms, rl.window_ms) {
+            vals[idx] = RateBucket { window_start_ms: now_ms, count: 1u64 }
+            return (true, rl.max_requests - 1u64)
+        }
+        if b.count >= rl.max_requests {
+            return (false, 0u64)
+        }
+        let next = b.count + 1u64
+        vals[idx] = RateBucket { window_start_ms: b.window_start_ms, count: next }
+        return (true, rl.max_requests - next)
+    }
+    if rl.buckets.len() >= rl.max_keys {
+        evict_rate_buckets(mut rl, now_ms)
+    }
+    rl.buckets.insert(key.clone(), RateBucket { window_start_ms: now_ms, count: 1u64 })
+    rl.keys.push(key.clone())
+    (true, rl.max_requests - 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// Query / Form helpers (url_decode & query_param preserved in http.blood)
+// ---------------------------------------------------------------------------
+
+pub fn query_param_opt(query: str, key: str) -> Option<str> {
+    if query.is_empty() || key.is_empty() { return .None }
+    let pos = 0u64
+    let n = query.len()
+    while pos < n {
+        let amp = find_byte_in_range(query, pos, n, '&')
+        let eq = find_byte_in_range(query, pos, amp, '=')
+        if query_key_matches(query, pos, eq, key) {
+            if eq < amp { return .Some(url_decode(query[(eq + 1u64)..amp].clone())) }
+            return .Some("1")
+        }
+        pos = if amp < n { amp + 1u64 } else { n }
+    }
+    .None
+}
+
+pub fn parse_form_urlencoded(body: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for pair in parse_query_params(body) {
+        out.insert(pair.0.clone(), pair.1.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Byte Range (RFC 9110)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn starts_with_bytes_eq(s: str) -> bool {
+    if s.len() < 7u64 { return false }
+    std.text.ascii_lower(s.byte(0u64)) == 'b'
+        && std.text.ascii_lower(s.byte(1u64)) == 'y'
+        && std.text.ascii_lower(s.byte(2u64)) == 't'
+        && std.text.ascii_lower(s.byte(3u64)) == 'e'
+        && std.text.ascii_lower(s.byte(4u64)) == 's'
+        && s.byte(5u64) == '='
+}
+
+pub fn parse_range_header(header: str, total_len: u64) -> Option<ByteRange> {
+    if total_len == 0u64 { return .None }
+    let trimmed = header.trim()
+    if !starts_with_bytes_eq(trimmed) { return .None }
+    let spec = trimmed[6u64..trimmed.len()].trim()
+    if spec.is_empty() || spec.contains(",") { return .None }
+    let dash: u64 = try { spec.find("-")? } catch { NotFound { .. } => return .None }
+    let left = spec[0u64..dash].trim()
+    let right = spec[(dash + 1u64)..spec.len()].trim()
+    if left.is_empty() {
+        let suffix = parse_u64_opt(right)?
+        if suffix == 0u64 { return .None }
+        let start = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return .Some(ByteRange { start: start, end: total_len - 1u64 })
+    }
+    let start = parse_u64_opt(left)?
+    if start >= total_len { return .None }
+    if right.is_empty() {
+        return .Some(ByteRange { start: start, end: total_len - 1u64 })
+    }
+    let end_raw = parse_u64_opt(right)?
+    if end_raw < start { return .None }
+    let end = std.num.min(end_raw, total_len - 1u64)
+    .Some(ByteRange { start: start, end: end })
+}
+
+priv fn copy_slice_vec(data: [u8], start: u64, end_excl: u64) -> Vec<u8> {
+    let len = if end_excl > start { end_excl - start } else { 0u64 }
+    let out = Vec.with_capacity<u8>(len)
+    for i in start..end_excl {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn bytes_http_response(status: u16, content_type: str, extra_headers: str, data: [u8], start: u64, end_excl: u64) -> HttpResponse {
+    let raw = copy_slice_vec(data, start, end_excl)
+    let text: str = try { std.text.from_utf8_slice(raw.view_of())? } catch { std.Malformed { .. } => "" }
+    HttpResponse {
+        status: status,
+        status_text: status_reason(status),
+        content_type: content_type.clone(),
+        body: text,
+        body_bytes: raw,
+        extra_headers: extra_headers.clone(),
+        cache_control: "no-cache",
+        is_sse: false,
+    }
+}
+
+pub fn range_bytes_response(data: [u8], content_type: str, range_header: str) -> HttpResponse {
+    let cleaned_ct = clean_header_value(content_type)
+    let ct = if cleaned_ct.is_empty() { "application/octet-stream" } else { cleaned_ct }
+    if range_header.trim().is_empty() {
+        return bytes_http_response(200u16, ct, "Accept-Ranges: bytes\r\n", data, 0u64, data.len())
+    }
+    match parse_range_header(range_header, data.len()) {
+        .Some(br) => {
+            let hdrs = "Accept-Ranges: bytes\r\nContent-Range: bytes ${br.start}-${br.end}/${data.len()}\r\n"
+            bytes_http_response(206u16, ct, hdrs, data, br.start, br.end + 1u64)
+        }
+        .None => HttpResponse {
+            status: 416u16,
+            status_text: status_reason(416u16),
+            content_type: "text/plain; charset=utf-8",
+            body: "",
+            extra_headers: "Accept-Ranges: bytes\r\nContent-Range: bytes */${data.len()}\r\n",
+            cache_control: "no-store",
+            is_sse: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Health & readiness probes
+// ---------------------------------------------------------------------------
+
+pub fn healthz_response(app: str, version: str, uptime_ms: i64) -> HttpResponse {
+    let w = std.json.Writer.with_capacity(app.len() + version.len() + 96u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("status", "ok")
+    w.field_str("app", app)
+    w.field_str("version", version)
+    w.field_i64("uptime_ms", if uptime_ms < 0i64 { 0i64 } else { uptime_ms })
+    w.end_object()
+    let res = json_response(200u16, w.finish())
+    res.cache_control = "no-store"
+    res
+}
+
+pub fn readyz_response(app: str, db_ok: bool, detail: str) -> HttpResponse {
+    let status = if db_ok { 200u16 } else { 503u16 }
+    let state = if db_ok { "ready" } else { "not_ready" }
+    let w = std.json.Writer.with_capacity(app.len() + detail.len() + 96u64)
+    w.begin_object()
+    w.field_bool("ok", db_ok)
+    w.field_str("status", state)
+    w.field_str("app", app)
+    w.field_bool("db_ok", db_ok)
+    w.field_str("detail", detail)
+    w.end_object()
+    let res = json_response(status, w.finish())
+    res.cache_control = "no-store"
+    res
+}
+
+/// Generic dependency readiness probe returning 200 when every `(name, ok, detail)` dependency
+/// is healthy, or 503 otherwise, with JSON-escaped dependency statuses.
+pub fn readyz_deps_response(app: str, deps: [(str, bool, str)]) -> HttpResponse {
+    let all_ok = true
+    for d in deps {
+        if !d.1 {
+            all_ok = false
+            break
+        }
+    }
+    let status = if all_ok { 200u16 } else { 503u16 }
+    let state = if all_ok { "ready" } else { "not_ready" }
+    let w = std.json.Writer.with_capacity(app.len() + deps.len() * 48u64 + 96u64)
+    w.begin_object()
+    w.field_bool("ok", all_ok)
+    w.field_str("status", state)
+    w.field_str("app", app)
+    w.key("deps")
+    w.begin_object()
+    for d in deps {
+        w.key(d.0)
+        w.begin_object()
+        w.field_bool("ok", d.1)
+        w.field_str("detail", d.2)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    let res = json_response(status, w.finish())
+    res.cache_control = "no-store"
+    res
+}

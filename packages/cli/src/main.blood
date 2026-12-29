@@ -1,0 +1,176 @@
+namespace spine.cli
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let body = if s.ends_with("\n") { s } else { "${s}\n" }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(body))
+}
+
+pub fn format_global_help(as_json: bool) -> str {
+    let cmds: Vec<str> = [
+        "new <slug> --name \"App Name\" --out PATH --profile site|tool|desktop|saas|ai|media [--git-tag TAG] [--dry-run] [--force] [--json]",
+        "add <ui|flows|auth|pay|macos|observe|contract|guard|ai|media> [--dir PATH] [--dry-run] [--json]",
+        "dev [--dir PATH] [--host 127.0.0.1] [--port 8080] [--dry-run] [--json]",
+        "doctor [dir] [--dir PATH] [--json]",
+        "bench [--n 1000] [--json]",
+        "bundle [--dir PATH] [--out DIR] [--bin PATH] [--bundle-id ID] [--dry-run] [--json]",
+        "deploy [--dir PATH] [--target auto|static-edge|bloodserver] [--host HOST] [--dry-run] [--json]",
+        "gen [dir] [--dir PATH] [--contract PATH] [--out DIR] [--dry-run] [--json]",
+        "check-gen [dir] [--dir PATH] [--json]",
+        "check-dag [dir] [--dir PATH] [--json]",
+        "verify [dir] [--dir PATH] [--dry-run] [--json]",
+        "help [subcommand]",
+    ]
+    if as_json {
+        let w = std.json.Writer.with_capacity(768u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("cli", "spine")
+        w.field_str("version", SPINE_CLI_VERSION)
+        w.field_str("dag_layout", SPINE_DAG_VERSION)
+        try { w.field_raw("commands", std.json.encode(cmds))? } catch { std.json.Bad { .. } => () }
+        w.end_object()
+        return w.finish()
+    }
+    let out = std.bytes.Bytes.with_capacity(960u64)
+    out.push_str("spine v${SPINE_CLI_VERSION} — Opinionated Full-Stack Blood Framework CLI (5-Tier Strict One-Way DAG)\n\nUsage:\n  spine <command> [options]\n\nCommands:\n")
+    for c in cmds {
+        out.push_str("  ${c}\n")
+    }
+    out.push_str("\nFlags:\n  --help, -h     Show help\n  --version, -V  Show version\n  --json         Emit machine-readable JSON\n  --dry-run      Preview mutations without writing files or touching remotes\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn subcommand_usage(sub: str) -> Option<str> {
+    if sub == "new" {
+        return .Some("spine new <slug> --name \"App Name\" --out PATH --profile site|tool|desktop|saas|ai|media [--git-tag TAG] [--dry-run] [--force] [--json]")
+    }
+    if sub == "add" {
+        return .Some("spine add <ui|flows|auth|pay|macos|observe|contract|guard|ai|media> [--dir PATH] [--dry-run] [--json]")
+    }
+    if sub == "dev" {
+        return .Some("spine dev [--dir PATH] [--host 127.0.0.1] [--port 8080] [--dry-run] [--json]")
+    }
+    if sub == "doctor" {
+        return .Some("spine doctor [dir] [--dir PATH] [--json]")
+    }
+    if sub == "bench" {
+        return .Some("spine bench [--n 1000] [--json]")
+    }
+    if sub == "bundle" {
+        return .Some("spine bundle [--dir PATH] [--out DIR] [--bin PATH] [--bundle-id ID] [--dry-run] [--json]")
+    }
+    if sub == "deploy" {
+        return .Some("spine deploy [--dir PATH] [--target auto|static-edge|bloodserver] [--host HOST] [--dry-run] [--json]")
+    }
+    if sub == "gen" {
+        return .Some("spine gen [dir] [--dir PATH] [--contract PATH] [--out DIR] [--dry-run] [--json]")
+    }
+    if sub == "check-gen" {
+        return .Some("spine check-gen [dir] [--dir PATH] [--json]")
+    }
+    if sub == "check-dag" {
+        return .Some("spine check-dag [dir] [--dir PATH] [--json]")
+    }
+    if sub == "verify" {
+        return .Some("spine verify [dir] [--dir PATH] [--dry-run] [--json]")
+    }
+    .None
+}
+
+pub fn format_subcommand_help(sub: str, as_json: bool) -> Option<str> {
+    let usage = match subcommand_usage(sub) {
+        .Some(u) => u
+        .None => return .None
+    }
+    if as_json {
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("command", sub)
+        w.field_str("usage", usage)
+        w.end_object()
+        return .Some(w.finish())
+    }
+    .Some("Usage:\n  ${usage}\n")
+}
+
+priv fn dispatch_help(pos: [str], as_json: bool) -> CliOutput {
+    if pos.len() >= 2u64 {
+        let sub = pos[1u64].trim().lower()
+        if format_subcommand_help(sub, as_json) is .Some(txt) {
+            return CliOutput { code: 0u8, body: txt }
+        }
+        return fail_output(make_cli_error(
+            "unknown_command:${sub}",
+            "No help entry for unknown subcommand '${sub}'",
+            "Run `spine --help` to list valid commands",
+        ), as_json)
+    }
+    CliOutput { code: 0u8, body: format_global_help(as_json) }
+}
+
+priv fn dispatch_version(as_json: bool) -> CliOutput {
+    if as_json {
+        let w = std.json.Writer.with_capacity(96u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("cli", "spine")
+        w.field_str("version", SPINE_CLI_VERSION)
+        w.end_object()
+        return CliOutput { code: 0u8, body: w.finish() }
+    }
+    CliOutput { code: 0u8, body: "spine ${SPINE_CLI_VERSION}" }
+}
+
+priv fn dispatch_command(cmd: str, args: [str], as_json: bool) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if cmd == "new" { return cmd_new(args) }
+    if cmd == "add" { return cmd_add(args) }
+    if cmd == "dev" { return cmd_dev(args) }
+    if cmd == "doctor" { return cmd_doctor(args) }
+    if cmd == "bench" { return cmd_bench(args) }
+    if cmd == "bundle" { return cmd_bundle(args) }
+    if cmd == "deploy" { return cmd_deploy(args) }
+    if cmd == "gen" { return cmd_gen(args) }
+    if cmd == "check-gen" { return cmd_check_gen(args) }
+    if cmd == "check-dag" { return cmd_check_dag(args) }
+    if cmd == "verify" { return cmd_verify(args) }
+    fail_output(make_cli_error(
+        "unknown_command:${cmd}",
+        "Command '${cmd}' is not supported by spine CLI",
+        "Use one of: new, add, dev, doctor, bench, bundle, deploy, gen, check-gen, check-dag, verify, help, version",
+    ), as_json)
+}
+
+pub fn dispatch_cli(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    let pos = extract_positionals(args)
+
+    if pos.is_empty() {
+        if getzeny.mcp_kit.has_flag(args, "--version") || getzeny.mcp_kit.has_flag(args, "-V") {
+            return dispatch_version(as_json)
+        }
+        return CliOutput { code: 0u8, body: format_global_help(as_json) }
+    }
+
+    let cmd = pos[0u64].trim().lower()
+    if cmd == "version" {
+        return dispatch_version(as_json)
+    }
+    if cmd == "help" {
+        return dispatch_help(pos.view_of(), as_json)
+    }
+    if has_help_flag(args) {
+        if format_subcommand_help(cmd, as_json) is .Some(txt) {
+            return CliOutput { code: 0u8, body: txt }
+        }
+        return CliOutput { code: 0u8, body: format_global_help(as_json) }
+    }
+    dispatch_command(cmd, args, as_json)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let args = std.os.args()
+    let res = dispatch_cli(args.view_of())
+    write_line(res.body)
+    res.code
+}

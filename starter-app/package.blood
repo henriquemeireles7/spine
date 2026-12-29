@@ -1,0 +1,27 @@
+Package {
+    name: "starter_app"
+    version: "1.0.0"
+    entry: "starter_app.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodflows.core", source: .Git { url: "https://github.com/henriquemeireles7/bloodflows.git", rev: "ded58ef98ce58a8ac43439b176836dcbabf2a67c", path: "packages/core" }, caps: [] }
+        Dep { name: "bloodui.site", source: .Git { url: "https://github.com/henriquemeireles7/bloodui.git", rev: "ebabbc561eff545f7bb0c2d87e30b7957767ea71", path: "packages/site" }, caps: [] }
+        Dep { name: "getzeny.guard", caps: [] }
+        Dep { name: "getzeny.contract", caps: [] }
+        Dep { name: "getzeny.observe", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random] }
+        Dep { name: "getzeny.flows", caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "getzeny.web_core", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "getzeny.auth", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "getzeny.jobs", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "getzeny.payments", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+        Dep { name: "getzeny.storage", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "getzeny.connectors", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+        Dep { name: "getzeny.notify", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+        Dep { name: "getzeny.mcp_kit", caps: [.Fs, .Env, .Stdio, .Clock] }
+        Dep { name: "getzeny.ui", caps: [.Fs, .Stdio] }
+        Dep { name: "getzeny.otel", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random] }
+        Dep { name: "getzeny.support", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random] }
+        Dep { name: "getzeny.macos_shell", caps: [.Fs, .Env, .Stdio, .Process, .Clock] }
+    ]
+}

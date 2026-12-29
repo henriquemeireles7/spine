@@ -1,0 +1,567 @@
+/// Pure (`caps: []`) Spine SEO kit composing `bloodui.site` meta/OG/JSON-LD/sitemap/robots helpers
+/// plus SoftwareApplication/Article JSON-LD renderers and structured page SEO auditing.
+namespace getzeny.ui
+
+/// Delegates XML sitemap rendering to `bloodui.site.render_sitemap_xml`.
+pub fn render_sitemap_xml(entries: [bloodui.site.SitemapEntry]) -> str {
+    bloodui.site.render_sitemap_xml(entries)
+}
+
+/// Delegates `robots.txt` rendering to `bloodui.site.render_robots_txt`.
+pub fn render_robots_txt(cfg: bloodui.site.RobotsConfig) -> str {
+    bloodui.site.render_robots_txt(cfg)
+}
+
+/// Delegates `llms.txt` rendering to `bloodui.site.render_llms_txt`.
+pub fn render_llms_txt(cfg: bloodui.site.LlmsTxtConfig) -> str {
+    bloodui.site.render_llms_txt(cfg)
+}
+
+/// Delegates RSS 2.0 XML feed rendering to `bloodui.site.render_rss_xml`.
+pub fn render_rss_xml(channel: bloodui.site.RssChannel, items: [bloodui.site.RssItem]) -> str {
+    bloodui.site.render_rss_xml(channel, items)
+}
+
+/// Delegates Atom 1.0 XML feed rendering to `bloodui.site.render_atom_feed`.
+pub fn render_atom_feed(channel: bloodui.site.RssChannel, items: [bloodui.site.RssItem]) -> str {
+    bloodui.site.render_atom_feed(channel, items)
+}
+
+/// Delegates XML text/attribute escaping to `bloodui.site.escape_xml`.
+pub fn escape_xml(s: str) -> str {
+    bloodui.site.escape_xml(s)
+}
+
+/// Delegates OpenGraph + Twitter card + canonical link rendering to `bloodui.site`.
+pub fn render_open_graph_tags(og: bloodui.site.OpenGraphMeta) -> str {
+    bloodui.site.render_open_graph_tags(og)
+}
+
+/// Schema.org `SoftwareApplication` structured-data specification.
+@derive(Eq, Show)
+pub struct SoftwareAppJsonLd {
+    pub name: str
+    pub description: str = ""
+    pub url: str = ""
+    pub application_category: str = "DeveloperApplication"
+    pub operating_system: str = "macOS, Linux, Web"
+    pub price: str = "0"
+    pub price_currency: str = "USD"
+    pub image: str = ""
+    pub author: str = ""
+}
+
+/// Schema.org `Article` structured-data specification.
+@derive(Eq, Show)
+pub struct ArticleJsonLd {
+    pub headline: str
+    pub description: str = ""
+    pub url: str = ""
+    pub author: str = ""
+    pub date_published: str = ""
+    pub date_modified: str = ""
+    pub image: str = ""
+    pub publisher: str = ""
+}
+
+/// Severity of an SEO audit finding.
+@derive(Copy, Eq, Show)
+pub enum SeoFindingSeverity {
+    Error,
+    Warning,
+}
+
+/// Actionable SEO audit finding with `violation`, `why`, and `fix`.
+@derive(Eq, Show)
+pub struct SeoFinding {
+    pub code: str
+    pub severity: SeoFindingSeverity
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+/// Input page snapshot inspected by `audit_page_seo`.
+@derive(Eq, Show)
+pub struct SeoPageInput {
+    pub title: str = ""
+    pub description: str = ""
+    pub canonical_url: str = ""
+    pub og_title: str = ""
+    pub og_description: str = ""
+    pub og_image: str = ""
+    pub robots: str = "index,follow"
+    pub html: str = ""
+}
+
+/// Structured SEO audit report returned by `audit_page_seo`.
+@derive(Eq, Show)
+pub struct SeoAuditReport {
+    pub ok: bool
+    pub score: u64
+    pub error_count: u64
+    pub warning_count: u64
+    pub findings: Vec<SeoFinding>
+}
+
+priv fn seo_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn push_seo_json_byte(mut out: std.bytes.Bytes, b: u8) {
+    match b {
+        34u8 => out.push_str("\\\"")
+        92u8 => out.push_str("\\\\")
+        10u8 => out.push_str("\\n")
+        13u8 => out.push_str("\\r")
+        9u8 => out.push_str("\\t")
+        60u8 => out.push_str("\\u003c")
+        62u8 => out.push_str("\\u003e")
+        38u8 => out.push_str("\\u0026")
+        _ => {
+            out.push_str("\\u00")
+            out.push_byte(seo_hex_nibble((b >> 4u8) & 15u8))
+            out.push_byte(seo_hex_nibble(b & 15u8))
+        }
+    }
+}
+
+priv fn is_seo_json_escape(b: u8) -> bool {
+    b < 32u8 || b == 34u8 || b == 92u8 || b == 60u8 || b == 62u8 || b == 38u8
+}
+
+priv fn is_seo_line_sep(raw: [u8], i: u64) -> bool {
+    i + 2u64 < raw.len()
+        && raw[i] == 226u8
+        && raw[i + 1u64] == 128u8
+        && (raw[i + 2u64] == 168u8 || raw[i + 2u64] == 169u8)
+}
+
+priv fn push_seo_json_str(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    out.push_byte(34u8)
+    let copied: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if is_seo_json_escape(b) {
+            if i > copied { out.push_bytes(raw[copied..i]) }
+            push_seo_json_byte(mut out, b)
+            i += 1u64
+            copied = i
+        } else if b == 226u8 && is_seo_line_sep(raw, i) {
+            if i > copied { out.push_bytes(raw[copied..i]) }
+            out.push_str(if raw[i + 2u64] == 168u8 { "\\u2028" } else { "\\u2029" })
+            i += 3u64
+            copied = i
+        } else {
+            i += 1u64
+        }
+    }
+    if copied < n { out.push_bytes(raw[copied..n]) }
+    out.push_byte(34u8)
+}
+
+priv fn push_seo_json_kv(mut out: std.bytes.Bytes, key: str, value: str) {
+    if value.is_empty() {
+        return
+    }
+    out.push_byte(44u8)
+    push_seo_json_str(mut out, key)
+    out.push_byte(58u8)
+    push_seo_json_str(mut out, value)
+}
+
+priv fn safe_http_or_rel_url(url: str) -> str {
+    let clean = bloodui.core.sanitize_url(url.trim())
+    if clean == "#" { "" } else { clean }
+}
+
+@inline(always)
+priv fn seo_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn starts_with_ascii_ci(raw: [u8], prefix: [u8]) -> bool {
+    if raw.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if seo_ascii_lower(raw[i]) != prefix[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn contains_ascii_ci(haystack: [u8], needle: [u8]) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if hlen < nlen {
+        return false
+    }
+    let first = needle[0u64]
+    let limit = hlen - nlen
+    let i: u64 = 0u64
+    while i <= limit {
+        if seo_ascii_lower(haystack[i]) == first {
+            let j: u64 = 1u64
+            while j < nlen && seo_ascii_lower(haystack[i + j]) == needle[j] {
+                j += 1u64
+            }
+            if j == nlen {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_absolute_http_url(url: str) -> bool {
+    let raw: [u8] = url.trim()
+    (raw.len() > 8u64 && starts_with_ascii_ci(raw, "https://"))
+        || (raw.len() > 7u64 && starts_with_ascii_ci(raw, "http://"))
+}
+
+priv fn seo_bytes_to_str(move out: std.bytes.Bytes) -> str {
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Renders a `<script type="application/ld+json">` `SoftwareApplication` JSON-LD block
+/// with script-breakout escaping (`<` -> `\u003c`, U+2028/U+2029 escaped).
+pub fn render_json_ld_software_app(spec: SoftwareAppJsonLd) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64 + spec.name.len() + spec.description.len())
+    out.push_str("<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareApplication\"")
+    push_seo_json_kv(mut out, "name", spec.name)
+    push_seo_json_kv(mut out, "description", spec.description)
+    push_seo_json_kv(mut out, "url", safe_http_or_rel_url(spec.url))
+    push_seo_json_kv(mut out, "applicationCategory", spec.application_category)
+    push_seo_json_kv(mut out, "operatingSystem", spec.operating_system)
+    push_seo_json_kv(mut out, "image", safe_http_or_rel_url(spec.image))
+    if !spec.author.is_empty() {
+        out.push_str(",\"author\":{\"@type\":\"Organization\",\"name\":")
+        push_seo_json_str(mut out, spec.author)
+        out.push_byte(125u8)
+    }
+    if !spec.price.is_empty() {
+        let currency = if spec.price_currency.is_empty() { "USD" } else { spec.price_currency }
+        out.push_str(",\"offers\":{\"@type\":\"Offer\",\"price\":")
+        push_seo_json_str(mut out, spec.price)
+        out.push_str(",\"priceCurrency\":")
+        push_seo_json_str(mut out, currency)
+        out.push_byte(125u8)
+    }
+    out.push_str("}</script>")
+    seo_bytes_to_str(move out)
+}
+
+/// Renders a `<script type="application/ld+json">` `Article` JSON-LD block,
+/// delegating simple articles to `bloodui.site.render_json_ld` and enriching publisher/modified metadata when supplied.
+pub fn render_json_ld_article(spec: ArticleJsonLd) -> str {
+    if spec.date_modified.is_empty() && spec.publisher.is_empty() {
+        return bloodui.site.render_json_ld(bloodui.site.JsonLdDoc {
+            schema_type: "Article",
+            name: spec.headline.clone(),
+            description: spec.description.clone(),
+            url: spec.url.clone(),
+            image: spec.image.clone(),
+            author: spec.author.clone(),
+            date_published: spec.date_published.clone(),
+        })
+    }
+    let out = std.bytes.Bytes.with_capacity(384u64 + spec.headline.len() + spec.description.len())
+    out.push_str("<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"Article\"")
+    push_seo_json_kv(mut out, "headline", spec.headline)
+    push_seo_json_kv(mut out, "description", spec.description)
+    push_seo_json_kv(mut out, "url", safe_http_or_rel_url(spec.url))
+    push_seo_json_kv(mut out, "image", safe_http_or_rel_url(spec.image))
+    push_seo_json_kv(mut out, "datePublished", spec.date_published)
+    push_seo_json_kv(mut out, "dateModified", spec.date_modified)
+    if !spec.author.is_empty() {
+        out.push_str(",\"author\":{\"@type\":\"Person\",\"name\":")
+        push_seo_json_str(mut out, spec.author)
+        out.push_byte(125u8)
+    }
+    if !spec.publisher.is_empty() {
+        out.push_str(",\"publisher\":{\"@type\":\"Organization\",\"name\":")
+        push_seo_json_str(mut out, spec.publisher)
+        out.push_byte(125u8)
+    }
+    out.push_str("}</script>")
+    seo_bytes_to_str(move out)
+}
+
+priv fn push_finding(
+    mut findings: Vec<SeoFinding>,
+    code: str,
+    severity: SeoFindingSeverity,
+    violation: str,
+    why: str,
+    fix: str,
+) {
+    findings.push(SeoFinding {
+        code: code.clone(),
+        severity: severity,
+        violation: violation.clone(),
+        why: why.clone(),
+        fix: fix.clone(),
+    })
+}
+
+priv fn audit_title(mut findings: Vec<SeoFinding>, title: str) {
+    let t = title.trim()
+    if t.is_empty() {
+        push_finding(
+            mut findings,
+            "seo.title.missing",
+            .Error,
+            "Page title is empty.",
+            "Search engines and browser tabs require a descriptive <title> to index and display the page.",
+            "Set a unique, descriptive title between 15 and 65 characters.",
+        )
+        return
+    }
+    if t.len() < 15u64 {
+        push_finding(
+            mut findings,
+            "seo.title.short",
+            .Warning,
+            "Page title is shorter than 15 characters (${t.len()} chars).",
+            "Very short titles miss key search intent and look generic in SERP listings.",
+            "Expand the title to 15-65 characters with product name and primary value.",
+        )
+    } else if t.len() > 65u64 {
+        push_finding(
+            mut findings,
+            "seo.title.long",
+            .Warning,
+            "Page title exceeds 65 characters (${t.len()} chars).",
+            "Long titles are truncated in search engine result snippets.",
+            "Shorten the title to 65 characters or fewer.",
+        )
+    }
+}
+
+priv fn audit_description(mut findings: Vec<SeoFinding>, description: str) {
+    let d = description.trim()
+    if d.is_empty() {
+        push_finding(
+            mut findings,
+            "seo.description.missing",
+            .Error,
+            "Meta description is empty.",
+            "Missing meta descriptions cause search engines to scrape arbitrary body text for snippets.",
+            "Provide a clear summary between 50 and 160 characters.",
+        )
+        return
+    }
+    if d.len() < 50u64 {
+        push_finding(
+            mut findings,
+            "seo.description.short",
+            .Warning,
+            "Meta description is shorter than 50 characters (${d.len()} chars).",
+            "Under-filled descriptions reduce click-through clarity in search results.",
+            "Expand meta description to 50-160 characters.",
+        )
+    } else if d.len() > 160u64 {
+        push_finding(
+            mut findings,
+            "seo.description.long",
+            .Warning,
+            "Meta description exceeds 160 characters (${d.len()} chars).",
+            "Search engines truncate descriptions past ~160 characters.",
+            "Tighten meta description to 160 characters or fewer.",
+        )
+    }
+}
+
+priv fn audit_canonical_and_og(mut findings: Vec<SeoFinding>, page: SeoPageInput) {
+    if !is_absolute_http_url(page.canonical_url) {
+        push_finding(
+            mut findings,
+            "seo.canonical.invalid",
+            .Error,
+            "Canonical URL is missing or not an absolute http(s) URL.",
+            "Relative or missing canonicals risk duplicate-content indexing across query parameters or mirrors.",
+            "Set canonical_url to a full https:// URL pointing to the preferred page location.",
+        )
+    }
+    if page.og_title.trim().is_empty() || page.og_description.trim().is_empty() {
+        push_finding(
+            mut findings,
+            "seo.og.incomplete",
+            .Warning,
+            "OpenGraph title or description is missing.",
+            "Social link previews degrade to bare URLs when og:title and og:description are absent.",
+            "Populate og_title and og_description (or render via bloodui.site.render_page_shell).",
+        )
+    }
+    if !page.og_image.trim().is_empty() && safe_http_or_rel_url(page.og_image).is_empty() {
+        push_finding(
+            mut findings,
+            "seo.og.image_unsafe",
+            .Error,
+            "OpenGraph image URL uses an unsafe or rejected scheme.",
+            "Non-http(s)/relative image URLs fail social scrapers and violate URL hygiene.",
+            "Use a verified https:// or root-relative image URL for og_image.",
+        )
+    }
+}
+
+priv fn audit_robots(mut findings: Vec<SeoFinding>, robots: str) {
+    let raw: [u8] = robots.trim()
+    if raw.is_empty() {
+        return
+    }
+    if contains_ascii_ci(raw, "noindex") {
+        push_finding(
+            mut findings,
+            "seo.robots.noindex",
+            .Warning,
+            "Robots directive includes noindex.",
+            "Search engines will exclude this page from organic search results.",
+            "Remove noindex on public landing, docs, or blog pages.",
+        )
+    }
+}
+
+priv fn is_tag_delim(b: u8) -> bool {
+    b == 32u8 || b == 62u8 || b == 47u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_attr_sep(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 47u8
+}
+
+priv fn find_tag_end(raw: [u8], start: u64) -> u64 {
+    let n = raw.len()
+    let j = start
+    while j < n && raw[j] != 62u8 {
+        j += 1u64
+    }
+    j
+}
+
+priv fn tag_has_alt_attr(raw: [u8], start: u64, end: u64) -> bool {
+    let k = start
+    while k + 4u64 < end {
+        if is_attr_sep(raw[k])
+            && seo_ascii_lower(raw[k + 1u64]) == 97u8
+            && seo_ascii_lower(raw[k + 2u64]) == 108u8
+            && seo_ascii_lower(raw[k + 3u64]) == 116u8
+        {
+            let p = k + 4u64
+            while p < end && (raw[p] == 32u8 || raw[p] == 9u8) { p += 1u64 }
+            if p < end && raw[p] == 61u8 {
+                return true
+            }
+        }
+        k += 1u64
+    }
+    false
+}
+
+priv fn scan_html_seo_counts(html: str) -> (u64, u64) {
+    let raw: [u8] = html
+    let n = raw.len()
+    let h1_count: u64 = 0u64
+    let missing_alt: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if raw[i] != 60u8 {
+            i += 1u64
+            continue
+        }
+        let c1 = seo_ascii_lower(raw[i + 1u64])
+        if c1 == 104u8 && raw[i + 2u64] == 49u8 && is_tag_delim(raw[i + 3u64]) {
+            h1_count += 1u64
+            i += 3u64
+        } else if c1 == 105u8
+            && i + 4u64 < n
+            && seo_ascii_lower(raw[i + 2u64]) == 109u8
+            && seo_ascii_lower(raw[i + 3u64]) == 103u8
+            && is_tag_delim(raw[i + 4u64])
+        {
+            let end = find_tag_end(raw, i + 4u64)
+            if !tag_has_alt_attr(raw, i + 4u64, end) {
+                missing_alt += 1u64
+            }
+            i = if end < n { end + 1u64 } else { n }
+        } else {
+            i += 1u64
+        }
+    }
+    (h1_count, missing_alt)
+}
+
+priv fn audit_html_hygiene(mut findings: Vec<SeoFinding>, html: str) {
+    if html.trim().is_empty() {
+        return
+    }
+    let (h1_count, missing_alt) = scan_html_seo_counts(html)
+    if h1_count == 0u64 {
+        push_finding(
+            mut findings,
+            "seo.h1.missing",
+            .Error,
+            "Page HTML has no <h1> heading.",
+            "Every indexable page needs one top-level <h1> establishing document hierarchy for crawlers and screen readers.",
+            "Add a single <h1> element matching the page's primary topic.",
+        )
+    } else if h1_count > 1u64 {
+        push_finding(
+            mut findings,
+            "seo.h1.multiple",
+            .Warning,
+            "Page HTML contains ${h1_count} <h1> headings.",
+            "Multiple <h1> tags dilute primary heading semantics.",
+            "Keep a single <h1> for the main title and use <h2>/<h3> for subsections.",
+        )
+    }
+    if missing_alt > 0u64 {
+        push_finding(
+            mut findings,
+            "seo.img.missing_alt",
+            .Error,
+            "${missing_alt} <img> tag(s) are missing an alt attribute.",
+            "Missing alt text breaks screen-reader accessibility (WCAG 1.1.1) and image search indexing.",
+            "Add descriptive alt=\"...\" text (or alt=\"\" for purely decorative images) on every <img>.",
+        )
+    }
+}
+
+/// Audits a page's SEO metadata and HTML hygiene, returning structured `violation`/`why`/`fix` findings.
+pub fn audit_page_seo(page: SeoPageInput) -> SeoAuditReport {
+    let findings: Vec<SeoFinding> = []
+    audit_title(mut findings, page.title)
+    audit_description(mut findings, page.description)
+    audit_canonical_and_og(mut findings, page)
+    audit_robots(mut findings, page.robots)
+    audit_html_hygiene(mut findings, page.html)
+
+    let errs: u64 = 0u64
+    let warns: u64 = 0u64
+    for f in findings {
+        match f.severity {
+            .Error => errs += 1u64
+            .Warning => warns += 1u64
+        }
+    }
+    let penalty = errs * 20u64 + warns * 8u64
+    let score = if penalty >= 100u64 { 0u64 } else { 100u64 - penalty }
+    SeoAuditReport {
+        ok: errs == 0u64,
+        score: score,
+        error_count: errs,
+        warning_count: warns,
+        findings: findings,
+    }
+}

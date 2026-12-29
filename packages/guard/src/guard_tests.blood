@@ -1,0 +1,545 @@
+namespace getzeny.guard
+
+priv fn guard_test_has_dag_rule(report: DagReport, rule: str) -> bool {
+    for v in report.violations {
+        if v.rule == rule { return true }
+    }
+    false
+}
+
+priv fn guard_test_has_slop_rule(report: AntiSlopReport, rule: str) -> bool {
+    for f in report.findings {
+        if f.rule == rule { return true }
+    }
+    false
+}
+
+priv fn guard_test_slop_line(report: AntiSlopReport, rule: str) -> u64 {
+    for f in report.findings {
+        if f.rule == rule { return f.line }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// 1. Package Facade & Manifest
+// ---------------------------------------------------------------------------
+
+test "guard package facade exposes zero-io manifest and version" {
+    assert package_name() == "getzeny.guard"
+    assert package_version() == "0.3.0"
+    let m = guard_manifest()
+    assert m.zero_io
+    assert m.tier_count == 5u64
+    assert m.default_max_file_lines == 500u64
+    assert m.default_max_fn_branches == 10u64
+    assert m.guards.len() == 7u64
+
+    let json = guard_manifest_json()
+    assert json.contains("\"package\":\"getzeny.guard\"")
+    assert json.contains("\"zero_io\":true")
+    assert json.contains("\"tier_count\":5")
+}
+
+// ---------------------------------------------------------------------------
+// 2-5. Branded Types (Positive & Fail-Closed Negative Proofs)
+// ---------------------------------------------------------------------------
+
+test "TenantId accepts canonical ids and fails closed on unsafe input" {
+    let ok = TenantId.new("tenant_acme-01.prod")?
+    assert ok.value == "tenant_acme-01.prod"
+    assert ok.as_str() == "tenant_acme-01.prod"
+
+    assert (try TenantId.new("")) is .Err(_)
+    assert (try TenantId.new("   ")) is .Err(_)
+    assert (try TenantId.new("-bad-start")) is .Err(_)
+    assert (try TenantId.new("acme' OR '1'='1")) is .Err(_)
+    assert (try TenantId.new("acme/sub")) is .Err(_)
+}
+
+test "UserId and RequestId validate strictly" {
+    let uid = UserId.new("usr_42")?
+    assert uid.as_str() == "usr_42"
+    let rid = RequestId.new("req:trace-01.abc")?
+    assert rid.as_str() == "req:trace-01.abc"
+
+    assert (try UserId.new("usr:colon_forbidden")) is .Err(_)
+    assert (try UserId.new("")) is .Err(_)
+    assert (try RequestId.new("bad space")) is .Err(_)
+    assert (try RequestId.new("")) is .Err(_)
+}
+
+test "Cents and Millis enforce non-negative invariants" {
+    let z = Cents.zero()
+    assert z.as_i64() == 0i64
+    let a = Cents.new(1250i64)?
+    let b = Cents.new(750i64)?
+    let sum = Cents.add(a, b)?
+    assert sum.value == 2000i64
+
+    assert (try Cents.new(-1i64)) is .Err(_)
+    assert (try Cents.new(-9999i64)) is .Err(_)
+
+    let ms = Millis.new(1_700_000_000_000i64)?
+    assert ms.as_i64() == 1_700_000_000_000i64
+    assert (try Millis.new(-5i64)) is .Err(_)
+}
+
+test "SafePath allows normalized relative paths and rejects traversal" {
+    let p = SafePath.new("uploads/2026/report-01.json")?
+    assert p.as_str() == "uploads/2026/report-01.json"
+
+    assert (try SafePath.new("")) is .Err(_)
+    assert (try SafePath.new("/etc/passwd")) is .Err(_)
+    assert (try SafePath.new("../secret.env")) is .Err(_)
+    assert (try SafePath.new("a/b/../../secret")) is .Err(_)
+    assert (try SafePath.new("a/./b")) is .Err(_)
+    assert (try SafePath.new("a//b")) is .Err(_)
+    assert (try SafePath.new("uploads/")) is .Err(_)
+    assert (try SafePath.new("~/private")) is .Err(_)
+    assert (try SafePath.new("win\\path")) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 6-11. Redacted, Secret Scrubbing & SpineError
+// ---------------------------------------------------------------------------
+
+test "Redacted never leaks inner secret in log or json helpers" {
+    let secret_val = "${"super_"}${"secret_"}${"998877"}"
+    let r = Redacted.new(secret_val.clone())
+    assert !r.is_empty()
+    assert r.len() == secret_val.len()
+    assert r.to_log_str() == "[REDACTED]"
+    assert !r.to_log_str().contains(secret_val)
+    assert r.to_json_safe() == "\"[REDACTED]\""
+    assert !r.to_json_safe().contains(secret_val)
+    assert r.expose_for_auth() == secret_val
+}
+
+test "scrub_secrets redacts Bearer headers case-insensitively" {
+    let tok = "${"tok_"}${"alpha99887766"}"
+    let raw = "Authorization: Bearer ${tok} and bearer ${tok}"
+    let cleaned = scrub_secrets(raw)
+    assert !cleaned.contains(tok)
+    assert cleaned == "Authorization: Bearer [REDACTED] and bearer [REDACTED]"
+}
+
+test "scrub_secrets redacts Stripe live and test keys" {
+    let live_k = "${"sk_"}${"live_"}${"001122334455667788"}"
+    let test_k = "${"sk_"}${"test_"}${"aabbccddeeff001122"}"
+    let raw = "keys: ${live_k}, backup=${test_k}"
+    let cleaned = scrub_secrets(raw)
+    assert !cleaned.contains(live_k)
+    assert !cleaned.contains(test_k)
+    assert cleaned.contains("[REDACTED]")
+}
+
+test "scrub_secrets redacts GitHub PATs and JWTs" {
+    let pat = "${"ghp_"}${"AbCdEf1234567890XyZ"}"
+    let jwt = "${"eyJ"}${"hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig987654"}"
+    let raw = "pat=${pat} jwt=${jwt}"
+    let cleaned = scrub_secrets(raw)
+    assert !cleaned.contains(pat)
+    assert !cleaned.contains(jwt)
+    assert cleaned == "pat=[REDACTED] jwt=[REDACTED]"
+}
+
+test "scrub_secrets redacts password, token, api_key, and secret key-value fields" {
+    let raw = "user=alice password=hunter2&api_key=abc123; secret=my_val, token=xyz999 ok=true"
+    let cleaned = scrub_secrets(raw)
+    assert !cleaned.contains("hunter2")
+    assert !cleaned.contains("abc123")
+    assert !cleaned.contains("my_val")
+    assert !cleaned.contains("xyz999")
+    assert cleaned.contains("user=alice")
+    assert cleaned.contains("password=[REDACTED]")
+    assert cleaned.contains("api_key=[REDACTED]")
+    assert cleaned.contains("secret=[REDACTED]")
+    assert cleaned.contains("token=[REDACTED]")
+    assert cleaned.contains("ok=true")
+}
+
+test "SpineError formats json and cli diagnostic while scrubbing accidental secrets" {
+    let leak = "${"sk_"}${"live_"}${"99887766554433"}"
+    let err = SpineError.new(
+        "AUTH_FAILED",
+        .Auth,
+        401u16,
+        "Rejected header Bearer ${leak}",
+        "Upstream rejected api_key=${leak}",
+        "Token expired",
+        "Rotate credential",
+    ).with_trace_id("trc_01")
+
+    let js = err.to_json()
+    assert js.contains("\"ok\":false")
+    assert js.contains("\"code\":\"AUTH_FAILED\"")
+    assert js.contains("\"kind\":\"auth\"")
+    assert js.contains("\"http_status\":401")
+    assert js.contains("\"trace_id\":\"trc_01\"")
+    assert !js.contains(leak)
+
+    let diag = err.to_cli_diagnostic()
+    assert diag.contains("CODE: AUTH_FAILED")
+    assert diag.contains("TRACE: trc_01")
+    assert diag.contains("VIOLATION:")
+    assert diag.contains("WHY:")
+    assert diag.contains("FIX:")
+    assert !diag.contains(leak)
+}
+
+// ---------------------------------------------------------------------------
+// 12-15. TenantScope (Positive & Fail-Closed Negative Proofs)
+// ---------------------------------------------------------------------------
+
+test "verify_tenant_scope mints verified scope and emits safe where clause" {
+    let scope = verify_tenant_scope("tenant_acme", "user_alice", "admin", true)?
+    assert scope.is_verified()
+    assert scope.tenant_id.value == "tenant_acme"
+    assert scope.actor_id.value == "user_alice"
+    assert scope.role == "admin"
+    scope.assert_row_tenant("tenant_acme")?
+    assert scope.scoped_where_clause() == "tenant_id = 'tenant_acme'"
+}
+
+test "verify_tenant_scope fails closed when session is unverified" {
+    let res = try verify_tenant_scope("tenant_acme", "user_alice", "admin", false)
+    let .Err(e) = res else {
+        assert false
+        return
+    }
+    assert e.code == "TENANT_SESSION_UNVERIFIED"
+    assert e.http_status == 401u16
+}
+
+test "verify_tenant_scope fails closed on invalid tenant, actor, or role" {
+    assert (try verify_tenant_scope("bad'tenant", "user_1", "admin", true)) is .Err(_)
+    assert (try verify_tenant_scope("tenant_1", "", "admin", true)) is .Err(_)
+    assert (try verify_tenant_scope("tenant_1", "user_1", "", true)) is .Err(_)
+}
+
+test "TenantScope assert_row_tenant fails closed on cross-tenant row" {
+    let scope = verify_tenant_scope("tenant_acme", "user_alice", "member", true)?
+    let res = try scope.assert_row_tenant("tenant_other")
+    let .Err(e) = res else {
+        assert false
+        return
+    }
+    assert e.code == "CROSS_TENANT_ACCESS"
+    assert e.http_status == 403u16
+}
+
+// ---------------------------------------------------------------------------
+// 16-19. MoneyGate & FounderApprovalToken
+// ---------------------------------------------------------------------------
+
+test "MoneyGate defaults to dry_run and authorizes valid in-cap approval token" {
+    let gate = MoneyGate.default()
+    assert gate.mode == .DryRun
+    assert gate.test_only
+
+    let tok = FounderApprovalToken {
+        token_id: "apr_founder_001",
+        scope: "ads.budget",
+        max_cents: 5000i64,
+        approved_by: "founder",
+    }
+    let auth = authorize_spend(gate, Cents.new(5000i64)?, "ads.budget", .Some(tok))?
+    assert auth.authorized
+    assert auth.mode == .DryRun
+    assert auth.amount_cents == 5000i64
+    assert auth.approval_token_id == "apr_founder_001"
+}
+
+test "MoneyGate fails closed on unapproved spend without token" {
+    let gate = MoneyGate.live_mode()
+    let res = try authorize_spend(gate, Cents.new(100i64)?, "ads.budget", .None)
+    let .Err(e) = res else {
+        assert false
+        return
+    }
+    assert e.code == "MONEY_APPROVAL_REQUIRED"
+    assert e.kind == .MoneyGate
+}
+
+test "MoneyGate fails closed when spend exceeds token max_cents" {
+    let gate = MoneyGate.default()
+    let tok = FounderApprovalToken {
+        token_id: "apr_002",
+        scope: "refund.issue",
+        max_cents: 1000i64,
+        approved_by: "founder",
+    }
+    let res = try authorize_spend(gate, Cents.new(1001i64)?, "refund.issue", .Some(tok))
+    let .Err(e) = res else {
+        assert false
+        return
+    }
+    assert e.code == "MONEY_CAP_EXCEEDED"
+}
+
+test "MoneyGate fails closed on scope mismatch or malformed token" {
+    let gate = MoneyGate.test_mode()
+    let wrong_scope = FounderApprovalToken {
+        token_id: "apr_003",
+        scope: "ads.budget",
+        max_cents: 5000i64,
+        approved_by: "founder",
+    }
+    let r1 = try authorize_spend(gate, Cents.new(500i64)?, "payout.send", .Some(wrong_scope))
+    assert r1 is .Err(_)
+    if r1 is .Err(e1) { assert e1.code == "MONEY_SCOPE_MISMATCH" }
+
+    let bad_tok = FounderApprovalToken {
+        token_id: "",
+        scope: "ads.budget",
+        max_cents: 0i64,
+        approved_by: "",
+    }
+    let r2 = try authorize_spend(gate, Cents.new(500i64)?, "ads.budget", .Some(bad_tok))
+    assert r2 is .Err(_)
+    if r2 is .Err(e2) { assert e2.code == "MONEY_INVALID_TOKEN" }
+}
+
+// ---------------------------------------------------------------------------
+// 20-27. Strict 5-Tier DAG Verifier (Positive & Bug-Back Proofs)
+// ---------------------------------------------------------------------------
+
+test "DAG accepts valid 5-tier downward architecture with Generated layer" {
+    let mods: Vec<ModuleSpec> = [
+        ModuleSpec { name: "app.contracts", tier: .Contracts },
+        ModuleSpec { name: "app.domain", tier: .Domain },
+        ModuleSpec { name: "app.gen", tier: .Generated },
+        ModuleSpec { name: "app.data", tier: .Data, caps: ["Fs"] },
+        ModuleSpec { name: "app.web", tier: .Surfaces, surface_group: "web" },
+        ModuleSpec { name: "app.mcp", tier: .Surfaces, surface_group: "mcp" },
+        ModuleSpec { name: "app.main", tier: .App, caps: ["Fs", "Net"] },
+    ]
+    let edges: Vec<ImportEdge> = [
+        ImportEdge { from_module: "app.domain", to_module: "app.contracts" },
+        ImportEdge { from_module: "app.gen", to_module: "app.contracts" },
+        ImportEdge { from_module: "app.data", to_module: "app.domain" },
+        ImportEdge { from_module: "app.data", to_module: "app.gen" },
+        ImportEdge { from_module: "app.web", to_module: "app.data" },
+        ImportEdge { from_module: "app.web", to_module: "app.gen" },
+        ImportEdge { from_module: "app.mcp", to_module: "app.data" },
+        ImportEdge { from_module: "app.main", to_module: "app.web" },
+        ImportEdge { from_module: "app.main", to_module: "app.mcp" },
+        ImportEdge { from_module: "app.main", to_module: "std.sys.Fs.Live" },
+    ]
+    let rep = verify_architecture_dag(mods.view_of(), edges.view_of())
+    assert rep.ok
+    assert rep.violations.is_empty()
+}
+
+test "DAG rejects upward imports from lower to higher tier" {
+    let mods: Vec<ModuleSpec> = [
+        ModuleSpec { name: "core.contracts", tier: .Contracts },
+        ModuleSpec { name: "core.domain", tier: .Domain },
+        ModuleSpec { name: "core.data", tier: .Data },
+    ]
+    let edges: Vec<ImportEdge> = [
+        ImportEdge { from_module: "core.contracts", to_module: "core.domain" },
+        ImportEdge { from_module: "core.domain", to_module: "core.data" },
+    ]
+    let rep = check_dag(mods.view_of(), edges.view_of())
+    assert !rep.ok
+    assert rep.violations.len() == 2u64
+    assert guard_test_has_dag_rule(rep, "UPWARD_IMPORT")
+}
+
+test "DAG rejects Generated imported by Contracts or Domain and Generated importing Surfaces" {
+    let mods: Vec<ModuleSpec> = [
+        ModuleSpec { name: "m.contracts", tier: .Contracts },
+        ModuleSpec { name: "m.domain", tier: .Domain },
+        ModuleSpec { name: "m.gen", tier: .Generated },
+        ModuleSpec { name: "m.web", tier: .Surfaces, surface_group: "web" },
+    ]
+    let edges: Vec<ImportEdge> = [
+        ImportEdge { from_module: "m.contracts", to_module: "m.gen" },
+        ImportEdge { from_module: "m.domain", to_module: "m.gen" },
+        ImportEdge { from_module: "m.gen", to_module: "m.web" },
+    ]
+    let rep = check_dag(mods.view_of(), edges.view_of())
+    assert !rep.ok
+    assert guard_test_has_dag_rule(rep, "GENERATED_IMPORTED_BY_CORE")
+    assert guard_test_has_dag_rule(rep, "UPWARD_IMPORT")
+}
+
+test "DAG detects 3-node transitive import cycles via 3-color DFS" {
+    let mods: Vec<ModuleSpec> = [
+        ModuleSpec { name: "dom.a", tier: .Domain },
+        ModuleSpec { name: "dom.b", tier: .Domain },
+        ModuleSpec { name: "dom.c", tier: .Domain },
+    ]
+    let edges: Vec<ImportEdge> = [
+        ImportEdge { from_module: "dom.a", to_module: "dom.b" },
+        ImportEdge { from_module: "dom.b", to_module: "dom.c" },
+        ImportEdge { from_module: "dom.c", to_module: "dom.a" },
+    ]
+    let rep = check_dag(mods.view_of(), edges.view_of())
+    assert !rep.ok
+    assert guard_test_has_dag_rule(rep, "IMPORT_CYCLE")
+}
+
+test "DAG rejects cross-surface sibling imports but allows intra-surface imports" {
+    let mods: Vec<ModuleSpec> = [
+        ModuleSpec { name: "surf.web.home", tier: .Surfaces, surface_group: "web" },
+        ModuleSpec { name: "surf.web.nav", tier: .Surfaces, surface_group: "web" },
+        ModuleSpec { name: "surf.mcp.tools", tier: .Surfaces, surface_group: "mcp" },
+    ]
+    let good_edges: Vec<ImportEdge> = [
+        ImportEdge { from_module: "surf.web.home", to_module: "surf.web.nav" },
+    ]
+    assert check_dag(mods.view_of(), good_edges.view_of()).ok
+
+    let bad_edges: Vec<ImportEdge> = [
+        ImportEdge { from_module: "surf.web.home", to_module: "surf.mcp.tools" },
+    ]
+    let rep = check_dag(mods.view_of(), bad_edges.view_of())
+    assert !rep.ok
+    assert guard_test_has_dag_rule(rep, "CROSS_SURFACE_IMPORT")
+}
+
+test "DAG rejects std.sys.*.Live wiring outside Tier 4 App" {
+    let live_src = "fn boot() { let p = std.sys.Fs.Live }"
+    let mods: Vec<ModuleSpec> = [
+        ModuleSpec { name: "pkg.data", tier: .Data, source: live_src.clone() },
+        ModuleSpec { name: "pkg.web", tier: .Surfaces, surface_group: "web" },
+        ModuleSpec { name: "pkg.app", tier: .App, source: live_src },
+    ]
+    let edges: Vec<ImportEdge> = [
+        ImportEdge { from_module: "pkg.web", to_module: "std.sys.Net.Live" },
+    ]
+    let rep = check_dag(mods.view_of(), edges.view_of())
+    assert !rep.ok
+    assert rep.violations.len() == 2u64
+    assert guard_test_has_dag_rule(rep, "LIVE_WIRING_OUTSIDE_APP")
+}
+
+test "DAG rejects non-empty host capabilities in Contracts or Domain tiers" {
+    let mods: Vec<ModuleSpec> = [
+        ModuleSpec { name: "core.contracts", tier: .Contracts, caps: ["Clock"] },
+        ModuleSpec { name: "core.domain", tier: .Domain, caps: ["Fs"] },
+    ]
+    let edges: Vec<ImportEdge> = []
+    let rep = check_dag(mods.view_of(), edges.view_of())
+    assert !rep.ok
+    assert rep.violations.len() == 2u64
+    assert guard_test_has_dag_rule(rep, "TIER_CAPS_FORBIDDEN")
+}
+
+test "parse_blood_source_imports parses imports, Dep entries, and Live wiring while skipping comments" {
+    let src = """
+// import ignored.comment
+import app.contracts
+pub import app.domain
+use app.data
+Dep { name: "getzeny.guard", caps: [] }
+let _ = std.sys.Clock.Live
+"""
+    let edges = parse_blood_source_imports("app.web", src)
+    assert edges.len() == 5u64
+    assert edges[0u64].to_module == "app.contracts"
+    assert edges[1u64].to_module == "app.domain"
+    assert edges[2u64].to_module == "app.data"
+    assert edges[3u64].to_module == "getzeny.guard"
+    assert edges[4u64].to_module == "std.sys.Clock.Live"
+}
+
+// ---------------------------------------------------------------------------
+// 28-30. Pure Source Anti-Slop Scanner (Positive & Bug-Back Proofs)
+// ---------------------------------------------------------------------------
+
+test "anti-slop accepts clean source, theme hex tokens, and escaped UI html" {
+    let clean_domain = """
+namespace app.domain
+pub fn add_cents(a: i64, b: i64) -> i64 {
+    if a < 0i64 { return 0i64 }
+    a + b
+}
+"""
+    assert check_source_clean("src/domain/calc.blood", clean_domain)
+
+    let theme_src = "pub const ACCENT: str = \"#F59E0B\"\n"
+    assert check_source_clean("src/ui/theme_tokens.blood", theme_src)
+
+    let safe_ui = "pub fn render(name: str) -> str { \"<div>$${escape_html(name)}</div>\" }\n"
+    assert check_source_clean("src/ui/card_view.blood", safe_ui)
+}
+
+test "anti-slop flags stub markers, empty catch, local build override, and fake-zero comments" {
+    let todo_tag = "${"TO"}${"DO"}"
+    let fixme_tag = "${"FIX"}${"ME"}"
+    let local_env = "${"BLOOD_"}${"LOCAL=1"}"
+    let src = """
+fn messy() {
+    // ${todo_tag}: wire real logic
+    // ${fixme_tag}: broken edge case
+    try { work() } catch {}
+    try { work() } catch {
+    }
+    let cmd = "${local_env} blood test"
+    let metric = 0i64 // fake zero until wired
+}
+"""
+    let rep = audit_project_source("src/service.blood", src)
+    assert !rep.ok
+    assert guard_test_has_slop_rule(rep, "TODO_STUB")
+    assert guard_test_has_slop_rule(rep, "EMPTY_CATCH")
+    assert guard_test_has_slop_rule(rep, "BLOOD_LOCAL_FORBIDDEN")
+    assert guard_test_has_slop_rule(rep, "FAKE_ZERO_PLACEHOLDER")
+    assert guard_test_slop_line(rep, "TODO_STUB") == 2u64
+}
+
+test "anti-slop flags long files, high-branch functions, raw HTML interpolation, and hex colors" {
+    let ui_src = """
+pub fn badge_html(user_input: str) -> str {
+    let color = "#FF00AA"
+    "<span>$${user_input}</span>"
+}
+"""
+    let ui_rep = audit_project_source("src/ui/badge_view.blood", ui_src)
+    assert !ui_rep.ok
+    assert guard_test_has_slop_rule(ui_rep, "RAW_HTML_INTERPOLATION")
+    assert guard_test_has_slop_rule(ui_rep, "HARDCODED_HEX_COLOR")
+
+    let complex_src = """
+pub fn branchy(x: i64) -> i64 {
+    if x == 1i64 || x == 2i64 { return 1i64 }
+    if x == 3i64 && x < 10i64 { return 2i64 }
+    if x == 4i64 { return 3i64 }
+    0i64
+}
+"""
+    let tight = AntiSlopLimits { max_file_lines: 3u64, max_fn_branches: 3u64 }
+    let rep = audit_source("src/complex.blood", complex_src, tight)
+    assert !rep.ok
+    assert guard_test_has_slop_rule(rep, "FILE_TOO_LONG")
+    assert guard_test_has_slop_rule(rep, "FN_TOO_COMPLEX")
+}
+
+test "guard scanners handle non-ASCII source byte-safely (accents, emoji, CJK) without trapping" {
+    let todo_tag = "${"TO"}${"DO"}"
+    let src = """
+namespace app.domain
+// café naïve — ✓ 日本語 ${todo_tag}: résumé 🚀
+pub fn label() -> str { "Olá, señor — ünïcødé ✓" }
+fn wired() {
+    let s = "日本語"
+    let _ = std.sys.Clock.Live
+}
+"""
+    let rep = audit_project_source("src/domain/intl.blood", src)
+    assert !rep.ok
+    assert guard_test_has_slop_rule(rep, "TODO_STUB")
+    assert guard_test_slop_line(rep, "TODO_STUB") == 2u64
+    let clean = "namespace app.domain\n// Prix en € — naïve café ✓ 日本語\npub fn price() -> str { \"€9 ✓\" }\n"
+    assert check_source_clean("src/domain/price.blood", clean)
+    let edges = parse_blood_source_imports("app.web", "// é ✓\nimport app.contracts // 日本\nDep { name: \"getzeny.guard\", note: \"ñ\" }\nlet x = \"ü\"; let _ = std.sys.Clock.Live\n")
+    assert edges.len() == 3u64
+    assert edges[0u64].to_module == "app.contracts"
+    assert edges[1u64].to_module == "getzeny.guard"
+    assert edges[2u64].to_module == "std.sys.Clock.Live"
+    assert scrub_secrets("clé=✓ token=abc123 ✓ fin") == "clé=✓ token=[REDACTED] ✓ fin"
+}

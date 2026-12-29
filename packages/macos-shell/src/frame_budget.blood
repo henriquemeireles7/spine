@@ -1,0 +1,309 @@
+namespace getzeny.macos_shell
+
+pub const DEFAULT_FRAME_RING_CAPACITY: u64 = 240u64
+pub const MAX_FRAME_RING_CAPACITY: u64 = 4096u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RefreshRate {
+    Hz60,
+    Hz120,
+    Hz144,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FrameSeverity {
+    OnBudget,
+    Warning,
+    Dropped,
+    SevereJank,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FrameSample {
+    pub frame_index: u64
+    pub timestamp_ns: u64
+    pub work_ns: u64
+    pub budget_ns: u64
+    pub missed_vsyncs: u32
+    pub severity: FrameSeverity
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FrameBudgetMonitor {
+    pub refresh_rate: RefreshRate
+    pub capacity: u64
+    pub samples: Vec<FrameSample>
+    pub write_cursor: u64
+    pub total_frames: u64
+    pub dropped_frames: u64
+    pub severe_jank_frames: u64
+    pub current_jank_streak: u64
+    pub max_jank_streak: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FrameBudgetReport {
+    pub refresh_hz: u32
+    pub budget_ns: u64
+    pub sample_count: u64
+    pub total_frames: u64
+    pub dropped_frames: u64
+    pub severe_jank_frames: u64
+    pub max_jank_streak: u64
+    pub min_ns: u64
+    pub avg_ns: u64
+    pub p50_ns: u64
+    pub p95_ns: u64
+    pub p99_ns: u64
+    pub max_ns: u64
+    pub dropped_pct_bps: u32
+    pub utilization_bps: u32
+    pub effective_fps: u32
+    pub within_budget: bool
+}
+
+/// Returns the numeric refresh rate in Hertz (60, 120, or 144).
+pub fn refresh_hz(rate: RefreshRate) -> u32 {
+    match rate {
+        .Hz60 => 60u32
+        .Hz120 => 120u32
+        .Hz144 => 144u32
+    }
+}
+
+/// Returns the per-frame budget in nanoseconds for the given refresh rate.
+pub fn frame_budget_ns(rate: RefreshRate) -> u64 {
+    match rate {
+        .Hz60 => 16_666_667u64
+        .Hz120 => 8_333_333u64
+        .Hz144 => 6_944_444u64
+    }
+}
+
+/// Parses a supported display refresh rate (60, 120, or 144 Hz).
+pub fn parse_refresh_rate(hz: u32) -> Result<RefreshRate, str> {
+    if hz == 60u32 { return .Ok(.Hz60) }
+    if hz == 120u32 { return .Ok(.Hz120) }
+    if hz == 144u32 { return .Ok(.Hz144) }
+    .Err("unsupported refresh rate: ${hz} (expected 60, 120, or 144)")
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    if a > max_u64 - b { max_u64 } else { a + b }
+}
+
+priv fn clamp_ring_capacity(cap: u64) -> u64 {
+    if cap < 1u64 { return 1u64 }
+    if cap > MAX_FRAME_RING_CAPACITY { return MAX_FRAME_RING_CAPACITY }
+    cap
+}
+
+/// Creates a bounded frame-budget monitor with ring capacity clamped to 1..=4096.
+pub fn new_frame_budget_monitor(rate: RefreshRate, capacity: u64) -> FrameBudgetMonitor {
+    let cap = clamp_ring_capacity(capacity)
+    FrameBudgetMonitor {
+        refresh_rate: rate,
+        capacity: cap,
+        samples: Vec.with_capacity(cap),
+        write_cursor: 0u64,
+        total_frames: 0u64,
+        dropped_frames: 0u64,
+        severe_jank_frames: 0u64,
+        current_jank_streak: 0u64,
+        max_jank_streak: 0u64,
+    }
+}
+
+/// Creates a frame-budget monitor using the default 240-frame ring capacity.
+pub fn default_frame_budget_monitor(rate: RefreshRate) -> FrameBudgetMonitor {
+    new_frame_budget_monitor(rate, DEFAULT_FRAME_RING_CAPACITY)
+}
+
+priv fn compute_missed_vsyncs(work_ns: u64, budget_ns: u64) -> u32 {
+    if work_ns <= budget_ns || budget_ns == 0u64 { return 0u32 }
+    let missed = (work_ns - 1u64) / budget_ns
+    if missed > 1_000_000u64 { 1_000_000u32 } else { missed.to_u32() }
+}
+
+priv fn classify_frame_severity(work_ns: u64, budget_ns: u64, missed_vsyncs: u32) -> FrameSeverity {
+    if missed_vsyncs >= 2u32 { return .SevereJank }
+    if missed_vsyncs == 1u32 { return .Dropped }
+    let warn_threshold = (budget_ns * 80u64) / 100u64
+    if work_ns > warn_threshold { .Warning } else { .OnBudget }
+}
+
+/// Records a single frame in O(1) time inside the bounded ring buffer.
+pub fn record_frame(mut mon: FrameBudgetMonitor, timestamp_ns: u64, work_ns: u64) -> FrameSample {
+    let budget_ns = frame_budget_ns(mon.refresh_rate)
+    let missed = compute_missed_vsyncs(work_ns, budget_ns)
+    let severity = classify_frame_severity(work_ns, budget_ns, missed)
+    let sample = FrameSample {
+        frame_index: mon.total_frames,
+        timestamp_ns: timestamp_ns,
+        work_ns: work_ns,
+        budget_ns: budget_ns,
+        missed_vsyncs: missed,
+        severity: severity,
+    }
+    mon.total_frames = sat_add_u64(mon.total_frames, 1u64)
+    if missed > 0u32 {
+        mon.dropped_frames = sat_add_u64(mon.dropped_frames, 1u64)
+        mon.current_jank_streak = sat_add_u64(mon.current_jank_streak, 1u64)
+        if mon.current_jank_streak > mon.max_jank_streak {
+            mon.max_jank_streak = mon.current_jank_streak
+        }
+        if missed >= 2u32 {
+            mon.severe_jank_frames = sat_add_u64(mon.severe_jank_frames, 1u64)
+        }
+    } else {
+        mon.current_jank_streak = 0u64
+    }
+    let cap = clamp_ring_capacity(mon.capacity)
+    let slot = mon.write_cursor
+    if mon.samples.len() < cap {
+        mon.samples.push(sample.clone())
+    } else {
+        mon.samples[if slot < cap { slot } else { slot % cap }] = sample.clone()
+    }
+    let next_cur = slot + 1u64
+    mon.write_cursor = if next_cur >= cap { 0u64 } else { next_cur }
+    sample
+}
+
+/// Updates the monitor's target refresh rate for subsequent recorded frames.
+pub fn set_refresh_rate(mut mon: FrameBudgetMonitor, rate: RefreshRate) {
+    mon.refresh_rate = rate
+}
+
+/// Clears all recorded samples and counters while keeping refresh rate and capacity.
+pub fn reset_frame_monitor(mut mon: FrameBudgetMonitor) {
+    mon.samples = []
+    mon.write_cursor = 0u64
+    mon.total_frames = 0u64
+    mon.dropped_frames = 0u64
+    mon.severe_jank_frames = 0u64
+    mon.current_jank_streak = 0u64
+    mon.max_jank_streak = 0u64
+}
+
+priv fn sift_down_u64(mut arr: Vec<u64>, root_in: u64, end_excl: u64) {
+    let root = root_in
+    while true {
+        let left = (root * 2u64) + 1u64
+        if left >= end_excl { break }
+        let right = left + 1u64
+        let largest = if right < end_excl && arr[right] > arr[left] { right } else { left }
+        if arr[root] >= arr[largest] { break }
+        let tmp = arr[root]
+        arr[root] = arr[largest]
+        arr[largest] = tmp
+        root = largest
+    }
+}
+
+priv fn heapsort_u64(mut arr: Vec<u64>) {
+    let n = arr.len()
+    if n < 2u64 { return }
+    let i = n / 2u64
+    while i > 0u64 {
+        i = i - 1u64
+        sift_down_u64(mut arr, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp = arr[0u64]
+        arr[0u64] = arr[end]
+        arr[end] = tmp
+        sift_down_u64(mut arr, 0u64, end)
+    }
+}
+
+priv fn percentile_sorted(sorted: [u64], pct: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0u64 }
+    let idx = ((n - 1u64) * pct) / 100u64
+    sorted[idx]
+}
+
+priv fn clamp_u64_to_u32(v: u64) -> u32 {
+    if v > 4_000_000_000u64 { 4_000_000_000u32 } else { v.to_u32() }
+}
+
+priv fn compute_ratio_bps(num: u64, den: u64) -> u32 {
+    if den == 0u64 { return 0u32 }
+    if num > 1_000_000_000_000_000u64 {
+        return clamp_u64_to_u32((num / den) * 10_000u64)
+    }
+    clamp_u64_to_u32((num * 10_000u64) / den)
+}
+
+/// Computes an O(N log N) summary report over the bounded ring window.
+pub fn summarize_frame_budget(mon: FrameBudgetMonitor) -> FrameBudgetReport {
+    let hz = refresh_hz(mon.refresh_rate)
+    let budget = frame_budget_ns(mon.refresh_rate)
+    let count = mon.samples.len()
+    if count == 0u64 {
+        return FrameBudgetReport {
+            refresh_hz: hz,
+            budget_ns: budget,
+            sample_count: 0u64,
+            total_frames: mon.total_frames,
+            dropped_frames: mon.dropped_frames,
+            severe_jank_frames: mon.severe_jank_frames,
+            max_jank_streak: mon.max_jank_streak,
+            min_ns: 0u64,
+            avg_ns: 0u64,
+            p50_ns: 0u64,
+            p95_ns: 0u64,
+            p99_ns: 0u64,
+            max_ns: 0u64,
+            dropped_pct_bps: 0u32,
+            utilization_bps: 0u32,
+            effective_fps: 0u32,
+            within_budget: true,
+        }
+    }
+    let sorted: Vec<u64> = Vec.with_capacity(count)
+    let sum_ns: u64 = 0u64
+    let total_vsync_slots: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let s = mon.samples[i]
+        sorted.push(s.work_ns)
+        sum_ns = sat_add_u64(sum_ns, s.work_ns)
+        total_vsync_slots = sat_add_u64(total_vsync_slots, sat_add_u64(1u64, s.missed_vsyncs.to_u64()))
+        i = i + 1u64
+    }
+    heapsort_u64(mut sorted)
+    let avg_ns = sum_ns / count
+    let p50 = percentile_sorted(sorted.view_of(), 50u64)
+    let p95 = percentile_sorted(sorted.view_of(), 95u64)
+    let p99 = percentile_sorted(sorted.view_of(), 99u64)
+    let dropped_bps = compute_ratio_bps(mon.dropped_frames, mon.total_frames)
+    let util_bps = compute_ratio_bps(avg_ns, budget)
+    let eff_fps = if total_vsync_slots == 0u64 { 0u32 } else {
+        clamp_u64_to_u32((hz.to_u64() * count) / total_vsync_slots)
+    }
+    let within = p95 <= budget && mon.severe_jank_frames == 0u64 && dropped_bps <= 500u32
+    FrameBudgetReport {
+        refresh_hz: hz,
+        budget_ns: budget,
+        sample_count: count,
+        total_frames: mon.total_frames,
+        dropped_frames: mon.dropped_frames,
+        severe_jank_frames: mon.severe_jank_frames,
+        max_jank_streak: mon.max_jank_streak,
+        min_ns: sorted[0u64],
+        avg_ns: avg_ns,
+        p50_ns: p50,
+        p95_ns: p95,
+        p99_ns: p99,
+        max_ns: sorted[count - 1u64],
+        dropped_pct_bps: dropped_bps,
+        utilization_bps: util_bps,
+        effective_fps: eff_fps,
+        within_budget: within,
+    }
+}

@@ -1,0 +1,98 @@
+namespace getzeny.support
+
+test "support backend defaults to zero-dep local_sqlite and redacts stored tickets" {
+    provide { std.sys.Host } {
+        let db = open_support_memory()?
+        let cfg = default_local_sqlite_backend()
+        assert support_backend_kind_name(cfg.kind) == "local_sqlite"
+        assert validate_support_backend_config(cfg) is .Ok(())
+
+        let p_sk = "sk_"
+        let ticket = SupportTicket {
+            id: "sup_local_1",
+            project_id: "demo",
+            category: "billing",
+            severity: "high",
+            summary: "Refund email alice@example.com key ${p_sk}live_secret999",
+            created_ms: 1_700_000_000_000u64,
+        }
+        let rec = dispatch_support_ticket(cfg, mut db, ticket)
+        assert rec.ok
+        assert rec.backend == "local_sqlite"
+        assert rec.money_gated
+        assert !rec.auto_heal_allowed
+        assert !rec.dry_run
+
+        let saved = list_local_tickets(mut db, "demo", 10i64)
+        assert saved.len() == 1u64
+        assert saved[0u64].id == "sup_local_1"
+        assert saved[0u64].summary.contains("[REDACTED_EMAIL]")
+        assert saved[0u64].summary.contains("[REDACTED]")
+        assert !saved[0u64].summary.contains("alice@example.com")
+        assert !saved[0u64].summary.contains("secret999")
+
+        // Duplicate (project_id, ticket_id) fails closed instead of silently overwriting prior ticket.
+        let overwrite_attempt = SupportTicket {
+            id: "sup_local_1",
+            project_id: "demo",
+            category: "bug",
+            severity: "low",
+            summary: "Overwritten summary should be rejected",
+            created_ms: 1_700_000_009_000u64,
+        }
+        assert store_ticket_local_sqlite(mut db, overwrite_attempt).is_err()
+        let dup_rec = dispatch_support_ticket(cfg, mut db, overwrite_attempt)
+        assert !dup_rec.ok
+        assert dup_rec.error.contains("duplicate")
+        let after_dup = list_local_tickets(mut db, "demo", 10i64)
+        assert after_dup.len() == 1u64
+        assert !after_dup[0u64].summary.contains("Overwritten")
+
+        bsqlite.Database.close(move db)
+    }
+}
+
+test "support opt-in webhook and freewill_mcp backends validate fail-closed" {
+    provide { std.sys.Host } {
+        let db = open_support_memory()?
+        let p_sk = "sk_"
+        let bad_wh = opt_in_webhook_backend("http://insecure.local/hook", "", true)
+        assert validate_support_backend_config(bad_wh) is .Err(_)
+
+        let bad_env = opt_in_freewill_mcp_backend("https://mcp.example.com/rpc", "${p_sk}live_raw", true)
+        assert validate_support_backend_config(bad_env) is .Err(_)
+
+        let wh = opt_in_webhook_backend("https://hooks.example.com/support", "SUPPORT_WEBHOOK_TOKEN", true)
+        let ticket = SupportTicket {
+            id: "sup_wh_1",
+            project_id: "demo",
+            category: "bug",
+            severity: "normal",
+            summary: "Export modal flickers on resize",
+            created_ms: 1_700_000_001_000u64,
+        }
+        let r_wh = dispatch_support_ticket(wh, mut db, ticket)
+        assert r_wh.ok
+        assert r_wh.dry_run
+        assert r_wh.backend == "webhook"
+        assert r_wh.payload_json.contains("\"event\":\"support.ticket.created\"")
+
+        let fw = opt_in_freewill_mcp_backend("https://freewill.example.com/mcp", "FREEWILL_MCP_TOKEN", true)
+        let r_fw = dispatch_support_ticket(fw, mut db, ticket)
+        assert r_fw.ok
+        assert r_fw.dry_run
+        assert r_fw.backend == "freewill_mcp"
+        assert r_fw.payload_json.contains("\"freewill.support.ingest\"")
+
+        // Unwired remote transports fail closed when dry_run=false.
+        let wh_live = opt_in_webhook_backend("https://hooks.example.com/support", "SUPPORT_WEBHOOK_TOKEN", false)
+        let r_wh_live = dispatch_support_ticket(wh_live, mut db, ticket)
+        assert !r_wh_live.ok && !r_wh_live.dry_run && !r_wh_live.error.is_empty()
+
+        let fw_live = opt_in_freewill_mcp_backend("https://freewill.example.com/mcp", "FREEWILL_MCP_TOKEN", false)
+        let r_fw_live = dispatch_support_ticket(fw_live, mut db, ticket)
+        assert !r_fw_live.ok && !r_fw_live.dry_run && !r_fw_live.error.is_empty()
+
+        bsqlite.Database.close(move db)
+    }
+}

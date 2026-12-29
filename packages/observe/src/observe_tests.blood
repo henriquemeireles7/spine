@@ -1,0 +1,790 @@
+namespace getzeny.observe
+
+test "observe package name and log level helpers" {
+    assert package_name() == "getzeny.observe"
+    assert log_level_name(.Debug) == "debug"
+    assert log_level_name(.Info) == "info"
+    assert log_level_name(.Warn) == "warn"
+    assert log_level_name(.Error) == "error"
+    assert log_level_name(.Fatal) == "fatal"
+    assert log_level_rank(.Debug) < log_level_rank(.Info)
+    assert log_level_rank(.Info) < log_level_rank(.Warn)
+    assert log_level_rank(.Warn) < log_level_rank(.Error)
+    assert log_level_rank(.Error) < log_level_rank(.Fatal)
+    assert parse_log_level("DEBUG") == .Some(.Debug)
+    assert parse_log_level("warning") == .Some(.Warn)
+    assert parse_log_level("fatal") == .Some(.Fatal)
+    assert parse_log_level("unknown") == .None
+}
+
+test "traceparent valid W3C header round trip" {
+    let hdr = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let parsed = parse_traceparent(hdr)
+    assert parsed is .Some(ctx)
+        && ctx.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+        && ctx.span_id == "00f067aa0ba902b7"
+        && ctx.parent_span_id == "00f067aa0ba902b7"
+    if parsed is .Some(ctx2) {
+        assert format_traceparent(ctx2) == hdr
+        assert format_traceparent_sampled(ctx2, false) == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+    }
+}
+
+test "traceparent rejects malformed versions lengths non-hex and all-zero ids" {
+    assert parse_traceparent("").is_none()
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none()
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01").is_none()
+    assert parse_traceparent("00-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-00f067aa0ba902b7-01").is_none()
+    assert parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none()
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_none()
+    let bad_ctx = TraceContext { trace_id: "short", span_id: "1234" }
+    assert format_traceparent(bad_ctx) == ""
+}
+
+test "child trace context propagates trace_id across HTTP to job to MCP" {
+    let incoming = parse_traceparent("00-abcdef0123456789abcdef0123456789-1111222233334444-01")
+    assert incoming is .Some(_)
+    if incoming is .Some(http_ctx) {
+        let job_ctx = child_trace_context(http_ctx, "5555666677778888")
+        assert job_ctx.trace_id == "abcdef0123456789abcdef0123456789"
+        assert job_ctx.parent_span_id == "1111222233334444"
+        assert job_ctx.span_id == "5555666677778888"
+        let mcp_ctx = child_trace_context(job_ctx, "9999aaaabbbbcccc")
+        assert mcp_ctx.trace_id == http_ctx.trace_id
+        assert mcp_ctx.parent_span_id == "5555666677778888"
+        assert format_traceparent(mcp_ctx) == "00-abcdef0123456789abcdef0123456789-9999aaaabbbbcccc-01"
+    }
+}
+
+test "scrub_sensitive blocks Bearer tokens" {
+    let tok = "demo_bearer_tok_987654"
+    let clean = scrub_sensitive("Header Bearer ${tok} failed")
+    assert clean.contains("[REDACTED]")
+    assert !clean.contains(tok)
+}
+
+test "scrub_sensitive blocks sk_live and sk_test keys" {
+    let p_sk = "sk_"
+    let live_key = "${p_sk}live_demo1122334455"
+    let test_key = "${p_sk}test_demo6677889900"
+    let clean = scrub_sensitive("stripe=${live_key} backup=${test_key}")
+    assert clean.contains("[REDACTED]")
+    assert !clean.contains("demo1122334455")
+    assert !clean.contains("demo6677889900")
+}
+
+test "scrub_sensitive blocks ghp tokens" {
+    let p_gh = "ghp_"
+    let gh_tok = "${p_gh}demoGithubToken12345"
+    let clean = scrub_sensitive("git auth ${gh_tok} rejected")
+    assert clean.contains("[REDACTED]")
+    assert !clean.contains("demoGithubToken12345")
+}
+
+test "scrub_sensitive blocks JWT eyJ tokens" {
+    let p_jwt = "eyJ"
+    let seg1 = "${p_jwt}hbGciOiJIUzI1NiJ9"
+    let seg2 = "${p_jwt}zdWIiOiJ1c2VyXzEifQ"
+    let seg3 = "demo_sig_segment_123"
+    let jwt = "${seg1}.${seg2}.${seg3}"
+    let clean = scrub_sensitive("cookie session=${jwt} expired")
+    assert clean.contains("[REDACTED]")
+    assert !clean.contains(seg1)
+    assert !clean.contains(seg2)
+    assert !clean.contains(seg3)
+}
+
+test "scrub_sensitive blocks inline password secret token api_key authorization pairs" {
+    let clean = scrub_sensitive("password=hunter2_pass secret=my_app_secret token=tok_alpha_99 api_key=key_beta_88 authorization: custom_cred_77")
+    assert !clean.contains("hunter2_pass")
+    assert !clean.contains("my_app_secret")
+    assert !clean.contains("tok_alpha_99")
+    assert !clean.contains("key_beta_88")
+    assert !clean.contains("custom_cred_77")
+    assert clean.contains("[REDACTED]")
+}
+
+test "scrub_sensitive blocks JSON quoted keys, underscore/hyphen keys, and Authorization scheme+secret" {
+    let json_in = "{\"password\":\"hunter2_json\",\"api_key\": \"secret_api_99\",\"token\":\"tok_json_77\",\"secret\":\"sec_json_66\"}"
+    let json_out = scrub_sensitive(json_in)
+    assert !json_out.contains("hunter2_json")
+    assert !json_out.contains("secret_api_99")
+    assert !json_out.contains("tok_json_77")
+    assert !json_out.contains("sec_json_66")
+    assert json_out.contains("\"password\":\"[REDACTED]\"")
+    assert json_out.contains("\"api_key\": \"[REDACTED]\"")
+
+    let prefixed = scrub_sensitive("db_password=db_pw_11 client_secret=cli_sec_22 access_token=acc_tok_33 stripe_api_key=str_key_44 x-api-key: xak_55 passwd=pwd_66 private_key=priv_77 cookie=sid_88")
+    assert !prefixed.contains("db_pw_11")
+    assert !prefixed.contains("cli_sec_22")
+    assert !prefixed.contains("acc_tok_33")
+    assert !prefixed.contains("str_key_44")
+    assert !prefixed.contains("xak_55")
+    assert !prefixed.contains("pwd_66")
+    assert !prefixed.contains("priv_77")
+    assert !prefixed.contains("sid_88")
+
+    let auth_hdr = scrub_sensitive("Authorization: CustomScheme super_secret_99 status=200")
+    assert !auth_hdr.contains("super_secret_99")
+    assert auth_hdr.contains("[REDACTED]")
+    assert auth_hdr.contains("status=200")
+}
+
+test "normalize_tracked_error scrubs and validates caller-supplied fingerprint" {
+    let buf = new_error_ring_buffer(4u64)
+    let leaked = record_error_ring(mut buf, TrackedError {
+        fingerprint: "password=leaked_fp_pw",
+        code: "E_AUTH",
+        message: "bad",
+        surface: "http",
+        action: "/login",
+    })
+    assert !leaked.fingerprint.contains("leaked_fp_pw")
+    assert leaked.fingerprint.starts_with("err_")
+
+    let ctrl = record_error_ring(mut buf, TrackedError {
+        fingerprint: "bad\ninjection",
+        code: "E_CTRL",
+        message: "bad",
+        surface: "http",
+        action: "/ctrl",
+    })
+    assert !ctrl.fingerprint.contains("\n")
+    assert ctrl.fingerprint.starts_with("err_")
+
+    let valid_custom = record_error_ring(mut buf, TrackedError {
+        fingerprint: "err_custom_01",
+        code: "E_OK",
+        message: "ok",
+        surface: "http",
+        action: "/ok",
+    })
+    assert valid_custom.fingerprint == "err_custom_01"
+}
+
+test "render_wide_event_json emits canonical JSON and redacts sensitive LogField keys and values" {
+    let p_sk = "sk_"
+    let leaked_key = "${p_sk}live_secretvalue999"
+    let p_jwt = "eyJ"
+    let leaked_jwt = "${p_jwt}hbGciOiJIUzI1NiJ9.${p_jwt}zdWIiOiIxIn0.sig_part_999"
+    let ev = WideEvent {
+        timestamp_ms: 1_735_000_000_123i64,
+        level: .Error,
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id: "00f067aa0ba902b7",
+        surface: "http",
+        action: "POST /api/billing/checkout",
+        tenant_id: "eddy",
+        status_code: 502i64,
+        duration_ms: 145i64,
+        db_queries: 4i64,
+        bytes_out: 312i64,
+        error_code: "UPSTREAM_FAIL",
+        fields: [
+            LogField { key: "password", value: "super_secret_pw" },
+            LogField { key: "api_key", value: "plain_api_key_val" },
+            LogField { key: "authorization", value: "Bearer some_bearer_val" },
+            LogField { key: "user_secret", value: "hidden_user_secret" },
+            LogField { key: "note", value: "upstream key ${leaked_key} jwt ${leaked_jwt}" },
+            LogField { key: "plan", value: "pro_monthly" },
+        ],
+    }
+    let line = render_wide_event_json(ev)
+    assert line.starts_with("{") && line.ends_with("}")
+    assert line.contains("\"timestamp_ms\":1735000000123")
+    assert line.contains("\"level\":\"error\"")
+    assert line.contains("\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"")
+    assert line.contains("\"status_code\":502")
+    assert line.contains("\"db_queries\":4")
+    assert line.contains("\"plan\":\"pro_monthly\"")
+    assert line.contains("\"password\":\"[REDACTED]\"")
+    assert line.contains("\"api_key\":\"[REDACTED]\"")
+    assert line.contains("\"authorization\":\"[REDACTED]\"")
+    assert line.contains("\"user_secret\":\"[REDACTED]\"")
+    assert !line.contains("super_secret_pw")
+    assert !line.contains("plain_api_key_val")
+    assert !line.contains("some_bearer_val")
+    assert !line.contains("hidden_user_secret")
+    assert !line.contains("secretvalue999")
+    assert !line.contains("sig_part_999")
+}
+
+test "render_wide_event_json escapes quotes backslashes and newlines cleanly" {
+    let ev = WideEvent {
+        timestamp_ms: 42i64,
+        level: .Warn,
+        surface: "mcp",
+        action: "tool \"quote\"\\line1\nline2",
+        tenant_id: "decidy",
+        status_code: 400i64,
+        duration_ms: 7i64,
+        fields: [LogField { key: "detail", value: "bad \"input\"\nnext" }],
+    }
+    let line = render_wide_event_json(ev)
+    assert !line.contains("\n")
+    assert line.contains("\\\"quote\\\"\\\\line1\\nline2")
+    assert line.contains("bad \\\"input\\\"\\nnext")
+}
+
+test "wide_event_to_otel_span bridges wide event into OTel span record" {
+    let ev = WideEvent {
+        timestamp_ms: 1_700_000_000_000i64,
+        level: .Info,
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id: "00f067aa0ba902b7",
+        surface: "job",
+        action: "render.export",
+        status_code: 200i64,
+        duration_ms: 88i64,
+        db_queries: 3i64,
+        bytes_out: 4096i64,
+    }
+    let span = wide_event_to_otel_span(ev, "eddy")
+    assert span.project_id == "eddy"
+    assert span.name == "job:render.export"
+    assert span.status == "ok"
+    assert span.duration_ms == 88u64
+    let jsonl = getzeny.otel.format_span_jsonl(span)
+    assert jsonl.contains("\"kind\":\"span\"")
+    assert jsonl.contains("\"name\":\"job:render.export\"")
+}
+
+test "fingerprint_error is deterministic and case/whitespace normalized" {
+    let fp1 = fingerprint_error("DB_LOCKED", "jobs", "claim_next")
+    let fp2 = fingerprint_error("  db_locked ", "JOBS", "Claim_Next ")
+    let fp3 = fingerprint_error("DB_LOCKED", "http", "claim_next")
+    assert fp1.starts_with("err_")
+    assert fp1.len() == 20u64
+    assert fp1 == fp2
+    assert fp1 != fp3
+}
+
+test "error ring buffer deduplicates matching fingerprints and merges counts and timestamps" {
+    let buf = new_error_ring_buffer(8u64)
+    let e1 = record_error_ring(mut buf, TrackedError {
+        code: "STRIPE_TIMEOUT",
+        kind: "network",
+        message: "timeout 1",
+        surface: "http",
+        action: "/api/checkout",
+        trace_id: "trace-1",
+        tenant_id: "eddy",
+        first_seen_ms: 1000i64,
+        last_seen_ms: 1000i64,
+    })
+    let e2 = record_error_ring(mut buf, TrackedError {
+        code: "stripe_timeout",
+        kind: "network",
+        message: "timeout 2",
+        surface: "http",
+        action: "/api/checkout",
+        trace_id: "trace-2",
+        tenant_id: "eddy",
+        first_seen_ms: 2000i64,
+        last_seen_ms: 2500i64,
+        sample_fix: "increase timeout to 10s",
+    })
+    assert e1.fingerprint == e2.fingerprint
+    assert e2.count == 2i64
+    assert e2.first_seen_ms == 1000i64
+    assert e2.last_seen_ms == 2500i64
+    assert e2.trace_id == "trace-2"
+    assert e2.sample_fix == "increase timeout to 10s"
+    assert buf.entries.len() == 1u64
+    assert buf.total_recorded == 2u64
+    assert buf.evicted == 0u64
+}
+
+test "error ring buffer enforces bounded O(1) eviction without unbounded growth" {
+    let buf = new_error_ring_buffer(3u64)
+    let i: i64 = 0i64
+    while i < 10i64 {
+        let _ = record_error_ring(mut buf, TrackedError {
+            code: "ERR_${i}",
+            message: "msg ${i}",
+            surface: "http",
+            action: "/r/${i}",
+            tenant_id: "eddy",
+            first_seen_ms: i * 100i64,
+            last_seen_ms: i * 100i64,
+        })
+        i += 1i64
+    }
+    assert buf.entries.len() == 3u64
+    assert buf.total_recorded == 10u64
+    assert buf.evicted == 7u64
+    assert ring_open_error_count(buf) == 3u64
+}
+
+test "error ring buffer resolves errors and reopens on recurrence" {
+    let buf = new_error_ring_buffer(4u64)
+    let rec = record_error_ring(mut buf, TrackedError {
+        code: "DISK_FULL",
+        message: "no space",
+        surface: "jobs",
+        action: "render",
+        tenant_id: "eddy",
+        last_seen_ms: 500i64,
+    })
+    assert ring_open_error_count(buf) == 1u64
+    assert resolve_ring_error(mut buf, "eddy", rec.fingerprint)
+    assert ring_open_error_count(buf) == 0u64
+    assert list_ring_errors(buf, false).is_empty()
+    assert list_ring_errors(buf, true).len() == 1u64
+
+    let reopened = record_error_ring(mut buf, TrackedError {
+        code: "DISK_FULL",
+        message: "no space again",
+        surface: "jobs",
+        action: "render",
+        tenant_id: "eddy",
+        last_seen_ms: 900i64,
+    })
+    assert !reopened.resolved
+    assert reopened.count == 2i64
+    assert ring_open_error_count(buf) == 1u64
+}
+
+test "error ring buffer scrubs secrets from error messages and sample fixes" {
+    let buf = new_error_ring_buffer(4u64)
+    let p_gh = "ghp_"
+    let leaked = "${p_gh}CrashDumpToken9999"
+    let rec = record_error_ring(mut buf, TrackedError {
+        code: "AUTH_ERR",
+        message: "failed with ${leaked} and password=my_pw_123",
+        surface: "http",
+        action: "/login",
+        sample_fix: "rotate token=${leaked}",
+    })
+    assert !rec.message.contains("CrashDumpToken9999")
+    assert !rec.message.contains("my_pw_123")
+    assert !rec.sample_fix.contains("CrashDumpToken9999")
+    assert rec.message.contains("[REDACTED]")
+}
+
+test "sqlite WAL observe_errors persists deduplicates and lists top-N ordered by count" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spine-observe-wal-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(std.test.TempDir.path(tmp), "observe.db")
+        let db = open_observe_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        // Error A happens 3 times
+        let i: i64 = 0i64
+        while i < 3i64 {
+            assert record_error_db(mut db, TrackedError {
+                code: "E_DB_BUSY",
+                kind: "sqlite",
+                message: "database locked #${i}",
+                surface: "jobs",
+                action: "claim",
+                trace_id: "tr-a-${i}",
+                tenant_id: "eddy",
+                first_seen_ms: 1000i64 + i * 10i64,
+                last_seen_ms: 1000i64 + i * 10i64,
+                sample_fix: "add busy timeout",
+            }).is_ok()
+            i += 1i64
+        }
+        // Error B happens 1 time
+        assert record_error_db(mut db, TrackedError {
+            code: "E_NOT_FOUND",
+            kind: "http",
+            message: "missing clip",
+            surface: "http",
+            action: "GET /clips/:id",
+            trace_id: "tr-b-0",
+            tenant_id: "eddy",
+            first_seen_ms: 2000i64,
+            last_seen_ms: 2000i64,
+        }).is_ok()
+
+        let top = match list_top_errors_db(mut db, "eddy", false, 10i64) {
+            .Ok(rows) => rows
+            .Err(_) => { assert false; return }
+        }
+        assert top.len() == 2u64
+        assert top[0u64].code == "E_DB_BUSY"
+        assert top[0u64].count == 3i64
+        assert top[0u64].first_seen_ms == 1000i64
+        assert top[0u64].last_seen_ms == 1020i64
+        assert top[1u64].code == "E_NOT_FOUND"
+        assert top[1u64].count == 1i64
+
+        // Limit = 1 returns only top error
+        let top1 = match list_top_errors_db(mut db, "eddy", false, 1i64) {
+            .Ok(rows) => rows
+            .Err(_) => { assert false; return }
+        }
+        assert top1.len() == 1u64
+        assert top1[0u64].code == "E_DB_BUSY"
+    }
+}
+
+test "sqlite WAL observe_errors isolates tenants and resolves errors cleanly" {
+    provide { std.sys.Host } {
+        let db = open_observe_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let e_eddy = match record_error_db(mut db, TrackedError {
+            code: "TIMEOUT",
+            message: "eddy timeout",
+            surface: "http",
+            action: "/sync",
+            tenant_id: "eddy",
+            last_seen_ms: 100i64,
+        }) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert record_error_db(mut db, TrackedError {
+            code: "TIMEOUT",
+            message: "scaly timeout",
+            surface: "http",
+            action: "/sync",
+            tenant_id: "scaly",
+            last_seen_ms: 200i64,
+        }).is_ok()
+
+        // Resolving eddy's error leaves scaly's error open
+        assert resolve_error_db(mut db, "eddy", e_eddy.fingerprint) == .Ok(true)
+        let eddy_open = match list_top_errors_db(mut db, "eddy", false, 10i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let scaly_open = match list_top_errors_db(mut db, "scaly", false, 10i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert eddy_open.is_empty()
+        assert scaly_open.len() == 1u64
+        assert scaly_open[0u64].tenant_id == "scaly"
+    }
+}
+
+test "sqlite WAL observe_errors reopens resolved error on recurrence" {
+    provide { std.sys.Host } {
+        let db = open_observe_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let first = match record_error_db(mut db, TrackedError {
+            code: "PAY_WEBHOOK",
+            message: "bad sig",
+            surface: "http",
+            action: "/webhook",
+            tenant_id: "findy",
+            last_seen_ms: 1000i64,
+        }) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert resolve_error_db(mut db, "findy", first.fingerprint) == .Ok(true)
+
+        let second = match record_error_db(mut db, TrackedError {
+            code: "PAY_WEBHOOK",
+            message: "bad sig v2",
+            surface: "http",
+            action: "/webhook",
+            tenant_id: "findy",
+            last_seen_ms: 2000i64,
+        }) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert !second.resolved
+        assert second.count == 2i64
+        assert second.message == "bad sig v2"
+    }
+}
+
+test "sqlite WAL error_summary_json reports open and resolved aggregates and top errors" {
+    provide { std.sys.Host } {
+        let db = open_observe_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let e1 = match record_error_db(mut db, TrackedError {
+            code: "E_ONE",
+            message: "first",
+            surface: "mcp",
+            action: "run",
+            tenant_id: "yappy",
+            count: 5i64,
+            last_seen_ms: 500i64,
+        }) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert record_error_db(mut db, TrackedError {
+            code: "E_TWO",
+            message: "second",
+            surface: "mcp",
+            action: "list",
+            tenant_id: "yappy",
+            count: 2i64,
+            last_seen_ms: 600i64,
+        }).is_ok()
+        assert resolve_error_db(mut db, "yappy", e1.fingerprint) == .Ok(true)
+
+        let summary = error_summary_json(mut db, "yappy", 5i64)
+        assert summary.contains("\"open_unique\":1")
+        assert summary.contains("\"open_occurrences\":2")
+        assert summary.contains("\"resolved_unique\":1")
+        assert summary.contains("\"code\":\"E_TWO\"")
+        assert !summary.contains("\"code\":\"E_ONE\"")
+    }
+}
+
+test "sqlite WAL observe_errors additive indexes migrate legacy DBs and eliminate temp sorts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spine-observe-idx-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(std.test.TempDir.path(tmp), "legacy.db")
+
+        // Create a legacy DB with only the original table and idx_observe_errors_top.
+        let db = bloodkit.sqlite.open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE observe_errors (
+                fingerprint TEXT NOT NULL,
+                tenant_id TEXT NOT NULL DEFAULT '',
+                code TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'runtime',
+                message TEXT NOT NULL DEFAULT '',
+                surface TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL DEFAULT '',
+                trace_id TEXT NOT NULL DEFAULT '',
+                count INTEGER NOT NULL DEFAULT 1,
+                first_seen_ms INTEGER NOT NULL DEFAULT 0,
+                last_seen_ms INTEGER NOT NULL DEFAULT 0,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                sample_fix TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (tenant_id, fingerprint)
+            );
+            CREATE INDEX idx_observe_errors_top
+                ON observe_errors(tenant_id, resolved, count DESC, last_seen_ms DESC);
+        """)?
+
+        let seeded = match record_error_db(mut db, TrackedError {
+            code: "LEGACY_ERR",
+            message: "before migration",
+            surface: "http",
+            action: "/legacy",
+            tenant_id: "eddy",
+            count: 7i64,
+            last_seen_ms: 1000i64,
+        }) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+
+        // Re-running init_observe_schema safely creates all 4 additive indexes on the existing DB.
+        init_observe_schema(mut db)?
+        init_observe_schema(mut db)?
+
+        let idx_rs = db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'observe_errors'")?
+        let idx_names = ""
+        for row in idx_rs.rows {
+            idx_names = "${idx_names}|${bloodkit.sqlite.row_str(row, 0u64)}"
+        }
+        assert idx_names.contains("idx_observe_errors_top")
+        assert idx_names.contains("idx_observe_errors_fingerprint")
+        assert idx_names.contains("idx_observe_errors_resolved_top")
+        assert idx_names.contains("idx_observe_errors_all_top")
+        assert idx_names.contains("idx_observe_errors_tenant_all_top")
+
+        // Verify all 4 indexed query shapes (all/unresolved, all/inclusive, tenant/inclusive, fingerprint resolve).
+        let second = match record_error_db(mut db, TrackedError {
+            code: "SECOND_ERR",
+            message: "after migration",
+            surface: "http",
+            action: "/second",
+            tenant_id: "scaly",
+            count: 20i64,
+            last_seen_ms: 2000i64,
+        }) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let top_unres = match list_top_errors_db(mut db, "", false, 10i64) {
+            .Ok(rows) => rows
+            .Err(_) => { assert false; return }
+        }
+        assert top_unres.len() == 2u64 && top_unres[0u64].code == "SECOND_ERR" && top_unres[1u64].code == "LEGACY_ERR"
+
+        assert resolve_error_db(mut db, "", second.fingerprint) == .Ok(true)
+        let top_all = match list_top_errors_db(mut db, "", true, 10i64) {
+            .Ok(rows) => rows
+            .Err(_) => { assert false; return }
+        }
+        assert top_all.len() == 2u64 && top_all[0u64].code == "SECOND_ERR" && top_all[0u64].resolved
+
+        let top_tenant_all = match list_top_errors_db(mut db, "eddy", true, 10i64) {
+            .Ok(rows) => rows
+            .Err(_) => { assert false; return }
+        }
+        assert top_tenant_all.len() == 1u64 && top_tenant_all[0u64].code == "LEGACY_ERR" && top_tenant_all[0u64].count == 7i64
+
+        assert resolve_error_db(mut db, "", seeded.fingerprint) == .Ok(true)
+        let top_after = match list_top_errors_db(mut db, "", false, 10i64) {
+            .Ok(rows) => rows
+            .Err(_) => { assert false; return }
+        }
+        assert top_after.is_empty()
+    }
+}
+
+test "error ring buffer O(1) slot_index preserves eviction, tenant isolation, and direct entries mutation fallback" {
+    let buf = new_error_ring_buffer(3u64)
+    let a1 = record_error_ring(mut buf, TrackedError {
+        code: "E_SAME",
+        message: "t1",
+        surface: "http",
+        action: "/x",
+        tenant_id: "t1",
+        last_seen_ms: 10i64,
+    })
+    let a2 = record_error_ring(mut buf, TrackedError {
+        code: "E_SAME",
+        message: "t2",
+        surface: "http",
+        action: "/x",
+        tenant_id: "t2",
+        last_seen_ms: 20i64,
+    })
+    assert a1.fingerprint == a2.fingerprint
+    assert buf.entries.len() == 2u64
+
+    let _ = record_error_ring(mut buf, TrackedError {
+        code: "E_THREE",
+        message: "t1",
+        surface: "http",
+        action: "/y",
+        tenant_id: "t1",
+        last_seen_ms: 30i64,
+    })
+    // Evicts slot 0 (t1, E_SAME)
+    let _ = record_error_ring(mut buf, TrackedError {
+        code: "E_FOUR",
+        message: "t1",
+        surface: "http",
+        action: "/z",
+        tenant_id: "t1",
+        last_seen_ms: 40i64,
+    })
+    assert buf.evicted == 1u64
+    // Non-evicted (t2, E_SAME) still deduplicates at slot 1
+    let dup_t2 = record_error_ring(mut buf, TrackedError {
+        code: "E_SAME",
+        message: "t2 again",
+        surface: "http",
+        action: "/x",
+        tenant_id: "t2",
+        last_seen_ms: 50i64,
+    })
+    assert dup_t2.count == 2i64
+    assert buf.evicted == 1u64
+
+    // Re-recording evicted (t1, E_SAME) inserts fresh (count == 1) and evicts slot 1
+    let fresh_t1 = record_error_ring(mut buf, TrackedError {
+        code: "E_SAME",
+        message: "t1 back",
+        surface: "http",
+        action: "/x",
+        tenant_id: "t1",
+        last_seen_ms: 60i64,
+    })
+    assert fresh_t1.count == 1i64
+    assert buf.evicted == 2u64
+
+    // Direct mutation of pub entries (push / length drift) self-heals
+    let manual = ErrorRingBuffer { capacity: 4u64, entries: [] }
+    manual.entries.push(TrackedError {
+        fingerprint: fingerprint_error("E_MAN", "http", "/m"),
+        code: "E_MAN",
+        message: "manual",
+        surface: "http",
+        action: "/m",
+        tenant_id: "eddy",
+        count: 3i64,
+        first_seen_ms: 100i64,
+        last_seen_ms: 100i64,
+    })
+    let merged = record_error_ring(mut manual, TrackedError {
+        code: "E_MAN",
+        message: "merged",
+        surface: "http",
+        action: "/m",
+        tenant_id: "eddy",
+        last_seen_ms: 200i64,
+    })
+    assert manual.entries.len() == 1u64
+    assert merged.count == 4i64
+
+    // Direct in-place overwrite of pub entries[0] self-heals on stale key lookup
+    let orig_fp = manual.entries[0u64].fingerprint.clone()
+    manual.entries[0u64] = TrackedError {
+        fingerprint: "err_replaced_0001",
+        code: "E_REPL",
+        message: "replaced",
+        surface: "http",
+        action: "/repl",
+        tenant_id: "eddy",
+        count: 1i64,
+        first_seen_ms: 300i64,
+        last_seen_ms: 300i64,
+    }
+    let after_repl = record_error_ring(mut manual, TrackedError {
+        fingerprint: orig_fp,
+        code: "E_MAN",
+        message: "re-added",
+        surface: "http",
+        action: "/m",
+        tenant_id: "eddy",
+        last_seen_ms: 400i64,
+    })
+    assert after_repl.count == 1i64
+    assert manual.entries.len() == 2u64
+    assert manual.entries[0u64].fingerprint == "err_replaced_0001"
+}
+
+test "init_observe_schema fresh warm fast-path and partial-index recovery parity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spine-observe-warm-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(std.test.TempDir.path(tmp), "warm.db")
+
+        let db = open_observe_wal_db(db_path.clone())?
+        defer bsqlite.Database.close(move db)
+        let before_rs = db.query("SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master WHERE name IN ('observe_errors','idx_observe_errors_top','idx_observe_errors_fingerprint','idx_observe_errors_resolved_top','idx_observe_errors_all_top','idx_observe_errors_tenant_all_top') ORDER BY type, name")?
+        assert before_rs.rows.len() == 6u64
+
+        assert record_error_db(mut db, TrackedError {
+            code: "E_WARM",
+            message: "persisted",
+            surface: "http",
+            action: "/warm",
+            tenant_id: "eddy",
+            last_seen_ms: 1000i64,
+        }).is_ok()
+
+        // Warm re-init hits read-only fast path and keeps schema & data intact
+        init_observe_schema(mut db)?
+        init_observe_schema(mut db)?
+        let after_rs = db.query("SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master WHERE name IN ('observe_errors','idx_observe_errors_top','idx_observe_errors_fingerprint','idx_observe_errors_resolved_top','idx_observe_errors_all_top','idx_observe_errors_tenant_all_top') ORDER BY type, name")?
+        assert after_rs.rows.len() == 6u64
+
+        // Dropping one index causes init_observe_schema to recreate it cleanly
+        let _ = db.exec("DROP INDEX idx_observe_errors_tenant_all_top")?
+        let partial = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_observe_errors_tenant_all_top'")?
+        assert bloodkit.sqlite.row_i64(partial.rows[0u64], 0u64) == 0i64
+        init_observe_schema(mut db)?
+        let restored = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_observe_errors_tenant_all_top'")?
+        assert bloodkit.sqlite.row_i64(restored.rows[0u64], 0u64) == 1i64
+        let rows = match list_top_errors_db(mut db, "eddy", false, 10i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert rows.len() == 1u64 && rows[0u64].code == "E_WARM"
+    }
+}

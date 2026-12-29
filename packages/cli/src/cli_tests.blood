@@ -1,0 +1,686 @@
+namespace spine.cli
+
+priv fn run_cmd(argv: Vec<str>) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    dispatch_cli(argv.view_of())
+}
+
+test "01 global help text and json list all spine v1.0 commands" {
+    provide { std.sys.Host } {
+        let h_txt = run_cmd(["--help"])
+        assert h_txt.code == 0u8
+        assert h_txt.body.contains("spine v1.0.0")
+        assert h_txt.body.contains("check-dag")
+        assert h_txt.body.contains("check-gen")
+        assert h_txt.body.contains("verify")
+
+        let h_json = run_cmd(["--help", "--json"])
+        assert h_json.code == 0u8
+        assert h_json.body.contains("\"cli\":\"spine\"")
+        assert h_json.body.contains("\"version\":\"1.0.0\"")
+        assert h_json.body.contains("\"dag_layout\":\"5-tier-one-way-dag.v1\"")
+    }
+}
+
+test "02 subcommand help works for core and hook commands and rejects unknown" {
+    provide { std.sys.Host } {
+        for cmd in ["new", "add", "dev", "doctor", "bench", "bundle", "deploy", "gen", "check-gen", "check-dag", "verify"] {
+            let r = run_cmd(["help", cmd.clone(), "--json"])
+            assert r.code == 0u8
+            assert r.body.contains("\"command\":\"${cmd}\"")
+            let r2 = run_cmd([cmd.clone(), "--help"])
+            assert r2.code == 0u8
+            assert r2.body.contains("Usage:")
+        }
+        let bad = run_cmd(["help", "nonexistent", "--json"])
+        assert bad.code == 2u8
+        assert bad.body.contains("\"violation\":\"unknown_command:nonexistent\"")
+    }
+}
+
+test "03 version flags and unknown command return structured violation why fix" {
+    provide { std.sys.Host } {
+        let v_txt = run_cmd(["--version"])
+        assert v_txt.code == 0u8
+        assert v_txt.body == "spine 1.0.0"
+
+        let v_json = run_cmd(["version", "--json"])
+        assert v_json.code == 0u8
+        assert v_json.body.contains("\"version\":\"1.0.0\"")
+
+        let bad = run_cmd(["frobnicate", "--json"])
+        assert bad.code == 2u8
+        assert bad.body.contains("\"ok\":false")
+        assert bad.body.contains("\"violation\":\"unknown_command:frobnicate\"")
+        assert bad.body.contains("\"why\":")
+        assert bad.body.contains("\"fix\":")
+    }
+}
+
+test "04 validators enforce slug profile all 10 modules and loopback hosts" {
+    assert is_valid_slug("acme-app")
+    assert is_valid_slug("a1")
+    assert !is_valid_slug("a")
+    assert !is_valid_slug("BadSlug")
+    assert !is_valid_slug("../escape")
+    assert !is_valid_slug("ends-dash-")
+
+    for p in ["site", "tool", "desktop", "saas", "ai", "media"] {
+        assert is_valid_profile(p)
+    }
+    assert !is_valid_profile("monolith")
+
+    for m in ["ui", "flows", "auth", "pay", "macos", "observe", "contract", "guard", "ai", "media"] {
+        assert is_valid_module(m)
+    }
+    assert !is_valid_module("blockchain")
+
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("localhost")
+    assert is_loopback_host("::1")
+    assert !is_loopback_host("0.0.0.0")
+    assert !is_loopback_host("10.0.0.5")
+}
+
+test "05 spine.toml encode and parse round-trip cleanly and reject bad values" {
+    let m = SpineManifest {
+        schema: SPINE_SCHEMA_VERSION,
+        dag_layout: SPINE_DAG_VERSION,
+        slug: "acme-saas",
+        name: "Acme SaaS",
+        version: "0.2.0",
+        profile: "saas",
+        modules: ["ui", "flows", "auth", "pay", "observe", "contract", "guard"],
+        deploy_target: "bloodserver",
+        bundle_id: "com.getzeny.acme-saas",
+        money_gated: true,
+        git_tag: "v1.0.0",
+    }
+    let toml = encode_manifest_toml(m)
+    assert toml.contains("[spine]")
+    assert toml.contains("slug = \"acme-saas\"")
+    let parsed = parse_manifest_toml(toml)
+    assert parsed is .Ok(_)
+    if parsed is .Ok(out) {
+        assert out.slug == "acme-saas"
+        assert out.name == "Acme SaaS"
+        assert out.profile == "saas"
+        assert out.money_gated
+        assert out.modules.len() == 7u64
+        assert out.git_tag == "v1.0.0"
+    }
+    assert parse_manifest_toml("# only comments\n") is .Err(_)
+    assert parse_manifest_toml("slug = \"../evil\"\nprofile = \"saas\"\n") is .Err(_)
+    assert parse_manifest_toml("slug = \"ok-app\"\nprofile = \"bogus\"\n") is .Err(_)
+    assert parse_manifest_toml("slug = \"ok-app\"\nprofile = \"saas\"\nmodules = [\"bogus\"]\n") is .Err(_)
+}
+
+test "06 legacy spine.json fallback remains readable by read_manifest_with_source" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-legacy-json")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let m = SpineManifest {
+            slug: "legacy-app",
+            name: "Legacy App",
+            profile: "tool",
+            modules: ["flows"],
+            deploy_target: "bloodserver",
+            bundle_id: "com.getzeny.legacy-app",
+            money_gated: true,
+            git_tag: "",
+        }
+        std.sys.write_text(std.path.join(root, "spine.json"), encode_manifest_pretty(m))?
+        let res = read_manifest_with_source(root)
+        assert res is .Ok(_)
+        if res is .Ok((loaded, src)) {
+            assert src == "spine.json"
+            assert loaded.slug == "legacy-app"
+            assert loaded.profile == "tool"
+        }
+    }
+}
+
+test "07 spine new dry-run supports --out across all 6 profiles without writing disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-dry")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        for p in ["site", "tool", "desktop", "saas", "ai", "media"] {
+            let slug = "demo-${p}"
+            let out_dir = std.path.join(root, slug)
+            let res = run_cmd(["new", slug.clone(), "--name", "Demo ${p}", "--out", out_dir.clone(), "--profile", p.clone(), "--dry-run", "--json"])
+            assert res.code == 0u8
+            assert res.body.contains("\"dry_run\":true")
+            assert res.body.contains("\"profile\":\"${p}\"")
+            assert res.body.contains("spine.toml")
+            assert res.body.contains("AGENT-MAP.json")
+            assert res.body.contains("FEATURES.md")
+            assert res.body.contains("contracts/app.contract.json")
+            assert res.body.contains("generated/http_routes.blood")
+            assert res.body.contains("generated/openapi.json")
+            assert res.body.contains("domain/mod.blood")
+            assert res.body.contains("data/mod.blood")
+            assert res.body.contains("surfaces/mod.blood")
+            assert res.body.contains("app/main.blood")
+            assert res.body.contains("tests/app_tests.blood")
+            assert !file_exists(out_dir)
+        }
+    }
+}
+
+test "08 spine new scaffolds complete 5-tier strict one-way DAG layout" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-dag")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let target = std.path.join(root, "acme-saas")
+        let ok = run_cmd(["new", "acme-saas", "--name", "Acme SaaS", "--out", target.clone(), "--profile", "saas", "--git-tag", "v1.0.0", "--json"])
+        assert ok.code == 0u8
+        assert ok.body.contains("\"ok\":true")
+        assert ok.body.contains("\"dag_layout\":\"5-tier-one-way-dag.v1\"")
+
+        let expected: Vec<str> = [
+            "package.blood",
+            "spine.toml",
+            "clot.json",
+            "bandage.toml",
+            "AGENT-MAP.json",
+            "FEATURES.md",
+            "contracts/app.contract.json",
+            "contracts/mod.blood",
+            "generated/http_routes.blood",
+            "generated/cli_dispatch.blood",
+            "generated/mcp_tools.blood",
+            "generated/sdk_blood.blood",
+            "generated/sdk_ts.ts",
+            "generated/openapi.json",
+            "generated/contract_tests.blood",
+            "domain/mod.blood",
+            "domain/flows.blood",
+            "data/mod.blood",
+            "surfaces/mod.blood",
+            "surfaces/ui.blood",
+            "app/main.blood",
+            "tests/app_tests.blood",
+        ]
+        for rel in expected {
+            assert file_exists(std.path.join(target, rel))
+        }
+        let pkg = read_text_quiet(std.path.join(target, "package.blood"))
+        assert pkg.contains("name: \"acme_saas\"")
+        assert pkg.contains("getzeny.flows")
+        assert pkg.contains("getzeny.payments")
+        assert pkg.contains("tag: \"v1.0.0\"")
+    }
+}
+
+test "09 spine new refuses overwrite without --force and allows with --force" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-force")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let target = std.path.join(root, "my-tool")
+        assert run_cmd(["new", "my-tool", "--profile", "tool", "--out", target.clone(), "--json"]).code == 0u8
+
+        let refused = run_cmd(["new", "my-tool", "--profile", "tool", "--out", target.clone(), "--json"])
+        assert refused.code == 2u8
+        assert refused.body.contains("\"violation\":\"target_dir_not_empty\"")
+
+        let forced = run_cmd(["new", "my-tool", "--profile", "tool", "--out", target.clone(), "--force", "--json"])
+        assert forced.code == 0u8
+    }
+}
+
+test "10 spine new rejects invalid slug traversal profile and git-tag" {
+    provide { std.sys.Host } {
+        let bad_slug = run_cmd(["new", "../evil", "--profile", "site", "--json"])
+        assert bad_slug.code == 2u8
+        assert bad_slug.body.contains("\"violation\":\"invalid_slug\"")
+
+        let bad_out = run_cmd(["new", "good-slug", "--profile", "site", "--out", "/tmp/../escape", "--json"])
+        assert bad_out.code == 2u8
+        assert bad_out.body.contains("\"violation\":\"unsafe_target_dir\"")
+
+        let bad_prof = run_cmd(["new", "good-slug", "--profile", "bogus", "--json"])
+        assert bad_prof.code == 2u8
+        assert bad_prof.body.contains("\"violation\":\"invalid_profile\"")
+
+        let bad_tag = run_cmd(["new", "good-slug", "--profile", "site", "--git-tag", "v1;rm -rf /", "--json"])
+        assert bad_tag.code == 2u8
+        assert bad_tag.body.contains("\"violation\":\"invalid_git_tag\"")
+    }
+}
+
+test "11 spine new site profile has zero stateful bloat and static-edge target" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-site")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let target = std.path.join(root, "brand-site")
+        let res = run_cmd(["new", "brand-site", "--name", "Brand Site", "--out", target.clone(), "--profile", "site", "--json"])
+        assert res.code == 0u8
+        assert res.body.contains("\"deploy_target\":\"static-edge\"")
+        let pkg = read_text_quiet(std.path.join(target, "package.blood"))
+        assert pkg.contains("getzeny.ui")
+        assert !pkg.contains("bsqlite")
+        assert !pkg.contains("getzeny.payments")
+        assert !pkg.contains("getzeny.auth")
+    }
+}
+
+test "12 spine add dry-run previews without modifying manifest package or stubs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-add-dry")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "tool-app")
+        assert run_cmd(["new", "tool-app", "--profile", "tool", "--out", proj.clone()]).code == 0u8
+        let dry = run_cmd(["add", "auth", "--dir", proj.clone(), "--dry-run", "--json"])
+        assert dry.code == 0u8
+        assert dry.body.contains("\"dry_run\":true")
+        assert dry.body.contains("\"stub_path\":\"data/auth.blood\"")
+        assert !file_exists(std.path.join(proj, "data/auth.blood"))
+    }
+}
+
+test "13 spine add supports all new modules observe contract guard flows pay media" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-add-live")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "site-grow")
+        assert run_cmd(["new", "site-grow", "--profile", "site", "--out", proj.clone()]).code == 0u8
+
+        for mod_name in ["flows", "auth", "pay", "observe", "contract", "guard", "media"] {
+            let r = run_cmd(["add", mod_name.clone(), "--dir", proj.clone(), "--json"])
+            assert r.code == 0u8
+            assert r.body.contains("\"module\":\"${mod_name}\"")
+        }
+        assert file_exists(std.path.join(proj, "domain/flows.blood"))
+        assert file_exists(std.path.join(proj, "data/auth.blood"))
+        assert file_exists(std.path.join(proj, "data/payments.blood"))
+        assert file_exists(std.path.join(proj, "surfaces/observe.blood"))
+        assert file_exists(std.path.join(proj, "surfaces/media.blood"))
+        assert file_exists(std.path.join(proj, "tests/dag_guard.blood"))
+
+        let pkg = read_text_quiet(std.path.join(proj, "package.blood"))
+        assert pkg.contains("\"getzeny.flows\"")
+        assert pkg.contains("\"getzeny.otel\"")
+        assert pkg.contains("\"getzeny.contract\"")
+        assert pkg.contains("\"getzeny.guard\"")
+    }
+}
+
+test "14 spine add is idempotent and rejects unknown modules" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-add-idem")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "idem-app")
+        assert run_cmd(["new", "idem-app", "--profile", "tool", "--out", proj.clone()]).code == 0u8
+        assert run_cmd(["add", "pay", "--dir", proj.clone(), "--json"]).code == 0u8
+        let again = run_cmd(["add", "pay", "--dir", proj.clone(), "--json"])
+        assert again.code == 0u8
+        assert again.body.contains("\"already_present\":true")
+
+        let loaded = read_manifest_from_dir(proj)
+        assert loaded is .Ok(_)
+        if loaded is .Ok(m) {
+            let count: u64 = 0u64
+            for item in m.modules {
+                if item == "pay" { count += 1u64 }
+            }
+            assert count == 1u64
+        }
+
+        let bad = run_cmd(["add", "crypto-miner", "--dir", proj, "--json"])
+        assert bad.code == 2u8
+        assert bad.body.contains("\"violation\":\"unknown_module\"")
+        assert bad.body.contains("observe, contract, guard")
+    }
+}
+
+test "15 spine dev validates loopback host and port and rejects unsafe binds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-dev")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "dev-app")
+        assert run_cmd(["new", "dev-app", "--profile", "tool", "--out", proj.clone()]).code == 0u8
+
+        let dry = run_cmd(["dev", "--dir", proj.clone(), "--host", "127.0.0.1", "--port", "9090", "--dry-run", "--json"])
+        assert dry.code == 0u8
+        assert dry.body.contains("\"dry_run\":true")
+        assert dry.body.contains("blood run dev_app.main -- serve --host 127.0.0.1 --port 9090")
+
+        let non_loopback = run_cmd(["dev", "--dir", proj.clone(), "--host", "0.0.0.0", "--dry-run", "--json"])
+        assert non_loopback.code == 2u8
+        assert non_loopback.body.contains("\"violation\":\"non_loopback_dev_host\"")
+
+        let bad_port = run_cmd(["dev", "--dir", proj, "--port", "99999", "--json"])
+        assert bad_port.code == 2u8
+        assert bad_port.body.contains("\"violation\":\"invalid_port\"")
+    }
+}
+
+test "16 spine doctor passes healthy scaffolds across all 6 profiles" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-doc-ok")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        for p in ["site", "tool", "desktop", "saas", "ai", "media"] {
+            let pdir = std.path.join(root, "ok-${p}")
+            assert run_cmd(["new", "ok-${p}", "--profile", p.clone(), "--out", pdir.clone()]).code == 0u8
+            let doc = run_cmd(["doctor", "--dir", pdir, "--json"])
+            assert doc.code == 0u8
+            assert doc.body.contains("\"ok\":true")
+            assert doc.body.contains("\"manifest_file\":\"spine.toml\"")
+            assert doc.body.contains("\"profile\":\"${p}\"")
+        }
+    }
+}
+
+test "17 spine doctor catches workflows live secrets money gate and site bloat" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-doc-bad")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let bad_dir = std.path.join(root, "bad-saas")
+        assert run_cmd(["new", "bad-saas", "--profile", "saas", "--out", bad_dir.clone()]).code == 0u8
+        std.sys.Fs.make_dir_all(std.path.join(bad_dir, ".github/workflows"))?
+        let leaked = "${live_secret_prefix("sk")}synthetic_test_token_000"
+        std.sys.write_text(std.path.join(bad_dir, "app/main.blood"), "namespace bad_saas\npub const K: str = \"${leaked}\"\n")?
+        let man_path = std.path.join(bad_dir, "spine.toml")
+        let man_txt = read_text_quiet(man_path)
+        std.sys.write_text(man_path, man_txt.replace("money_gated = true", "money_gated = false"))?
+
+        let fail_doc = run_cmd(["doctor", "--dir", bad_dir, "--json"])
+        assert fail_doc.code == 2u8
+        assert fail_doc.body.contains("\"ok\":false")
+        assert fail_doc.body.contains("\"violation\":\"forbidden_github_workflows\"")
+        assert fail_doc.body.contains("\"violation\":\"hardcoded_live_secret\"")
+        assert fail_doc.body.contains("\"violation\":\"money_gate_disabled\"")
+
+        let site_dir = std.path.join(root, "bad-site")
+        assert run_cmd(["new", "bad-site", "--profile", "site", "--out", site_dir.clone()]).code == 0u8
+        let spkg = std.path.join(site_dir, "package.blood")
+        let spkg_txt = read_text_quiet(spkg)
+        std.sys.write_text(spkg, spkg_txt.replace("getzeny.ui", "getzeny.payments"))?
+        let site_doc = run_cmd(["doctor", "--dir", site_dir, "--json"])
+        assert site_doc.code == 2u8
+        assert site_doc.body.contains("\"violation\":\"site_profile_stateful_bloat\"")
+    }
+}
+
+test "18 spine bench emits deterministic timing and ops per sec metrics" {
+    provide { std.sys.Host } {
+        let res = run_cmd(["bench", "--n", "50", "--json"])
+        assert res.code == 0u8
+        assert res.body.contains("\"ok\":true")
+        assert res.body.contains("\"iterations\":50")
+        assert res.body.contains("\"scaffold_ops_per_sec\":")
+        assert res.body.contains("\"manifest_ops_per_sec\":")
+        assert res.body.contains("\"doctor_ops_per_sec\":")
+    }
+}
+
+test "19 spine bundle previews tree and installs real macos app bundle via macos-shell" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-bundle")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "desk-app")
+        assert run_cmd(["new", "desk-app", "--name", "Desk App", "--profile", "desktop", "--out", proj.clone()]).code == 0u8
+
+        let out_dir = std.path.join(root, "dist")
+        let dry = run_cmd(["bundle", "--dir", proj.clone(), "--out", out_dir.clone(), "--dry-run", "--json"])
+        assert dry.code == 0u8
+        assert dry.body.contains("\"dry_run\":true")
+        assert dry.body.contains("Desk App.app/Contents/Info.plist")
+        assert !file_exists(out_dir)
+
+        let live = run_cmd(["bundle", "--dir", proj.clone(), "--out", out_dir.clone(), "--bin", "/usr/local/bin/desk-app", "--json"])
+        assert live.code == 0u8
+        assert live.body.contains("\"ok\":true")
+        assert file_exists(std.path.join(out_dir, "Desk App.app/Contents/Info.plist"))
+        assert file_exists(std.path.join(out_dir, "Desk App.app/Contents/MacOS/Desk App"))
+
+        let bad_out = run_cmd(["bundle", "--dir", proj, "--out", "/tmp/../bad", "--json"])
+        assert bad_out.code == 2u8
+        assert bad_out.body.contains("\"violation\":\"unsafe_out_dir\"")
+    }
+}
+
+test "20 spine deploy enforces static-edge vs bloodserver split and blocks live mutation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-deploy")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let site_dir = std.path.join(root, "pub-site")
+        let saas_dir = std.path.join(root, "biz-saas")
+        assert run_cmd(["new", "pub-site", "--profile", "site", "--out", site_dir.clone()]).code == 0u8
+        assert run_cmd(["new", "biz-saas", "--profile", "saas", "--out", saas_dir.clone()]).code == 0u8
+
+        let d_site = run_cmd(["deploy", "--dir", site_dir, "--dry-run", "--json"])
+        assert d_site.code == 0u8
+        assert d_site.body.contains("\"target\":\"static-edge\"")
+        assert d_site.body.contains("ops/bloodserver/static-edge.json.template")
+        assert d_site.body.contains("dist/_headers")
+
+        let d_saas = run_cmd(["deploy", "--dir", saas_dir.clone(), "--dry-run", "--json"])
+        assert d_saas.code == 0u8
+        assert d_saas.body.contains("\"target\":\"bloodserver\"")
+        assert d_saas.body.contains("ops/bloodserver/spine-deploy.json.template")
+        assert d_saas.body.contains("SQLite WAL")
+
+        let mismatch = run_cmd(["deploy", "--dir", saas_dir.clone(), "--target", "static-edge", "--dry-run", "--json"])
+        assert mismatch.code == 2u8
+        assert mismatch.body.contains("\"violation\":\"stateful_profile_on_static_edge\"")
+
+        let blocked = run_cmd(["deploy", "--dir", saas_dir, "--apply", "--json"])
+        assert blocked.code == 2u8
+        assert blocked.body.contains("\"violation\":\"live_deploy_blocked\"")
+    }
+}
+
+test "21 spine gen writes all 8 artifacts and check-gen fails on 1-byte openapi drift" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-gen")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "gen-app")
+        assert run_cmd(["new", "gen-app", "--profile", "saas", "--out", proj.clone()]).code == 0u8
+
+        // Dry-run previews all 8 artifacts without writing
+        let gen_dry = run_cmd(["gen", proj.clone(), "--dry-run", "--json"])
+        assert gen_dry.code == 0u8
+        assert gen_dry.body.contains("\"hook\":\"getzeny.contract\"")
+        assert gen_dry.body.contains("\"dry_run\":true")
+        assert gen_dry.body.contains("generated/http_routes.blood")
+        assert gen_dry.body.contains("generated/cli_dispatch.blood")
+        assert gen_dry.body.contains("generated/mcp_tools.blood")
+        assert gen_dry.body.contains("generated/sdk_blood.blood")
+        assert gen_dry.body.contains("generated/sdk_ts.ts")
+        assert gen_dry.body.contains("generated/openapi.json")
+        assert gen_dry.body.contains("generated/contract_tests.blood")
+        assert gen_dry.body.contains("AGENT-MAP.json")
+
+        // Real spine gen writes all 8 artifacts cleanly
+        let gen_live = run_cmd(["gen", proj.clone(), "--json"])
+        assert gen_live.code == 0u8
+        assert gen_live.body.contains("\"status\":\"generated\"")
+
+        // spine check-gen passes when all 8 artifacts match byte-for-byte
+        let chk_ok = run_cmd(["check-gen", proj.clone(), "--json"])
+        assert chk_ok.code == 0u8
+        assert chk_ok.body.contains("\"ok\":true")
+        assert chk_ok.body.contains("\"status\":\"in_sync\"")
+
+        // Mutate 1 byte in generated/openapi.json -> check-gen MUST fail with drift diagnostic
+        let openapi_path = std.path.join(proj, "generated/openapi.json")
+        let orig = read_text_quiet(openapi_path)
+        assert !orig.is_empty()
+        std.sys.write_text(openapi_path, "${orig} ")?
+
+        let chk_drift = run_cmd(["check-gen", proj.clone(), "--json"])
+        assert chk_drift.code == 2u8
+        assert chk_drift.body.contains("\"ok\":false")
+        assert chk_drift.body.contains("\"status\":\"drift_detected\"")
+        assert chk_drift.body.contains("generated/openapi.json")
+        assert chk_drift.body.contains("\"expected_fnv64\":")
+        assert chk_drift.body.contains("\"actual_fnv64\":")
+        assert chk_drift.body.contains("\"violation\":")
+        assert chk_drift.body.contains("\"why\":")
+        assert chk_drift.body.contains("\"fix\":")
+
+        // Re-running spine gen heals drift and check-gen passes again
+        assert run_cmd(["gen", proj.clone(), "--json"]).code == 0u8
+        assert run_cmd(["check-gen", proj, "--json"]).code == 0u8
+    }
+}
+
+test "22 spine check-dag catches upward imports and Live wiring via getzeny.guard" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-dag-chk")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "dag-app")
+        assert run_cmd(["new", "dag-app", "--profile", "saas", "--out", proj.clone()]).code == 0u8
+
+        let clean = run_cmd(["check-dag", proj.clone(), "--json"])
+        assert clean.code == 0u8
+        assert clean.body.contains("\"ok\":true")
+        assert clean.body.contains("\"hook\":\"getzeny.guard\"")
+
+        // Inject upward import violation: domain/ importing data/
+        std.sys.write_text(
+            std.path.join(proj, "domain/mod.blood"),
+            "namespace dag_app.domain\nimport dag_app.data\npub fn bad() -> str { dag_app.data.DEFAULT_DB_FILENAME }\n",
+        )?
+        let broken_up = run_cmd(["check-dag", proj.clone(), "--json"])
+        assert broken_up.code == 2u8
+        assert broken_up.body.contains("\"ok\":false")
+        assert broken_up.body.contains("\"rule\":\"UPWARD_IMPORT\"")
+        assert broken_up.body.contains("\"tier\":\"domain\"")
+        assert broken_up.body.contains("\"violation\":")
+        assert broken_up.body.contains("\"why\":")
+        assert broken_up.body.contains("\"fix\":")
+
+        // Inject std.sys.Fs.Live inside domain/ -> must fail with LIVE_WIRING_OUTSIDE_APP
+        let live_token = "std.sys.Fs.${"Live"}"
+        std.sys.write_text(
+            std.path.join(proj, "domain/mod.blood"),
+            "namespace dag_app.domain\npub fn bad_live() { let _ = ${live_token} }\n",
+        )?
+        let broken_live = run_cmd(["check-dag", proj, "--json"])
+        assert broken_live.code == 2u8
+        assert broken_live.body.contains("\"ok\":false")
+        assert broken_live.body.contains("\"rule\":\"LIVE_WIRING_OUTSIDE_APP\"")
+        assert broken_live.body.contains("\"tier\":\"domain\"")
+        assert broken_live.body.contains("\"violation\":")
+        assert broken_live.body.contains("\"why\":")
+        assert broken_live.body.contains("\"fix\":")
+    }
+}
+
+test "23 spine verify orchestrates doctor check-dag and check-gen end to end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-verify")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "ver-app")
+        assert run_cmd(["new", "ver-app", "--profile", "saas", "--out", proj.clone()]).code == 0u8
+
+        let ok = run_cmd(["verify", proj.clone(), "--dry-run", "--json"])
+        assert ok.code == 0u8
+        assert ok.body.contains("\"ok\":true")
+        assert ok.body.contains("\"doctor_ok\":true")
+        assert ok.body.contains("\"dag_ok\":true")
+        assert ok.body.contains("\"gen_ok\":true")
+        assert ok.body.contains("bandage . && bandage complexity .")
+
+        // Mutate generated/openapi.json -> verify fails closed via check-gen
+        let openapi_path = std.path.join(proj, "generated/openapi.json")
+        std.sys.write_text(openapi_path, "{}")?
+        let fail = run_cmd(["verify", proj, "--json"])
+        assert fail.code == 2u8
+        assert fail.body.contains("\"ok\":false")
+        assert fail.body.contains("\"gen_ok\":false")
+        assert fail.body.contains("contract_drift:")
+    }
+}
+
+test "24 spine doctor catches TODO stub and empty catch via getzeny.guard.audit_source" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-doc-slop")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "slop-app")
+        assert run_cmd(["new", "slop-app", "--profile", "saas", "--out", proj.clone()]).code == 0u8
+
+        // Clean scaffold passes anti-slop guard
+        let clean = run_cmd(["doctor", proj.clone(), "--json"])
+        assert clean.code == 0u8
+        assert clean.body.contains("\"id\":\"anti_slop_guard\",\"ok\":true")
+
+        // Inject TODO stub + empty catch into domain/mod.blood
+        let todo_word = "${"TO"}${"DO"}"
+        let bad_src = "namespace slop_app.domain\n// ${todo_word}: implement real logic\npub fn risky() {\n    try { () } catch {}\n}\n"
+        std.sys.write_text(std.path.join(proj, "domain/mod.blood"), bad_src)?
+
+        let fail = run_cmd(["doctor", proj, "--json"])
+        assert fail.code == 2u8
+        assert fail.body.contains("\"ok\":false")
+        assert fail.body.contains("\"id\":\"anti_slop_guard\",\"ok\":false")
+        assert fail.body.contains("anti_slop:TODO_STUB")
+        assert fail.body.contains("anti_slop:EMPTY_CATCH")
+    }
+}
+
+test "25 attack: spine CLI rejects display-name injection, unsafe deploy host, invalid bundle port, and emits --release" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-sec")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let bad_name = run_cmd(["new", "sec-app", "--name", "Acme \"<script>", "--profile", "saas", "--out", std.path.join(root, "bad"), "--json"])
+        assert bad_name.code == 2u8
+        assert bad_name.body.contains("invalid_display_name")
+
+        let proj = std.path.join(root, "good-app")
+        assert run_cmd(["new", "good-app", "--name", "Good App", "--profile", "saas", "--out", proj.clone()]).code == 0u8
+
+        let ui_src = read_text_quiet(std.path.join(proj, "surfaces/ui.blood"))
+        assert ui_src.contains("&#39;")
+
+        let bad_host = run_cmd(["deploy", "--dir", proj.clone(), "--host", "vps.local; rm -rf /", "--json"])
+        assert bad_host.code == 2u8
+        assert bad_host.body.contains("invalid_deploy_host")
+
+        let ok_deploy = run_cmd(["deploy", "--dir", proj.clone(), "--dry-run", "--json"])
+        assert ok_deploy.code == 0u8
+        assert ok_deploy.body.contains("--release")
+        assert !ok_deploy.body.contains("--opt -o")
+
+        let bad_port = run_cmd(["bundle", "--dir", proj, "--port", "99999", "--dry-run", "--json"])
+        assert bad_port.code == 2u8
+        assert bad_port.body.contains("invalid_port")
+    }
+}

@@ -1,0 +1,132 @@
+namespace getzeny.support
+
+priv fn sanitize_endpoint_path(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("/") || trimmed.starts_with("//") || trimmed.contains("..") {
+        return "/api/support/tickets"
+    }
+    let raw: [u8] = trimmed
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        let ok = (b >= 45u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+        if !ok {
+            return "/api/support/tickets"
+        }
+        i = i + 1u64
+    }
+    trimmed
+}
+
+/// Stylesheet text of the help widget, without `<style>` tags.
+priv fn push_widget_css(mut out: std.bytes.Bytes) {
+    out.push_str(".gz-help-fab{position:fixed;right:20px;bottom:20px;z-index:200;display:inline-flex;align-items:center;gap:8px;min-height:44px;min-width:44px;padding:10px 16px;border-radius:999px;border:1px solid var(--gz-border);background:var(--gz-surface-elevated);color:var(--gz-text);font-weight:600;box-shadow:0 4px 14px rgba(0,0,0,0.16);transition:transform 120ms ease-out,background-color 140ms ease-out,border-color 140ms ease-out;}.gz-help-fab:hover{border-color:var(--gz-accent);}.gz-help-fab:focus-visible{outline:2px solid var(--gz-accent);outline-offset:2px;}.gz-help-fab:active{transform:translateY(2px);}.gz-help-backdrop{position:fixed;inset:0;z-index:240;background:rgba(0,0,0,0.42);}.gz-help-backdrop[hidden],.gz-help-drawer[hidden]{display:none !important;}.gz-help-drawer{position:fixed;top:0;right:0;bottom:0;z-index:250;width:min(420px,100vw);display:flex;flex-direction:column;background:var(--gz-surface);color:var(--gz-text);border-left:1px solid var(--gz-border);padding:20px;gap:14px;overflow-y:auto;}.gz-help-head{display:flex;align-items:center;justify-content:space-between;gap:12px;}.gz-help-form{display:flex;flex-direction:column;gap:12px;flex:1;}.gz-help-field{display:flex;flex-direction:column;gap:6px;}.gz-help-field label{font-size:14px;font-weight:600;color:var(--gz-text);}.gz-help-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:auto;padding-top:8px;}.gz-help-status{font-size:14px;color:var(--gz-text-muted);min-height:20px;}@media (max-width: 768px){.gz-help-fab{right:14px;bottom:calc(76px + env(safe-area-inset-bottom, 0px));padding:8px 13px;gap:6px;font-size:14px;}.gz-help-drawer{padding-bottom:calc(20px + env(safe-area-inset-bottom, 0px));}}@media (prefers-reduced-motion:reduce){.gz-help-fab{transition:none;}}")
+}
+
+priv fn push_widget_markup(mut out: std.bytes.Bytes, safe_app: str, safe_ep: str, safe_csrf: str) {
+    out.push_str("<button type=\"button\" id=\"gz-help-open\" class=\"gz-help-fab mo-press\" aria-haspopup=\"dialog\" aria-controls=\"gz-help-drawer\" aria-expanded=\"false\">")
+    out.push_str("<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3\"/><line x1=\"12\" y1=\"17\" x2=\"12.01\" y2=\"17\"/></svg>")
+    out.push_str("<span>Help</span></button>")
+    out.push_str("<div id=\"gz-help-backdrop\" class=\"gz-help-backdrop\" hidden></div>")
+    out.push_str("<aside id=\"gz-help-drawer\" class=\"gz-help-drawer\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"gz-help-title\" data-app=\"")
+    out.push_str(safe_app)
+    out.push_str("\" data-endpoint=\"")
+    out.push_str(safe_ep)
+    if !safe_csrf.is_empty() {
+        out.push_str("\" data-csrf-header=\"")
+        out.push_str(safe_csrf)
+    }
+    out.push_str("\" hidden>")
+    out.push_str("<div class=\"gz-help-head\"><h2 id=\"gz-help-title\">Support</h2><button type=\"button\" id=\"gz-help-close\" class=\"gz-btn mo-press\" aria-label=\"Close support panel\">Close</button></div>")
+    out.push_str("<form id=\"gz-help-form\" class=\"gz-help-form\" action=\"")
+    out.push_str(safe_ep)
+    out.push_str("\" method=\"post\">")
+    out.push_str("<div class=\"gz-help-field\"><label for=\"gz-help-cat\">Category</label><select id=\"gz-help-cat\" name=\"category\"><option value=\"bug\">Bug report</option><option value=\"feature\">Feature request</option><option value=\"account\">Account</option><option value=\"billing\">Billing</option><option value=\"other\">Other</option></select></div>")
+    out.push_str("<div class=\"gz-help-field\"><label for=\"gz-help-sev\">Severity</label><select id=\"gz-help-sev\" name=\"severity\"><option value=\"normal\">Normal</option><option value=\"low\">Low</option><option value=\"high\">High</option><option value=\"urgent\">Urgent</option></select></div>")
+    out.push_str("<div class=\"gz-help-field\"><label for=\"gz-help-sum\">What happened</label><textarea id=\"gz-help-sum\" name=\"summary\" rows=\"5\" maxlength=\"2000\" required aria-describedby=\"gz-help-status\"></textarea></div>")
+    out.push_str("<div id=\"gz-help-status\" class=\"gz-help-status\" role=\"status\" aria-live=\"polite\"></div>")
+    out.push_str("<div class=\"gz-help-actions\"><button type=\"button\" id=\"gz-help-cancel\" class=\"gz-btn mo-press\">Cancel</button><button type=\"submit\" class=\"gz-btn gz-btn--primary mo-press\">Send support note</button></div>")
+    out.push_str("</form></aside>")
+}
+
+/// Script text of the help widget. When the drawer carries `data-csrf-header`, its POST adds
+/// that header with the token from `window.gzHelpCsrf()` (when defined) or
+/// `<meta name="csrf-token">`; with no token the header is left out.
+priv fn push_widget_js(mut out: std.bytes.Bytes) {
+    out.push_str("(function(){var o=document.getElementById('gz-help-open'),d=document.getElementById('gz-help-drawer'),b=document.getElementById('gz-help-backdrop'),c=document.getElementById('gz-help-close'),x=document.getElementById('gz-help-cancel'),f=document.getElementById('gz-help-form'),s=document.getElementById('gz-help-status');if(!o||!d||!f)return;")
+    out.push_str("function show(v){d.hidden=!v;if(b)b.hidden=!v;o.setAttribute('aria-expanded',v?'true':'false');if(v){var t=document.getElementById('gz-help-sum');if(t)t.focus();}else{o.focus();}}")
+    out.push_str("function token(){if(typeof window.gzHelpCsrf==='function'){try{return String(window.gzHelpCsrf()||'');}catch(e){return '';}}var m=document.querySelector('meta[name=csrf-token]');return m?(m.getAttribute('content')||''):'';}")
+    out.push_str("o.addEventListener('click',function(){show(true);});if(c)c.addEventListener('click',function(){show(false);});if(x)x.addEventListener('click',function(){show(false);});if(b)b.addEventListener('click',function(){show(false);});document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!d.hidden)show(false);});")
+    out.push_str("f.addEventListener('submit',function(e){e.preventDefault();if(s)s.textContent='Sending…';var p={project_id:d.getAttribute('data-app'),category:f.category.value,severity:f.severity.value,summary:f.summary.value,created_ms:Date.now()};var h={'Content-Type':'application/json','Accept':'application/json'};")
+    out.push_str("var n=d.getAttribute('data-csrf-header');var t=n?token():'';if(n&&t)h[n]=t;")
+    out.push_str("fetch(d.getAttribute('data-endpoint'),{method:'POST',headers:h,body:JSON.stringify(p)}).then(function(r){if(r.status===403)throw new Error('refused');if(!r.ok)throw new Error('err');f.reset();if(s)s.textContent='Note received. We will follow up shortly.';}).catch(function(err){if(s)s.textContent=err&&err.message==='refused'?'Your session changed. Reload the page and try again.':'Could not send note. Please try again.';});});})();")
+}
+
+priv fn bytes_str(move out: std.bytes.Bytes) -> str {
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// The help widget stylesheet, for a same-origin `.css` file under strict CSP `style-src 'self'`.
+pub fn help_widget_css() -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    push_widget_css(mut out)
+    bytes_str(move out)
+}
+
+/// The help widget script, for a same-origin `.js` file under strict CSP `script-src 'self'`.
+pub fn help_widget_js() -> str {
+    let out = std.bytes.Bytes.with_capacity(2560u64)
+    push_widget_js(mut out)
+    bytes_str(move out)
+}
+
+/// A request header name safe for `data-csrf-header`: 1-64 ASCII letters, digits or `-`, else "".
+pub fn sanitize_header_name(name: str) -> str {
+    let t = name.trim()
+    let raw: [u8] = t
+    if raw.len() == 0u64 || raw.len() > 64u64 { return "" }
+    for b in raw {
+        let ok = b == 45u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !ok { return "" }
+    }
+    t
+}
+
+priv fn push_markup_for(mut out: std.bytes.Bytes, app_id: str, endpoint_path: str, csrf_header: str) {
+    let safe_app = getzeny.ui.escape_html(getzeny.ui.normalize_app_id(app_id))
+    let safe_ep = getzeny.ui.escape_html(sanitize_endpoint_path(endpoint_path))
+    push_widget_markup(mut out, safe_app, safe_ep, sanitize_header_name(csrf_header))
+}
+
+/// Retain the embedded stylesheet for apps that only externalize the script.
+pub fn render_help_widget_markup(app_id: str, endpoint_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<style>")
+    push_widget_css(mut out)
+    out.push_str("</style>")
+    push_markup_for(mut out, app_id, endpoint_path, "")
+    bytes_str(move out)
+}
+
+/// Markup only for apps serving both assets separately under strict CSP. The
+/// widget sends `csrf_header` (dropped when not a safe header name) with the page's token.
+pub fn render_help_widget_markup_csrf(app_id: str, endpoint_path: str, csrf_header: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(3072u64)
+    push_markup_for(mut out, app_id, endpoint_path, csrf_header)
+    bytes_str(move out)
+}
+
+/// Renders a polished, accessible, light/dark-aware floating Help button and slide-over
+/// support drawer styled with `getzeny.ui` CSS tokens, its style and script inline (for pages
+/// without a strict CSP; otherwise use `render_help_widget_markup_csrf` and the asset files).
+pub fn render_help_widget_html(app_id: str, endpoint_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str(render_help_widget_markup(app_id, endpoint_path))
+    out.push_str("<script>")
+    push_widget_js(mut out)
+    out.push_str("</script>")
+    bytes_str(move out)
+}

@@ -1,0 +1,206 @@
+namespace spine.cli
+
+priv fn strip_quotes(val: str) -> str {
+    let t = val.trim()
+    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        let inner = t[1u64..(t.len() - 1u64)].clone()
+        return inner.replace("\\\"", "\"")
+    }
+    t.clone()
+}
+
+priv fn escape_toml_str(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn parse_toml_str_array(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    let out: Vec<str> = []
+    if !t.starts_with("[") || !t.ends_with("]") { return out }
+    let inner = t[1u64..(t.len() - 1u64)].trim()
+    if inner.is_empty() { return out }
+    let parts = inner.split(",")
+    for p in parts {
+        let item = strip_quotes(p)
+        if !item.is_empty() {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn parse_toml_bool(raw: str, fallback: bool) -> bool {
+    let t = raw.trim().lower()
+    if t == "true" { return true }
+    if t == "false" { return false }
+    fallback
+}
+
+priv fn apply_manifest_kv(mut m: SpineManifest, key: str, val: str) {
+    if key == "schema" { m.schema = strip_quotes(val) }
+    else if key == "dag_layout" { m.dag_layout = strip_quotes(val) }
+    else if key == "slug" { m.slug = strip_quotes(val) }
+    else if key == "name" { m.name = strip_quotes(val) }
+    else if key == "version" { m.version = strip_quotes(val) }
+    else if key == "profile" { m.profile = strip_quotes(val) }
+    else if key == "modules" { m.modules = parse_toml_str_array(val) }
+    else if key == "deploy_target" { m.deploy_target = strip_quotes(val) }
+    else if key == "bundle_id" { m.bundle_id = strip_quotes(val) }
+    else if key == "money_gated" { m.money_gated = parse_toml_bool(val, true) }
+    else if key == "git_tag" { m.git_tag = strip_quotes(val) }
+}
+
+priv fn validate_manifest(m: SpineManifest, src: str) -> Result<SpineManifest, str> {
+    if !is_valid_slug(m.slug) {
+        return .Err("${src} has invalid slug '${m.slug}'")
+    }
+    if !is_valid_profile(m.profile) {
+        return .Err("${src} has unknown profile '${m.profile}'")
+    }
+    for mod_name in m.modules {
+        if !is_valid_module(mod_name) {
+            return .Err("${src} references unknown module '${mod_name}'")
+        }
+    }
+    .Ok(m.clone())
+}
+
+pub fn encode_manifest_toml(m: SpineManifest) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("# Spine project manifest (5-Tier Strict One-Way DAG)\n")
+    out.push_str("[spine]\n")
+    out.push_str("schema = \"${escape_toml_str(m.schema)}\"\n")
+    out.push_str("dag_layout = \"${escape_toml_str(m.dag_layout)}\"\n")
+    out.push_str("slug = \"${escape_toml_str(m.slug)}\"\n")
+    out.push_str("name = \"${escape_toml_str(m.name)}\"\n")
+    out.push_str("version = \"${escape_toml_str(m.version)}\"\n")
+    out.push_str("profile = \"${escape_toml_str(m.profile)}\"\n")
+    out.push_str("modules = [")
+    let i: u64 = 0u64
+    while i < m.modules.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str("\"${escape_toml_str(m.modules[i])}\"")
+        i += 1u64
+    }
+    out.push_str("]\n")
+    out.push_str("deploy_target = \"${escape_toml_str(m.deploy_target)}\"\n")
+    out.push_str("bundle_id = \"${escape_toml_str(m.bundle_id)}\"\n")
+    let mg = if m.money_gated { "true" } else { "false" }
+    out.push_str("money_gated = ${mg}\n")
+    out.push_str("git_tag = \"${escape_toml_str(m.git_tag)}\"\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn parse_manifest_toml(text: str) -> Result<SpineManifest, str> {
+    let m = SpineManifest {
+        schema: SPINE_SCHEMA_VERSION,
+        dag_layout: SPINE_DAG_VERSION,
+        slug: "",
+        name: "",
+        version: "0.1.0",
+        profile: "",
+        modules: [],
+        deploy_target: "bloodserver",
+        bundle_id: "",
+        money_gated: true,
+        git_tag: "",
+    }
+    let saw_kv = false
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("[") {
+            continue
+        }
+        let eq_opt: Option<u64> = try { .Some(line.find("=")?) } catch { std.NotFound { .. } => .None }
+        if eq_opt is .Some(eq_idx) {
+            let key = line[0u64..eq_idx].trim()
+            let val = line[(eq_idx + 1u64)..line.len()].trim()
+            if !key.is_empty() {
+                apply_manifest_kv(mut m, key, val)
+                saw_kv = true
+            }
+        }
+    }
+    if !saw_kv {
+        return .Err("spine.toml contains no valid key = value entries")
+    }
+    validate_manifest(m, "spine.toml")
+}
+
+pub fn parse_manifest_json(text: str) -> Result<SpineManifest, str> {
+    let m = try {
+        std.json.decode<SpineManifest>(text.trim())?
+    } catch {
+        std.json.Bad { .. } => return .Err("spine.json is not valid SpineManifest JSON")
+    }
+    validate_manifest(m, "spine.json")
+}
+
+pub fn encode_manifest_pretty(m: SpineManifest) -> str {
+    let raw = std.json.encode(m)
+    try {
+        "${std.json.format_pretty(raw)?}\n"
+    } catch {
+        std.json.Bad { .. } => "${raw}\n"
+    }
+}
+
+pub fn read_manifest_with_source(dir: str) -> Result<(SpineManifest, str), getzeny.mcp_kit.CliError> needs { std.sys.Fs } {
+    if !getzeny.macos_shell.is_safe_fs_path(dir) {
+        return .Err(make_cli_error(
+            "unsafe_dir_path",
+            "Directory '${dir}' contains path traversal or invalid characters",
+            "Pass a clean relative or absolute path without '..' segments",
+        ))
+    }
+    let toml_path = std.path.join(dir, "spine.toml")
+    if file_exists(toml_path) {
+        let txt = read_text_quiet(toml_path)
+        if txt.is_empty() {
+            return .Err(make_cli_error(
+                "unreadable_spine_manifest",
+                "Failed to read '${toml_path}' as UTF-8",
+                "Verify file permissions and UTF-8 encoding of spine.toml",
+            ))
+        }
+        return match parse_manifest_toml(txt) {
+            .Ok(m) => .Ok((m, "spine.toml"))
+            .Err(reason) => .Err(make_cli_error(
+                "invalid_spine_manifest",
+                reason,
+                "Fix spine.toml fields (slug, profile, modules) and re-run `spine doctor`",
+            ))
+        }
+    }
+    let json_path = std.path.join(dir, "spine.json")
+    if file_exists(json_path) {
+        let txt = read_text_quiet(json_path)
+        if txt.is_empty() {
+            return .Err(make_cli_error(
+                "unreadable_spine_manifest",
+                "Failed to read '${json_path}' as UTF-8",
+                "Verify file permissions and UTF-8 encoding of spine.json",
+            ))
+        }
+        return match parse_manifest_json(txt) {
+            .Ok(m) => .Ok((m, "spine.json"))
+            .Err(reason) => .Err(make_cli_error(
+                "invalid_spine_manifest",
+                reason,
+                "Fix spine.json fields (slug, profile, modules) and re-run `spine doctor`",
+            ))
+        }
+    }
+    .Err(make_cli_error(
+        "missing_spine_manifest",
+        "No spine.toml (or spine.json) found in '${dir}'",
+        "Run inside a spine project directory, pass --dir PATH, or create one with `spine new <slug> --profile <profile> --out PATH`",
+    ))
+}
+
+pub fn read_manifest_from_dir(dir: str) -> Result<SpineManifest, getzeny.mcp_kit.CliError> needs { std.sys.Fs } {
+    match read_manifest_with_source(dir) {
+        .Ok((m, _src)) => .Ok(m)
+        .Err(err) => .Err(err)
+    }
+}

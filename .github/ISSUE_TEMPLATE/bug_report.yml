@@ -1,0 +1,81 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected behavior in spine
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in `spine`.
+        **Security issues:** Please do not file security vulnerabilities publicly; use [Private Vulnerability Reporting](https://github.com/henriquemeireles7/spine/security/advisories/new) instead.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Core library / API
+        - CLI / MCP interface
+        - Performance / memory
+        - Security / capability bounds
+        - Build / packaging
+        - Documentation / examples
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit SHA
+      description: Release version or `git rev-parse --short HEAD`.
+      placeholder: "v0.1.0 (or commit abc1234)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: OS and architecture
+      options:
+        - Linux x86_64
+        - Linux arm64 (aarch64)
+        - macOS arm64 (Apple Silicon)
+        - macOS x86_64
+        - Windows (WSL2)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug or unexpected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, minimal config, and sample input. Never paste real secrets or tokens.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual output
+      description: What you expected and the exact error or log you observed.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I confirmed no real secrets, API keys, or private tokens are included above.
+          required: true
+        - label: I searched existing issues to avoid duplicates.
+          required: false

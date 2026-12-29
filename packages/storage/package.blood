@@ -1,0 +1,12 @@
+Package {
+    name: "getzeny.storage"
+    version: "0.2.0"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "getzeny.web_core", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", rev: "3f3bc989e930824a6e76e5a03ce787fb793c69f2", path: "lib" }, caps: [] }
+        Dep { name: "bloodkit.extract", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ab6fe7ee157f961d686f9fd1c026197676358bab", path: "packages/extract" }, caps: [.Fs] }
+        Dep { name: "bloodkit.search", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ab6fe7ee157f961d686f9fd1c026197676358bab", path: "packages/search" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+    ]
+}

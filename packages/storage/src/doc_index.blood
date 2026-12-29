@@ -1,0 +1,159 @@
+namespace getzeny.storage
+
+// ---------------------------------------------------------------------------
+// Document Extraction + Hybrid FTS5/SIMD Search Bridge (bloodkit.extract + bloodkit.search)
+// ---------------------------------------------------------------------------
+
+/// Initializes the tenant-scoped document search tables (`search_docs`, `search_vectors`, FTS5).
+pub fn init_doc_search(mut db: bsqlite.Database) -> Result<bool, str> needs { std.sys.Fs } {
+    bloodkit.search.init_search_store(mut db)
+}
+
+/// Extracts raw bytes (HTML, PDF, CSV, XLSX, XML, TOML, Markdown, text) into LLM-ready Markdown.
+pub fn extract_document_bytes(
+    bytes: [u8],
+    filename: str,
+    mime_hint: str,
+) -> Result<bloodkit.extract.ExtractedDoc, str> {
+    bloodkit.extract.extract_bytes(bytes, filename, mime_hint)
+}
+
+priv fn scope_doc_id(tenant: str, doc_id: str) -> Result<str, str> {
+    let clean = doc_id.trim()
+    if clean.is_empty() {
+        return .Err("doc_id must not be empty")
+    }
+    if clean.starts_with("system/") {
+        return .Err("protected doc id cannot be overwritten")
+    }
+    .Ok("${tenant}:${clean}")
+}
+
+priv fn strip_tenant_doc_prefix(tenant: str, stored_id: str) -> str {
+    let pfx = "${tenant}:"
+    if stored_id.starts_with(pfx) {
+        return stored_id[pfx.len()..stored_id.len()].clone()
+    }
+    stored_id.clone()
+}
+
+priv fn doc_exists_in_tenant(
+    mut db: bsqlite.Database,
+    tenant: str,
+    scoped_id: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(scoped_id),
+        getzeny.web_core.sql_text(tenant),
+    ]
+    match try db.query_params("SELECT 1 FROM search_docs WHERE id = ?1 AND namespace = ?2 LIMIT 1", params) {
+        .Ok(rs) => .Ok(!rs.rows.is_empty())
+        .Err(_) => .Err("failed to verify tenant document ownership")
+    }
+}
+
+/// Extracts a document to Markdown and atomically indexes it under the validated `project_id` namespace.
+/// Returns `(ExtractedDoc, content_hash)` so callers can attach embeddings and detect stale vectors.
+pub fn extract_and_index_document(
+    mut db: bsqlite.Database,
+    project_id: str,
+    doc_id: str,
+    filename: str,
+    mime_hint: str,
+    bytes: [u8],
+    now_ms: i64,
+) -> Result<(bloodkit.extract.ExtractedDoc, str), str> needs { std.sys.Fs } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let scoped_id = scope_doc_id(tenant, doc_id)?
+    let doc = bloodkit.extract.extract_bytes(bytes, filename, mime_hint)?
+    let protected: Vec<str> = ["system/", "${tenant}:system/"]
+    let hash = bloodkit.search.upsert_doc(
+        mut db,
+        tenant,
+        scoped_id,
+        doc.title,
+        doc.markdown,
+        doc.metadata_json,
+        now_ms,
+        protected.view_of(),
+    )?
+    .Ok((doc, hash))
+}
+
+/// Stores a validated packed little-endian `f32` embedding strictly scoped to `(project_id, doc_id)`.
+pub fn upsert_document_embedding_scoped(
+    mut db: bsqlite.Database,
+    project_id: str,
+    doc_id: str,
+    vec_f32_le: [u8],
+    expected_dims: u64,
+    content_hash: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let scoped_id = scope_doc_id(tenant, doc_id)?
+    if !doc_exists_in_tenant(mut db, tenant, scoped_id)? {
+        return .Err("document not found in tenant")
+    }
+    bloodkit.search.upsert_vector(mut db, scoped_id, vec_f32_le, expected_dims, content_hash, now_ms)
+}
+
+/// Stores a validated packed little-endian `f32` embedding tied to `content_hash`.
+/// Fails closed unless `doc_id` already exists verbatim as a tenant-scoped `search_docs.id`.
+pub fn upsert_document_embedding(
+    mut db: bsqlite.Database,
+    doc_id: str,
+    vec_f32_le: [u8],
+    expected_dims: u64,
+    content_hash: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let clean = doc_id.trim()
+    if clean.is_empty() || !clean.contains(":") {
+        return .Err("unscoped doc_id rejected; use upsert_document_embedding_scoped with project_id")
+    }
+    let parts = clean.split(":")
+    let tenant = getzeny.web_core.require_tenant(parts[0u64])?
+    if !doc_exists_in_tenant(mut db, tenant, clean)? {
+        return .Err("document not found in tenant")
+    }
+    bloodkit.search.upsert_vector(mut db, clean, vec_f32_le, expected_dims, content_hash, now_ms)
+}
+
+/// Runs hybrid FTS5/BM25 + exact SIMD cosine search (RRF fused) strictly scoped to `project_id`.
+pub fn search_documents_hybrid(
+    mut db: bsqlite.Database,
+    project_id: str,
+    query: str,
+    query_vec_le: [u8],
+    limit: u64,
+) -> Result<Vec<bloodkit.search.HybridHit>, str> needs { std.sys.Fs } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let raw_hits = bloodkit.search.search_hybrid(mut db, tenant, query, query_vec_le, limit)?
+    let out: Vec<bloodkit.search.HybridHit> = Vec.with_capacity(raw_hits.len())
+    for h in raw_hits {
+        out.push(bloodkit.search.HybridHit {
+            id: strip_tenant_doc_prefix(tenant, h.id),
+            title: h.title.clone(),
+            score: h.score,
+            lexical_rank: h.lexical_rank,
+            semantic_rank: h.semantic_rank,
+            snippet: h.snippet.clone(),
+        })
+    }
+    .Ok(out)
+}
+
+/// Lists document IDs in `project_id` missing an embedding or whose content hash drifted since embedding.
+pub fn list_stale_document_embeddings(
+    mut db: bsqlite.Database,
+    project_id: str,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let raw_ids = bloodkit.search.list_stale_embeddings(mut db, tenant)?
+    let out: Vec<str> = Vec.with_capacity(raw_ids.len())
+    for id in raw_ids {
+        out.push(strip_tenant_doc_prefix(tenant, id))
+    }
+    .Ok(out)
+}

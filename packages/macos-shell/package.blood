@@ -1,0 +1,5 @@
+Package {
+    name: "getzeny.macos_shell"
+    version: "0.2.0"
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock]
+}

@@ -1,0 +1,351 @@
+namespace getzeny.web_core
+
+// Connection state tables with O(1) Map-indexed swap_remove lookups, low-level poller
+// arming/closing helpers, and expiration sweeps shared by polled_server, polled_park,
+// polled_read, and polled_sse.
+
+priv struct IdleConn {
+    raw: i32
+    token: u64
+    since_ms: i64
+    seq: u64
+    served: u64
+}
+
+priv struct PendingOut {
+    raw: i32
+    token: u64
+    armed: Armed
+    ob: OutBuf
+    leftover: std.bytes.Bytes = std.bytes.Bytes.new()
+    deadline_ms: i64
+    keep: bool
+    served: u64
+    key: str
+    cursor: u64
+    opened_ms: i64 = 0i64
+    next_tick_ms: i64 = 0i64
+}
+
+priv struct LiveStream {
+    raw: i32
+    token: u64
+    key: str
+    cursor: u64
+    next_ms: i64
+    last_send_ms: i64
+    opened_ms: i64
+}
+
+priv struct LoopState {
+    idle: Vec<IdleConn> = []
+    idle_by_token: Map<u64, u64> = Map.new()
+    reading: Vec<ReadingConn> = []
+    reading_by_token: Map<u64, u64> = Map.new()
+    pipelined: Vec<ReadingConn> = []
+    parked: Vec<ParkedReq> = []
+    parked_by_token: Map<u64, u64> = Map.new()
+    parked_by_poll: Map<u64, u64> = Map.new()
+    pending: Vec<PendingOut> = []
+    pending_by_token: Map<u64, u64> = Map.new()
+    streams: Vec<LiveStream> = []
+    extras: Vec<ExtraFdReg> = []
+    extra_by_raw: Map<i32, u64> = Map.new()
+    extra_by_poll: Map<u64, u64> = Map.new()
+    disconnected_parked: Vec<u64> = []
+    write_timeouts: Vec<u64> = []
+    hdr_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    read_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    default_sec: bool = false
+    accept_paused: bool = false
+    next_tick_ms: i64 = 0i64
+    tick_now_ms: i64 = 0i64
+    served: u64 = 0u64
+    next_token: u64 = 1u64
+    next_extra_token: u64 = EXTRA_TOKEN_BASE
+    next_park_token: u64 = 1u64
+    next_idle_seq: u64 = 1u64
+    listener_raw: i32 = -1i32
+    active_handler_raw: i32 = -1i32
+}
+
+priv const I64_MAX_MS: i64 = 9_223_372_036_854_775_807i64
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > I64_MAX_MS - b { return I64_MAX_MS }
+    a + b
+}
+
+priv fn sat_rem_ms(deadline_ms: i64, now: i64) -> i64 {
+    if deadline_ms <= now { return 0i64 }
+    if now < 0i64 && deadline_ms > I64_MAX_MS + now { return I64_MAX_MS }
+    deadline_ms - now
+}
+
+priv fn loop_now_ms(st: LoopState) -> i64 needs { std.sys.Clock } {
+    if st.tick_now_ms > 0i64 { st.tick_now_ms } else { now_ms() }
+}
+
+priv fn alloc_token(mut st: LoopState) -> u64 {
+    let tok = st.next_token
+    st.next_token = if tok + 1u64 >= EXTRA_TOKEN_BASE { 1u64 } else { tok + 1u64 }
+    tok
+}
+
+priv fn total_conns(st: LoopState) -> u64 {
+    st.idle.len() + st.reading.len() + st.pipelined.len() + st.parked.len() + st.pending.len() + st.streams.len()
+}
+
+priv fn effective_max_conns(cfg: PolledServerConfig) -> u64 {
+    if cfg.max_conns == 0u64 { DEFAULT_MAX_CONNS } else { cfg.max_conns }
+}
+
+priv fn want_armed(mut p: std.sys.Poller, raw: i32, token: u64, have: Armed, want: Armed) -> bool needs { std.sys.Poll } {
+    if have == want { return true }
+    let interest = if want == Armed.Write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let poll_tok = std.sys.Token { raw: token }
+    try {
+        if have == Armed.Off {
+            std.sys.Poll.register(mut p, raw, poll_tok, interest)?
+        } else {
+            std.sys.Poll.modify(mut p, raw, poll_tok, interest)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn disarm(mut p: std.sys.Poller, raw: i32) needs { std.sys.Poll } {
+    try { std.sys.Poll.deregister(mut p, raw)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn close_raw(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn shutdown_close(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    try { std.sys.Net.shutdown_write(fd)? } catch { std.sys.IoError { .. } => () }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn disarm_close(mut p: std.sys.Poller, raw: i32, armed: Armed) needs { std.sys.Poll, std.sys.Net } {
+    if armed != .Off { disarm(mut p, raw) }
+    close_raw(raw)
+}
+
+priv fn disarm_shutdown_close(mut p: std.sys.Poller, raw: i32, armed: Armed) needs { std.sys.Poll, std.sys.Net } {
+    if armed != .Off { disarm(mut p, raw) }
+    shutdown_close(raw)
+}
+
+// O(1) indexed push/take helpers for idle, reading, pending
+
+priv fn push_idle(mut st: LoopState, raw: i32, token: u64, since_ms: i64, served: u64) {
+    let idx = st.idle.len()
+    let seq = st.next_idle_seq
+    st.next_idle_seq += 1u64
+    st.idle.push(IdleConn { raw: raw, token: token, since_ms: since_ms, seq: seq, served: served })
+    st.idle_by_token.insert(token, idx)
+}
+
+priv fn take_idle_at(mut st: LoopState, i: u64) -> Option<IdleConn> {
+    let gone: Option<IdleConn> = try { .Some(st.idle.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+    match gone {
+        .Some(c) => {
+            let _ = st.idle_by_token.remove(c.token)
+            if i < st.idle.len() { st.idle_by_token.insert(st.idle[i].token, i) }
+            .Some(c)
+        }
+        .None => .None
+    }
+}
+
+priv fn oldest_idle_index(idle: [IdleConn]) -> Option<u64> {
+    if idle.is_empty() { return .None }
+    let best = 0u64
+    let best_seq = idle[0u64].seq
+    for i in 1u64..idle.len() {
+        if idle[i].seq < best_seq {
+            best = i
+            best_seq = idle[i].seq
+        }
+    }
+    .Some(best)
+}
+
+priv fn push_reading(mut st: LoopState, move rc: ReadingConn) {
+    let idx = st.reading.len()
+    let tok = rc.token
+    st.reading.push(move rc)
+    st.reading_by_token.insert(tok, idx)
+}
+
+priv fn take_reading_at(mut st: LoopState, i: u64) -> Option<ReadingConn> {
+    let gone: Option<ReadingConn> = try { .Some(st.reading.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+    match move gone {
+        .Some(rc) => {
+            let _ = st.reading_by_token.remove(rc.token)
+            if i < st.reading.len() { st.reading_by_token.insert(st.reading[i].token, i) }
+            .Some(move rc)
+        }
+        .None => .None
+    }
+}
+
+priv fn push_pending(mut st: LoopState, move item: PendingOut) {
+    let idx = st.pending.len()
+    let tok = item.token
+    st.pending.push(move item)
+    st.pending_by_token.insert(tok, idx)
+}
+
+priv fn take_pending_at(mut st: LoopState, i: u64) -> Option<PendingOut> {
+    let gone: Option<PendingOut> = try { .Some(st.pending.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+    match move gone {
+        .Some(item) => {
+            let _ = st.pending_by_token.remove(item.token)
+            if i < st.pending.len() { st.pending_by_token.insert(st.pending[i].token, i) }
+            .Some(move item)
+        }
+        .None => .None
+    }
+}
+
+priv fn idle_index(st: LoopState, token: u64) -> Option<u64> {
+    if st.idle.is_empty() { return .None }
+    st.idle_by_token.lookup(token)
+}
+
+priv fn reading_index(st: LoopState, token: u64) -> Option<u64> {
+    if st.reading.is_empty() { return .None }
+    st.reading_by_token.lookup(token)
+}
+
+priv fn pending_index(st: LoopState, token: u64) -> Option<u64> {
+    if st.pending.is_empty() { return .None }
+    st.pending_by_token.lookup(token)
+}
+
+priv fn stream_index(streams: [LiveStream], token: u64) -> Option<u64> {
+    for i in 0u64..streams.len() { if streams[i].token == token { return .Some(i) } }
+    .None
+}
+
+priv fn drop_stream_at(mut p: std.sys.Poller, mut st: LoopState, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    let gone: Option<LiveStream> = try { .Some(st.streams.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+    match gone {
+        .Some(s) => {
+            disarm(mut p, s.raw)
+            shutdown_close(s.raw)
+        }
+        .None => ()
+    }
+}
+
+priv fn drop_pending_at(mut p: std.sys.Poller, mut st: LoopState, i: u64, flush_deadline_ms: i64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    match move take_pending_at(mut st, i) {
+        .Some(item) => {
+            disarm(mut p, item.raw)
+            if flush_deadline_ms > 0i64 {
+                let fd = std.os.from_raw(item.raw)
+                let _ok = flush_until(fd, mut item.ob, flush_deadline_ms)
+                let _r = std.os.into_raw(move fd)
+                shutdown_close(item.raw)
+            } else {
+                close_raw(item.raw)
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn drop_reading_at(mut p: std.sys.Poller, mut st: LoopState, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    match move take_reading_at(mut st, i) {
+        .Some(rc) => disarm_close(mut p, rc.raw, rc.armed)
+        .None => ()
+    }
+}
+
+priv fn drop_pipelined_at(mut p: std.sys.Poller, mut st: LoopState, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    let gone: Option<ReadingConn> = try { .Some(st.pipelined.remove(i)?) } catch { std.NotFound { .. } => .None }
+    match move gone {
+        .Some(rc) => disarm_close(mut p, rc.raw, rc.armed)
+        .None => ()
+    }
+}
+
+priv fn drop_idle_at(mut p: std.sys.Poller, mut st: LoopState, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    match take_idle_at(mut st, i) {
+        .Some(c) => {
+            disarm(mut p, c.raw)
+            close_raw(c.raw)
+        }
+        .None => ()
+    }
+}
+
+priv fn evict_oldest_idle(mut p: std.sys.Poller, mut st: LoopState) needs { std.sys.Poll, std.sys.Net } {
+    if oldest_idle_index(st.idle.view_of()) is .Some(oi) {
+        drop_idle_at(mut p, mut st, oi)
+    }
+}
+
+/// Shutdown: finish in-flight responses (bounded), then close every reading, parked, idle, or
+/// streaming socket, and deregister extra app-owned fds without closing them.
+priv fn close_everything(mut p: std.sys.Poller, mut st: LoopState, write_ms: i64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let deadline = now_ms() + std.num.clamp(write_ms, 1i64, 5_000i64)
+    while !st.pending.is_empty() { drop_pending_at(mut p, mut st, 0u64, deadline) }
+    while !st.pipelined.is_empty() { drop_pipelined_at(mut p, mut st, 0u64) }
+    while !st.reading.is_empty() { drop_reading_at(mut p, mut st, 0u64) }
+    while !st.parked.is_empty() { drop_parked_at(mut p, mut st, 0u64, false) }
+    while !st.idle.is_empty() { drop_idle_at(mut p, mut st, 0u64) }
+    while !st.streams.is_empty() { drop_stream_at(mut p, mut st, 0u64) }
+    deregister_all_extras(mut p, mut st)
+}
+
+priv fn expire_idle(mut p: std.sys.Poller, mut st: LoopState, cfg: PolledServerConfig, now: i64) needs { std.sys.Net, std.sys.Poll } {
+    if st.idle.is_empty() { return }
+    let max_ms = if cfg.idle_max_ms <= 0i64 { DEFAULT_IDLE_MAX_MS } else { cfg.idle_max_ms }
+    while st.idle.len() > cfg.idle_cap { evict_oldest_idle(mut p, mut st) }
+    let i = 0u64
+    while i < st.idle.len() {
+        if now - st.idle[i].since_ms >= max_ms { drop_idle_at(mut p, mut st, i) } else { i += 1u64 }
+    }
+}
+
+priv fn record_write_timeout(mut st: LoopState, remaining_bytes: u64) {
+    if st.write_timeouts.len() < 1024u64 {
+        st.write_timeouts.push(remaining_bytes)
+    }
+}
+
+priv fn expire_pending(mut p: std.sys.Poller, mut st: LoopState, now: i64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if st.pending.is_empty() { return }
+    let i = 0u64
+    while i < st.pending.len() {
+        if st.pending[i].deadline_ms <= now {
+            let rem = out_remaining(st.pending[i].ob)
+            record_write_timeout(mut st, rem)
+            drop_pending_at(mut p, mut st, i, 0i64)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn expire_reading(mut p: std.sys.Poller, mut st: LoopState, cfg: PolledServerConfig, now: i64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if st.reading.is_empty() { return }
+    let i = 0u64
+    while i < st.reading.len() {
+        if limit_hit(st, cfg) { break }
+        if st.reading[i].deadline_ms <= now {
+            if move take_reading_at(mut st, i) is .Some(rc) {
+                send_error_response(mut p, mut st, rc.raw, rc.token, rc.armed, rc.served, error_response(408u16, "Request read timed out"), cfg)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}

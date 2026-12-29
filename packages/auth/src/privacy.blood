@@ -1,0 +1,697 @@
+namespace getzeny.auth
+
+@derive(std.Json, Eq, Show)
+pub struct ConsentRecord {
+    pub project_id: str
+    pub user_id: str
+    pub kind: str
+    pub version: str
+    pub granted: bool
+    pub ip_hash: str
+    pub updated_s: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ErasureReceipt {
+    pub id: str
+    pub project_id: str
+    pub user_id: str
+    pub sha256_proof: str
+    pub erased_s: i64
+    pub sessions_deleted: i64
+    pub magic_links_deleted: i64
+    pub api_keys_deleted: i64
+    pub consents_deleted: i64
+}
+
+priv struct UserProfileRow {
+    rowid: i64
+    email_norm: str
+    display_name: str
+    verified_at: i64
+    created_at: i64
+}
+
+pub fn is_valid_consent_kind(kind: str) -> bool {
+    kind == "terms"
+        || kind == "privacy"
+        || kind == "marketing_email"
+        || kind == "marketing_whatsapp"
+        || kind == "cookies_analytics"
+}
+
+priv fn is_valid_version_str(v: str) -> bool {
+    if v.is_empty() || v.len() > 64u64 { return false }
+    for i in 0u64..v.len() {
+        let b = v.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn normalize_ip_hash(tenant: str, raw_ip_hash: str) -> str {
+    let clean = raw_ip_hash.trim()
+    if clean.is_empty() { return "" }
+    if clean.len() == 64u64 && std.enc.is_lower_hex(clean) {
+        return clean
+    }
+    sha256_hex("ip|${tenant}|${clean}")
+}
+
+pub fn init_privacy_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            project_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, session_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_auth_sessions_user
+            ON auth_sessions(project_id, user_id);
+
+        CREATE TABLE IF NOT EXISTS auth_consents (
+            project_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('terms', 'privacy', 'marketing_email', 'marketing_whatsapp', 'cookies_analytics')),
+            version TEXT NOT NULL,
+            granted INTEGER NOT NULL DEFAULT 0,
+            ip_hash TEXT NOT NULL DEFAULT '',
+            updated_s INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, user_id, kind)
+        );
+
+        CREATE TABLE IF NOT EXISTS auth_erasure_receipts (
+            id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            sha256_proof TEXT NOT NULL,
+            erased_s INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_auth_erasure_user
+            ON auth_erasure_receipts(project_id, user_id);
+    """
+    let _ = db.exec(ddl)?
+}
+
+priv fn validate_tenant_and_user(project_id: str, user_id: str) -> Result<(str, str), str> {
+    let tenant = match require_auth_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let uid = user_id.trim()
+    if !is_safe_id(uid) {
+        return .Err("Invalid user_id")
+    }
+    .Ok((tenant, uid))
+}
+
+pub fn record_user_consent(
+    mut db: bsqlite.Database,
+    project_id: str,
+    user_id: str,
+    kind: str,
+    version: str,
+    granted: bool,
+    ip_hash: str,
+    updated_s: i64,
+) -> Result<ConsentRecord, str> needs { std.sys.Fs } {
+    let (tenant, uid) = match validate_tenant_and_user(project_id, user_id) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let clean_kind = getzeny.web_core.ascii_lower_str(kind.trim())
+    if !is_valid_consent_kind(clean_kind) {
+        return .Err("Invalid consent kind")
+    }
+    let clean_ver = version.trim()
+    if !is_valid_version_str(clean_ver) {
+        return .Err("Invalid consent version")
+    }
+    if updated_s <= 0i64 {
+        return .Err("Timestamp must be positive")
+    }
+    let safe_ip_hash = normalize_ip_hash(tenant, ip_hash)
+    let granted_i = if granted { 1i64 } else { 0i64 }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(uid),
+        getzeny.web_core.sql_text(clean_kind),
+        getzeny.web_core.sql_text(clean_ver),
+        getzeny.web_core.sql_int(granted_i),
+        getzeny.web_core.sql_text(safe_ip_hash),
+        getzeny.web_core.sql_int(updated_s),
+    ]
+    let sql = "INSERT INTO auth_consents (project_id, user_id, kind, version, granted, ip_hash, updated_s) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, user_id, kind) DO UPDATE SET version = excluded.version, granted = excluded.granted, ip_hash = excluded.ip_hash, updated_s = excluded.updated_s"
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(_) {
+        return .Err("Failed to record user consent")
+    }
+    .Ok(ConsentRecord {
+        project_id: tenant,
+        user_id: uid,
+        kind: clean_kind,
+        version: clean_ver,
+        granted: granted,
+        ip_hash: safe_ip_hash,
+        updated_s: updated_s,
+    })
+}
+
+pub fn get_user_consents(
+    mut db: bsqlite.Database,
+    project_id: str,
+    user_id: str,
+) -> Vec<ConsentRecord> needs { std.sys.Fs } {
+    let (tenant, uid) = match validate_tenant_and_user(project_id, user_id) {
+        .Ok(pair) => pair
+        .Err(_) => return []
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(uid),
+    ]
+    let sql = "SELECT kind, version, granted, ip_hash, updated_s FROM auth_consents WHERE project_id = ? AND user_id = ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        let out = Vec.with_capacity<ConsentRecord>(rs.rows.len())
+        for row in rs.rows {
+            out.push(ConsentRecord {
+                project_id: tenant.clone(),
+                user_id: uid.clone(),
+                kind: getzeny.web_core.row_str(row, 0u64),
+                version: getzeny.web_core.row_str(row, 1u64),
+                granted: getzeny.web_core.row_i64(row, 2u64) != 0i64,
+                ip_hash: getzeny.web_core.row_str(row, 3u64),
+                updated_s: getzeny.web_core.row_i64(row, 4u64),
+            })
+        }
+        return out
+    }
+    []
+}
+
+priv fn fetch_user_profile(
+    mut db: bsqlite.Database,
+    tenant: str,
+    uid: str,
+) -> Option<UserProfileRow> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(uid),
+    ]
+    let sql = "SELECT rowid, email_norm, display_name, verified_at, created_at FROM auth_users WHERE project_id = ? AND user_id = ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        if !rs.rows.is_empty() {
+            let r = rs.rows[0u64]
+            return .Some(UserProfileRow {
+                rowid: getzeny.web_core.row_i64(r, 0u64),
+                email_norm: getzeny.web_core.row_str(r, 1u64),
+                display_name: getzeny.web_core.row_str(r, 2u64),
+                verified_at: getzeny.web_core.row_i64(r, 3u64),
+                created_at: getzeny.web_core.row_i64(r, 4u64),
+            })
+        }
+    }
+    .None
+}
+
+priv fn write_export_workspaces(
+    mut w: std.json.Writer,
+    mut db: bsqlite.Database,
+    tenant: str,
+    uid: str,
+) needs { std.sys.Fs } {
+    w.key("workspaces")
+    w.begin_array()
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(uid),
+    ]
+    let sql = "SELECT w.workspace_id, w.slug, w.name, w.kind, m.role, w.created_at FROM auth_memberships m JOIN auth_workspaces w ON w.project_id = m.project_id AND w.workspace_id = m.workspace_id WHERE m.project_id = ? AND m.user_id = ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        for row in rs.rows {
+            w.begin_object()
+            w.field_str("workspace_id", getzeny.web_core.row_str(row, 0u64))
+            w.field_str("slug", getzeny.web_core.row_str(row, 1u64))
+            w.field_str("name", getzeny.web_core.row_str(row, 2u64))
+            w.field_str("kind", getzeny.web_core.row_str(row, 3u64))
+            w.field_str("role", getzeny.web_core.row_str(row, 4u64))
+            w.field_i64("created_at", getzeny.web_core.row_i64(row, 5u64))
+            w.end_object()
+        }
+    }
+    w.end_array()
+}
+
+priv fn write_export_consents(
+    mut w: std.json.Writer,
+    mut db: bsqlite.Database,
+    tenant: str,
+    uid: str,
+) needs { std.sys.Fs } {
+    w.key("consents")
+    w.begin_array()
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(uid),
+    ]
+    let sql = "SELECT kind, version, granted, updated_s FROM auth_consents WHERE project_id = ? AND user_id = ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        for row in rs.rows {
+            w.begin_object()
+            w.field_str("kind", getzeny.web_core.row_str(row, 0u64))
+            w.field_str("version", getzeny.web_core.row_str(row, 1u64))
+            w.field_bool("granted", getzeny.web_core.row_i64(row, 2u64) != 0i64)
+            w.field_i64("updated_s", getzeny.web_core.row_i64(row, 3u64))
+            w.end_object()
+        }
+    }
+    w.end_array()
+}
+
+priv fn write_export_api_keys(
+    mut w: std.json.Writer,
+    mut db: bsqlite.Database,
+    tenant: str,
+    uid: str,
+) needs { std.sys.Fs } {
+    w.key("api_keys")
+    w.begin_array()
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(uid),
+    ]
+    let sql = "SELECT k.key_id, k.workspace_id, k.key_prefix, k.scopes, k.revoked_at, k.last_used_at, k.created_at FROM auth_api_keys k JOIN auth_memberships m ON m.project_id = k.project_id AND m.workspace_id = k.workspace_id WHERE k.project_id = ? AND m.project_id = ? AND m.user_id = ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        for row in rs.rows {
+            w.begin_object()
+            w.field_str("key_id", getzeny.web_core.row_str(row, 0u64))
+            w.field_str("workspace_id", getzeny.web_core.row_str(row, 1u64))
+            w.field_str("key_prefix", getzeny.web_core.row_str(row, 2u64))
+            w.field_str("scopes", getzeny.web_core.row_str(row, 3u64))
+            w.field_i64("revoked_at", getzeny.web_core.row_i64(row, 4u64))
+            w.field_i64("last_used_at", getzeny.web_core.row_i64(row, 5u64))
+            w.field_i64("created_at", getzeny.web_core.row_i64(row, 6u64))
+            w.end_object()
+        }
+    }
+    w.end_array()
+}
+
+/// Exports portable GDPR/LGPD user data JSON (profile, workspaces, consents, API key metadata).
+/// Secret material (API key hashes, magic-link token hashes, session tokens) is strictly excluded.
+pub fn export_user_data(
+    mut db: bsqlite.Database,
+    project_id: str,
+    user_id: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let (tenant, uid) = match validate_tenant_and_user(project_id, user_id) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let profile = match fetch_user_profile(mut db, tenant, uid) {
+        .Some(p) => p
+        .None => return .Err("User not found in tenant")
+    }
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("schema", "getzeny.privacy.export.v1")
+    w.field_str("project_id", tenant)
+    w.key("user")
+    w.begin_object()
+    w.field_str("user_id", uid)
+    w.field_str("email", profile.email_norm)
+    w.field_str("display_name", profile.display_name)
+    w.field_i64("verified_at", profile.verified_at)
+    w.field_i64("created_at", profile.created_at)
+    w.end_object()
+    write_export_workspaces(mut w, mut db, tenant, uid)
+    write_export_consents(mut w, mut db, tenant, uid)
+    write_export_api_keys(mut w, mut db, tenant, uid)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn exec_count_checked(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: Vec<bsqlite.OwnedVal>,
+    err_msg: str,
+) -> Result<i64, str> needs { std.sys.Fs } {
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(n) => .Ok(n)
+        .Err(_) => .Err(err_msg.clone())
+    }
+}
+
+priv fn exec_rowids_checked(
+    mut db: bsqlite.Database,
+    sql: str,
+    rowids: Vec<i64>,
+    tenant: str,
+    guard_val: str,
+    err_msg: str,
+) -> Result<i64, str> needs { std.sys.Fs } {
+    if rowids.is_empty() { return .Ok(0i64) }
+    if rowids.len() == 1u64 {
+        let p: Vec<bsqlite.OwnedVal> = [
+            getzeny.web_core.sql_int(rowids[0u64]),
+            getzeny.web_core.sql_text(tenant),
+            getzeny.web_core.sql_text(guard_val),
+        ]
+        return exec_count_checked(mut db, sql, p, err_msg)
+    }
+    let st = match try db.prepare(sql) {
+        .Ok(s) => s
+        .Err(_) => return .Err(err_msg.clone())
+    }
+    let init_res: Result<(), bsqlite.Error> = try {
+        st.bind(2u32, getzeny.web_core.sql_text(tenant))?
+        st.bind(3u32, getzeny.web_core.sql_text(guard_val))?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if init_res.is_err() {
+        bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+        return .Err(err_msg.clone())
+    }
+    let total: i64 = 0i64
+    for rid in rowids {
+        let step_res: Result<i64, bsqlite.Error> = try {
+            st.reset(mut db)?
+            st.bind(1u32, getzeny.web_core.sql_int(rid))?
+            while st.step(mut db)? is .Row { () }
+            .Ok(db.changes())
+        } catch {
+            e => .Err(e)
+        }
+        match step_res {
+            .Ok(n) => total += n
+            .Err(_) => {
+                bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+                return .Err(err_msg.clone())
+            }
+        }
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    .Ok(total)
+}
+
+priv fn delete_by_rowids(
+    mut db: bsqlite.Database,
+    select_sql: str,
+    delete_sql: str,
+    tenant: str,
+    guard_val: str,
+    err_msg: str,
+) -> Result<i64, str> needs { std.sys.Fs } {
+    let qp: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(guard_val),
+    ]
+    let rs = match try db.query_params(select_sql, qp) {
+        .Ok(r) => r
+        .Err(_) => return .Err(err_msg.clone())
+    }
+    if rs.rows.is_empty() { return .Ok(0i64) }
+    let rowids = Vec.with_capacity<i64>(rs.rows.len())
+    for row in rs.rows {
+        rowids.push(getzeny.web_core.row_i64(row, 0u64))
+    }
+    exec_rowids_checked(mut db, delete_sql, rowids, tenant, guard_val, err_msg)
+}
+
+priv fn should_delete_workspace_keys(
+    mut db: bsqlite.Database,
+    tenant: str,
+    ws_id: str,
+    role: str,
+) -> bool needs { std.sys.Fs } {
+    if role == "owner" { return true }
+    let cp: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(ws_id),
+    ]
+    let cq = try db.query_params("SELECT COUNT(*) FROM auth_memberships WHERE project_id = ? AND workspace_id = ?", cp)
+    if cq is .Ok(crs) {
+        if !crs.rows.is_empty() && getzeny.web_core.row_i64(crs.rows[0u64], 0u64) <= 1i64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn delete_user_owned_api_keys_and_memberships(
+    mut db: bsqlite.Database,
+    tenant: str,
+    uid: str,
+) -> Result<i64, str> needs { std.sys.Fs } {
+    let mp: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(uid),
+    ]
+    let rs = match try db.query_params(
+        "SELECT rowid, workspace_id, role FROM auth_memberships WHERE project_id = ?1 AND user_id = ?2",
+        mp,
+    ) {
+        .Ok(r) => r
+        .Err(_) => return .Err("Failed to inspect user memberships")
+    }
+    if rs.rows.is_empty() { return .Ok(0i64) }
+    let mem_rowids = Vec.with_capacity<i64>(rs.rows.len())
+    let deleted: i64 = 0i64
+    for row in rs.rows {
+        mem_rowids.push(getzeny.web_core.row_i64(row, 0u64))
+        let ws_id = getzeny.web_core.row_str(row, 1u64)
+        let role = getzeny.web_core.row_str(row, 2u64)
+        if should_delete_workspace_keys(mut db, tenant, ws_id, role) {
+            let n = match delete_by_rowids(
+                mut db,
+                "SELECT rowid FROM auth_api_keys WHERE project_id = ?1 AND workspace_id = ?2",
+                "DELETE FROM auth_api_keys WHERE rowid = ?1 AND project_id = ?2 AND workspace_id = ?3",
+                tenant,
+                ws_id,
+                "Failed to delete user API keys",
+            ) {
+                .Ok(cnt) => cnt
+                .Err(e) => return .Err(e)
+            }
+            deleted += n
+        }
+    }
+    let _ = match exec_rowids_checked(
+        mut db,
+        "DELETE FROM auth_memberships WHERE rowid = ?1 AND project_id = ?2 AND user_id = ?3",
+        mem_rowids,
+        tenant,
+        uid,
+        "Failed to delete workspace memberships",
+    ) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    .Ok(deleted)
+}
+
+priv fn is_erasable_consent_kind(kind: str) -> bool {
+    kind == "marketing_email" || kind == "marketing_whatsapp" || kind == "cookies_analytics"
+}
+
+priv fn erase_user_consents(
+    mut db: bsqlite.Database,
+    tenant: str,
+    uid: str,
+) -> Result<i64, str> needs { std.sys.Fs } {
+    let qp: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(uid),
+    ]
+    let rs = match try db.query_params(
+        "SELECT rowid, kind, ip_hash FROM auth_consents WHERE project_id = ?1 AND user_id = ?2",
+        qp,
+    ) {
+        .Ok(r) => r
+        .Err(_) => return .Err("Failed to delete marketing consents")
+    }
+    if rs.rows.is_empty() { return .Ok(0i64) }
+    let del_rowids: Vec<i64> = []
+    let scrub_rowids: Vec<i64> = []
+    for row in rs.rows {
+        let rid = getzeny.web_core.row_i64(row, 0u64)
+        if is_erasable_consent_kind(getzeny.web_core.row_str(row, 1u64)) {
+            del_rowids.push(rid)
+        } else if !getzeny.web_core.row_str(row, 2u64).is_empty() {
+            scrub_rowids.push(rid)
+        }
+    }
+    let consents_del = match exec_rowids_checked(
+        mut db,
+        "DELETE FROM auth_consents WHERE rowid = ?1 AND project_id = ?2 AND user_id = ?3 AND kind IN ('marketing_email', 'marketing_whatsapp', 'cookies_analytics')",
+        del_rowids,
+        tenant,
+        uid,
+        "Failed to delete marketing consents",
+    ) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let _ = match exec_rowids_checked(
+        mut db,
+        "UPDATE auth_consents SET ip_hash = '' WHERE rowid = ?1 AND project_id = ?2 AND user_id = ?3",
+        scrub_rowids,
+        tenant,
+        uid,
+        "Failed to scrub consent IP hashes",
+    ) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    .Ok(consents_del)
+}
+
+priv fn forget_user_tx(
+    mut db: bsqlite.Database,
+    tenant: str,
+    uid: str,
+    receipt_id: str,
+    now_s: i64,
+) -> Result<ErasureReceipt, str> needs { std.sys.Fs } {
+    let profile = match fetch_user_profile(mut db, tenant, uid) {
+        .Some(p) => p
+        .None => return .Err("User not found in tenant")
+    }
+    let anon_email = "erased+${uid}@erased.invalid"
+    let u_params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(anon_email),
+        getzeny.web_core.sql_int(profile.rowid),
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(uid),
+    ]
+    let _ = match exec_count_checked(mut db, "UPDATE auth_users SET email_norm = ?1, display_name = '', verified_at = 0 WHERE rowid = ?2 AND project_id = ?3 AND user_id = ?4", u_params, "Failed to anonymize user record") {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let sessions_del = match delete_by_rowids(
+        mut db,
+        "SELECT rowid FROM auth_sessions WHERE project_id = ?1 AND user_id = ?2",
+        "DELETE FROM auth_sessions WHERE rowid = ?1 AND project_id = ?2 AND user_id = ?3",
+        tenant,
+        uid,
+        "Failed to delete active sessions",
+    ) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let ml_del = match delete_by_rowids(
+        mut db,
+        "SELECT rowid FROM auth_magic_links WHERE project_id = ?1 AND email_norm = ?2",
+        "DELETE FROM auth_magic_links WHERE rowid = ?1 AND project_id = ?2 AND email_norm = ?3",
+        tenant,
+        profile.email_norm,
+        "Failed to delete magic links",
+    ) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let keys_del = match delete_user_owned_api_keys_and_memberships(mut db, tenant, uid) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let consents_del = match erase_user_consents(mut db, tenant, uid) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let proof = sha256_hex("erasure|v1|${tenant}|${uid}|${receipt_id}|${now_s}")
+    let r_params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(receipt_id),
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(uid),
+        getzeny.web_core.sql_text(proof),
+        getzeny.web_core.sql_int(now_s),
+    ]
+    let _ = match exec_count_checked(mut db, "INSERT INTO auth_erasure_receipts (id, project_id, user_id, sha256_proof, erased_s) VALUES (?, ?, ?, ?, ?)", r_params, "Failed to persist erasure receipt") {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    .Ok(ErasureReceipt {
+        id: receipt_id.clone(),
+        project_id: tenant.clone(),
+        user_id: uid.clone(),
+        sha256_proof: proof,
+        erased_s: now_s,
+        sessions_deleted: sessions_del,
+        magic_links_deleted: ml_del,
+        api_keys_deleted: keys_del,
+        consents_deleted: consents_del,
+    })
+}
+
+/// Atomically anonymizes user email/name, deletes active sessions, magic-link tokens,
+/// owned API keys, memberships, and marketing consents in one transaction, returning
+/// a SHA-256 erasure receipt with zero residual PII.
+pub fn forget_user_data(
+    mut db: bsqlite.Database,
+    project_id: str,
+    user_id: str,
+    now_s: i64,
+) -> Result<ErasureReceipt, str> needs { std.sys.Fs, std.sys.Random } {
+    let (tenant, uid) = match validate_tenant_and_user(project_id, user_id) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    if now_s <= 0i64 {
+        return .Err("Timestamp must be positive")
+    }
+    let rand_id = match random_hex(12u64) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let receipt_id = "ers_${rand_id}"
+    let began = auth_tx_open(mut db)
+    let res = forget_user_tx(mut db, tenant, uid, receipt_id, now_s)
+    auth_tx_close(mut db, began, res.is_ok())
+    res
+}
+
+pub fn count_active_sessions(
+    mut db: bsqlite.Database,
+    project_id: str,
+    user_id: str,
+) -> i64 needs { std.sys.Fs } {
+    let tenant = match require_auth_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return 0i64
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(user_id.trim()),
+    ]
+    match try db.query_params("SELECT COUNT(*) FROM auth_sessions WHERE project_id = ? AND user_id = ?", params) {
+        .Ok(rs) => if rs.rows.is_empty() { 0i64 } else { getzeny.web_core.row_i64(rs.rows[0u64], 0u64) }
+        .Err(_) => 0i64
+    }
+}

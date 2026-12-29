@@ -1,0 +1,388 @@
+// Tier 2 (Data): SQLite WAL persistence, schema migrations (including getzeny.observe),
+// transactional getzeny.flows execution, observability state, and body parsing helpers.
+namespace starter_app
+
+/// Bump whenever a package schema adds DDL so legacy starter DBs re-run the idempotent init.
+priv const STARTER_SCHEMA_VER: i64 = 202612284i64
+
+/// Live in-memory observability state paired with SQLite WAL `observe_errors`.
+@derive(Eq, Show)
+pub struct StarterObservability {
+    pub metrics: getzeny.observe.MetricsRegistry
+    pub errors: getzeny.observe.ErrorRingBuffer
+    pub slo_policy: getzeny.observe.SloPolicy
+    pub last_wide_event: str = ""
+    pub request_seq: u64 = 0u64
+}
+
+/// Outcome returned from executing a transactional `getzeny.flows` transition.
+@derive(Eq, Show)
+pub struct FlowTransitionOutcome {
+    pub blueprint_id: str
+    pub instance_id: str
+    pub state: str
+    pub rev: i64
+    pub replayed: bool
+    pub event_count: u64
+    pub badge_html: str
+    pub timeline_html: str
+}
+
+pub fn new_starter_observability() -> StarterObservability {
+    StarterObservability {
+        metrics: getzeny.observe.new_metrics_registry(256u64),
+        errors: getzeny.observe.new_error_ring_buffer(64u64),
+        slo_policy: getzeny.observe.default_slo_policy(),
+    }
+}
+
+pub fn storage_config_from(cfg: StarterConfig) -> getzeny.storage.StorageConfig {
+    getzeny.storage.default_storage_config(cfg.storage_dir, cfg.signing_secret)
+}
+
+/// Returns all Spine v1.0 packages wired into `starter-app`.
+pub fn all_spine_packages() -> Vec<str> {
+    [
+        getzeny.guard.package_name(),
+        "getzeny.contract",
+        getzeny.observe.package_name(),
+        getzeny.flows.package_name(),
+        getzeny.web_core.package_name(),
+        getzeny.auth.package_name(),
+        getzeny.jobs.package_name(),
+        getzeny.payments.package_name(),
+        getzeny.storage.package_name(),
+        getzeny.connectors.package_name(),
+        getzeny.notify.package_name(),
+        getzeny.mcp_kit.package_name(),
+        getzeny.ui.package_name(),
+        getzeny.otel.package_name(),
+        getzeny.support.package_name(),
+        getzeny.macos_shell.package_name(),
+    ]
+}
+
+/// Initializes all SQLite WAL schemas including `getzeny.observe.init_observe_schema`.
+pub fn init_all_schemas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let uv = db.query("PRAGMA user_version")?
+    if !uv.rows.is_empty() && getzeny.web_core.row_i64(uv.rows[0u64], 0u64) == STARTER_SCHEMA_VER {
+        return
+    }
+    let in_tx = db.is_in_transaction()
+    if !in_tx {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+    }
+    let res = try {
+        getzeny.auth.init_auth_schema(mut db)?
+        getzeny.jobs.init_jobs_schema(mut db)?
+        getzeny.payments.init_payments_schema(mut db)?
+        getzeny.storage.init_storage_schema(mut db)?
+        getzeny.notify.init_notify_schema(mut db)?
+        getzeny.observe.init_observe_schema(mut db)?
+        init_dash_counts(mut db)?
+        let _ = db.exec("PRAGMA user_version = ${STARTER_SCHEMA_VER}")?
+    }
+    if res is .Err(e) {
+        if !in_tx && db.is_in_transaction() {
+            let _ = try db.exec("ROLLBACK")
+        }
+        fail e
+    }
+    if !in_tx && db.is_in_transaction() {
+        let _ = db.exec("COMMIT")?
+    }
+}
+
+pub fn open_starter_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = if path == ":memory:" {
+        bsqlite.Database.open_memory_rw()?
+    } else {
+        getzeny.web_core.open_wal_db(path)?
+    }
+    let res = try init_all_schemas(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+/// Records a fingerprinted error into both the in-memory ring buffer and SQLite WAL `observe_errors`.
+pub fn record_observed_error(
+    mut db: bsqlite.Database,
+    mut obs: StarterObservability,
+    code: str,
+    kind: str,
+    message: str,
+    surface: str,
+    action: str,
+    trace_id: str,
+    tenant_id: str,
+    sample_fix: str,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    let err = getzeny.observe.TrackedError {
+        code: code.clone(),
+        kind: kind.clone(),
+        message: message.clone(),
+        surface: surface.clone(),
+        action: action.clone(),
+        trace_id: trace_id.clone(),
+        tenant_id: tenant_id.clone(),
+        count: 1i64,
+        first_seen_ms: now_ms,
+        last_seen_ms: now_ms,
+        sample_fix: sample_fix.clone(),
+    }
+    let _ = getzeny.observe.record_error_ring(mut obs.errors, err.clone())
+    let _ = getzeny.observe.record_error_db(mut db, err)
+}
+
+priv fn flow_db_path_for(cfg: StarterConfig) -> str {
+    if cfg.db_path == ":memory:" || cfg.db_path.trim().is_empty() {
+        return ":memory:"
+    }
+    "${cfg.db_path}.flows.db"
+}
+
+priv fn open_starter_flow_store(
+    cfg: StarterConfig,
+) -> getzeny.flows.SpineFlowStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { getzeny.guard.SpineError } {
+    let p = flow_db_path_for(cfg)
+    let opened = if p == ":memory:" {
+        try getzeny.flows.SpineFlowStore.open_memory()
+    } else {
+        try getzeny.flows.SpineFlowStore.open_wal(p)
+    }
+    match move opened {
+        .Ok(s) => move s
+        .Err(e) => fail make_spine_error(
+            "FLOW_STORE_OPEN_FAILED",
+            .Internal,
+            500u16,
+            "Failed to open workflow store.",
+            "SpineFlowStore open failed: ${e.violation}",
+            "Workflow transitions require a writable SQLite WAL store.",
+            "Check --db directory permissions.",
+        )
+    }
+}
+
+priv fn load_or_create_flow_instance(
+    mut store: getzeny.flows.SpineFlowStore,
+    compiled: bloodflows.core.CompiledWorkflow,
+    plan: FlowBlueprintPlan,
+    scope: getzeny.guard.TenantScope,
+    instance_id: str,
+    actor_role: str,
+    idem_key: str,
+    note: str,
+    now_ms: i64,
+) -> (bloodflows.core.WorkflowInstance, bool) needs { std.sys.Fs, std.sys.Clock } fails { getzeny.guard.SpineError } {
+    let existing = try store.read_and_settle(compiled, scope.tenant_id.as_str(), instance_id, now_ms)
+    if existing is .Ok(.Some(inst)) {
+        return (inst, false)
+    }
+    let role = scope.role.clone()
+    let note_opt: Option<str> = if note.trim().is_empty() { .None } else { .Some(note.trim()) }
+    let created = try store.create_instance(
+        compiled,
+        bloodflows.core.CreateInstanceRequest {
+            id: instance_id.clone(),
+            project_id: scope.tenant_id.as_str(),
+            actor_id: scope.actor_id.as_str(),
+            actor_role: role,
+            idempotency_key: "create_${idem_key}",
+            now_ms: now_ms,
+            is_test_mode: true,
+            note: note_opt,
+        },
+    )
+    match created {
+        .Ok(r) => (r.instance, r.replayed)
+        .Err(e) => fail make_spine_error(
+            "FLOW_CREATE_FAILED",
+            .Validation,
+            400u16,
+            "Failed to create workflow instance.",
+            "Workflow creation failed: ${e.violation}",
+            "Workflow instances must match compiled blueprint roles and policy.",
+            "Verify blueprint_id, instance_id, and actor_role.",
+        )
+    }
+}
+
+/// Executes a TenantScope-verified transactional `getzeny.flows` instance creation + transition.
+pub fn execute_flow_transition(
+    cfg: StarterConfig,
+    scope: getzeny.guard.TenantScope,
+    requested_blueprint: str,
+    instance_id: str,
+    requested_action: str,
+    actor_role: str,
+    note: str,
+    idempotency_key: str,
+    now_ms: i64,
+) -> FlowTransitionOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { getzeny.guard.SpineError } {
+    let clean_inst = instance_id.trim()
+    if clean_inst.is_empty() {
+        fail make_spine_error(
+            "FLOW_INSTANCE_REQUIRED",
+            .Validation,
+            400u16,
+            "Missing workflow instance_id.",
+            "instance_id must be non-empty.",
+            "Every workflow transition targets a unique instance_id.",
+            "Pass a non-empty instance_id string.",
+        )
+    }
+    let req_role = actor_role.trim()
+    if !req_role.is_empty() && req_role != scope.role {
+        fail make_spine_error(
+            "ROLE_ESCALATION_DENIED",
+            .Auth,
+            403u16,
+            "Cannot assert an elevated workflow role.",
+            "Requested actor_role '${req_role}' does not match verified session role '${scope.role}'.",
+            "Workflow transitions always execute under the caller's verified role.",
+            "Pass scope.role or leave actor_role empty.",
+        )
+    }
+    let role = scope.role.clone()
+    let plan = plan_flow_blueprint(requested_blueprint)?
+    let compiled = match try getzeny.flows.compile_blueprint(plan.blueprint_id) {
+        .Ok(c) => c
+        .Err(e) => fail make_spine_error("FLOW_COMPILE_FAILED", .Internal, 500u16, "Workflow blueprint failed to compile.", e.violation, "Invalid workflow specification.", "Select a valid bloodflows blueprint.")
+    }
+    let store = open_starter_flow_store(cfg)?
+    defer getzeny.flows.SpineFlowStore.close(move store)
+    let idem = if idempotency_key.trim().is_empty() { "idem_${clean_inst}_${now_ms}" } else { idempotency_key.trim() }
+    let (inst, created_replayed) = load_or_create_flow_instance(mut store, compiled, plan, scope, clean_inst, role.clone(), idem, note, now_ms)?
+    let action = if requested_action.trim().is_empty() { plan.default_action.clone() } else { requested_action.trim() }
+    let exp_ver: Option<i64> = if plan.require_version_match { .Some(inst.version) } else { .None }
+    let stepped = match try store.transition(
+        compiled,
+        bloodflows.core.TransitionRequest {
+            instance_id: clean_inst.clone(),
+            project_id: scope.tenant_id.as_str(),
+            action: action,
+            actor_id: scope.actor_id.as_str(),
+            actor_role: role.clone(),
+            idempotency_key: "step_${idem}",
+            expected_rev: inst.rev,
+            expected_version: exp_ver,
+            now_ms: now_ms + 1i64,
+            money_approved: false,
+        },
+    ) {
+        .Ok(r) => r
+        .Err(e) => fail make_spine_error(
+            "FLOW_TRANSITION_REJECTED",
+            .Validation,
+            400u16,
+            "Workflow transition rejected.",
+            "Transition failed: ${e.violation}",
+            "State transitions enforce role, revision, and blueprint invariants.",
+            "Check allowed actions and roles for state '${inst.state}'.",
+        )
+    }
+    let events = match try store.list_events(bloodflows.core.ListEventsQuery {
+        project_id: scope.tenant_id.as_str(),
+        instance_id: clean_inst.clone(),
+        after_seq: .None,
+        limit: 50u64,
+    }) {
+        .Ok(ev) => ev
+        .Err(_) => []
+    }
+    let panel = getzeny.flows.approval_panel_model(compiled, stepped.instance, scope.actor_id.as_str(), role, now_ms + 1i64)
+    let tl = getzeny.flows.timeline_model(stepped.instance, events.view_of())
+    FlowTransitionOutcome {
+        blueprint_id: plan.blueprint_id,
+        instance_id: stepped.instance.id.clone(),
+        state: stepped.instance.state.clone(),
+        rev: stepped.instance.rev,
+        replayed: created_replayed || stepped.replayed,
+        event_count: events.len(),
+        badge_html: getzeny.flows.render_status_badge_html(panel.status, stepped.instance.state),
+        timeline_html: getzeny.flows.render_timeline_html(tl),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Body Field Extraction & OTel Span Helpers
+// ---------------------------------------------------------------------------
+
+priv fn cursor_val_to_str(cur: std.json.Cursor) -> str {
+    let k = try { cur.kind()? } catch { std.json.Bad { .. } => return "" }
+    if k is .Str {
+        return try { cur.as_str()? } catch { std.json.Bad { .. } => "" }
+    }
+    try { std.text.from_utf8_lossy(cur.raw()?) } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn parse_json_fields(body: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let trimmed = body.trim()
+    if !trimmed.starts_with("{") { return out }
+    let cur = std.json.Cursor.new(trimmed)
+    let k = try { cur.kind()? } catch { std.json.Bad { .. } => return out }
+    if !(k is .Object) { return out }
+    loop {
+        let next = try { cur.next_field()? } catch { std.json.Bad { .. } => break }
+        match next {
+            .None => break
+            .Some(field) => {
+                let key = std.text.from_utf8_lossy(field.key_raw)
+                let val = cursor_val_to_str(field.value)
+                out.insert(key, val)
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_body_fields(body: str) -> Map<str, str> {
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return Map.new<str, str>() }
+    if trimmed.starts_with("{") {
+        return parse_json_fields(trimmed)
+    }
+    getzeny.web_core.parse_form_urlencoded(trimmed)
+}
+
+pub fn field_str(fields: Map<str, str>, key: str, fallback: str) -> str {
+    match fields.lookup(key) {
+        .Some(v) => if v.trim().is_empty() { fallback.clone() } else { v.clone() }
+        .None => fallback.clone()
+    }
+}
+
+pub fn field_i64(fields: Map<str, str>, key: str, fallback: i64) -> i64 {
+    match fields.lookup(key) {
+        .Some(v) => try { std.num.parse_i64(v.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+        .None => fallback
+    }
+}
+
+pub fn parse_u64_or(raw: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(raw.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+pub fn emit_span_if_enabled(cfg: StarterConfig, name: str, status: str, start_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+    if cfg.otel_path.is_empty() { return }
+    let now = getzeny.web_core.now_ms()
+    let dur = if now > start_ms { (now - start_ms).to_u64() } else { 0u64 }
+    let ts = if start_ms > 0i64 { start_ms.to_u64() } else { 0u64 }
+    let line = getzeny.otel.format_span_jsonl(getzeny.otel.OtelSpan {
+        trace_id: "tr_${ts}",
+        span_id: "sp_${dur}",
+        project_id: cfg.project_id.clone(),
+        name: name.clone(),
+        start_ms: ts,
+        duration_ms: dur,
+        status: status.clone(),
+        attrs: "",
+    })
+    let _ = try getzeny.otel.emit_jsonl_file(cfg.otel_path, line)
+}

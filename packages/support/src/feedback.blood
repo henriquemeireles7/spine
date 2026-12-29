@@ -1,0 +1,712 @@
+namespace getzeny.support
+
+pub const MAX_FEEDBACK_TITLE_LEN: u64 = 200u64
+pub const MAX_FEEDBACK_BODY_LEN: u64 = 4000u64
+pub const MAX_LTV_CENTS: i64 = 1_000_000_000_000i64
+pub const MAX_REWARD_CENTS: i64 = 100_000_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct FeedbackItem {
+    pub project_id: str
+    pub feedback_id: str
+    pub user_id: str
+    pub title: str
+    pub body: str
+    pub status: str
+    pub vote_count: i64
+    pub total_ltv_cents: i64
+    pub created_s: i64
+    pub updated_s: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FeedbackVoteResult {
+    pub project_id: str
+    pub feedback_id: str
+    pub user_id: str
+    pub ltv_cents: i64
+    pub already_voted: bool
+    pub vote_count: i64
+    pub total_ltv_cents: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChangelogEntry {
+    pub project_id: str
+    pub entry_id: str
+    pub version: str
+    pub title: str
+    pub summary: str
+    pub kind: str
+    pub published_s: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReferralCode {
+    pub project_id: str
+    pub code: str
+    pub owner_user_id: str
+    pub created_s: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReferralRedemption {
+    pub project_id: str
+    pub redemption_id: str
+    pub code: str
+    pub owner_user_id: str
+    pub redeemer_user_id: str
+    pub reward_cents: i64
+    pub redeemed_s: i64
+}
+
+// Compact DDL ordered by increasing bytes/stmt (Smith's Rule) to minimize bsqlite O(N^2) sqlite_master re-parsing.
+priv const SUPPORT_SCHEMA_DDL: str = "CREATE TABLE IF NOT EXISTS support_changelog(project_id TEXT NOT NULL,entry_id TEXT NOT NULL,version TEXT NOT NULL,title TEXT NOT NULL,summary TEXT NOT NULL,kind TEXT NOT NULL DEFAULT 'feature',published_s INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,entry_id));CREATE INDEX IF NOT EXISTS idx_support_changelog_pub ON support_changelog(project_id,published_s DESC,entry_id DESC);CREATE TABLE IF NOT EXISTS support_referral_redemptions(project_id TEXT NOT NULL,redemption_id TEXT NOT NULL,code TEXT NOT NULL,owner_user_id TEXT NOT NULL,redeemer_user_id TEXT NOT NULL,reward_cents INTEGER NOT NULL DEFAULT 0,redeemed_s INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,redemption_id),UNIQUE(project_id,redeemer_user_id));CREATE INDEX IF NOT EXISTS idx_support_ref_redemptions_code ON support_referral_redemptions(project_id,code);CREATE TABLE IF NOT EXISTS support_feedback(project_id TEXT NOT NULL,feedback_id TEXT NOT NULL,user_id TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'open',vote_count INTEGER NOT NULL DEFAULT 0,total_ltv_cents INTEGER NOT NULL DEFAULT 0,created_s INTEGER NOT NULL DEFAULT 0,updated_s INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,feedback_id));CREATE INDEX IF NOT EXISTS idx_support_feedback_rev ON support_feedback(project_id,total_ltv_cents DESC,vote_count DESC);CREATE TABLE IF NOT EXISTS support_referrals(project_id TEXT NOT NULL,code TEXT NOT NULL,owner_user_id TEXT NOT NULL,created_s INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,code),UNIQUE(project_id,owner_user_id));CREATE TABLE IF NOT EXISTS support_feedback_votes(project_id TEXT NOT NULL,feedback_id TEXT NOT NULL,user_id TEXT NOT NULL,ltv_cents INTEGER NOT NULL DEFAULT 0,created_s INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,feedback_id,user_id));"
+
+priv const SUPPORT_SCHEMA_CHECK_SQL: str = "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('support_feedback','idx_support_feedback_rev','support_feedback_votes','support_changelog','idx_support_changelog_pub','support_referrals','support_referral_redemptions','idx_support_ref_redemptions_code')"
+priv const SUPPORT_SCHEMA_OBJECT_COUNT: i64 = 8i64
+
+pub fn init_support_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chk = db.query(SUPPORT_SCHEMA_CHECK_SQL)?
+    if !chk.rows.is_empty() && bloodkit.sqlite.row_i64(chk.rows[0u64], 0u64) == SUPPORT_SCHEMA_OBJECT_COUNT {
+        return
+    }
+    let _ = db.exec(SUPPORT_SCHEMA_DDL)?
+}
+
+pub fn open_support_memory() -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_memory_db()?
+    let res = try db.exec(SUPPORT_SCHEMA_DDL)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn validate_tenant(project_id: str) -> Result<str, str> {
+    let clean = project_id.trim()
+    if clean.is_empty() || clean.len() > 64u64 || !is_alnum(clean.byte(0u64)) {
+        return .Err("Invalid tenant project_id")
+    }
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        if !is_alnum(b) && b != '-' && b != '_' {
+            return .Err("Invalid tenant project_id")
+        }
+    }
+    .Ok(clean)
+}
+
+priv fn is_safe_support_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_valid_changelog_kind(kind: str) -> bool {
+    kind == "feature" || kind == "improvement" || kind == "fix" || kind == "security"
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        let u = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        out.push_byte(u)
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        out.push_byte(std.text.ascii_lower(b))
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn gen_support_id(prefix: str, n_bytes: u64, upper: bool) -> Result<str, str> needs { std.sys.Random } {
+    let raw = match try std.sys.Random.bytes(n_bytes) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .Err("Failed to generate random support identifier")
+    }
+    let hex = std.enc.hex_str(raw.view_of())
+    let body = if upper { ascii_upper_str(hex) } else { hex }
+    .Ok("${prefix}${body}")
+}
+
+priv fn support_tx_begin(mut db: bsqlite.Database) -> Result<bool, str> needs { std.sys.Fs } {
+    if db.is_in_transaction() {
+        return .Ok(false)
+    }
+    match try db.exec("BEGIN IMMEDIATE") {
+        .Ok(_) => .Ok(true)
+        .Err(_) => .Err("Failed to begin SQLite write transaction")
+    }
+}
+
+priv fn support_tx_end(mut db: bsqlite.Database, owned: bool, ok: bool) needs { std.sys.Fs } {
+    if !owned { return }
+    let stmt = if ok { "COMMIT" } else { "ROLLBACK" }
+    if db.is_in_transaction() && (try db.exec(stmt)).is_err() && db.is_in_transaction() {
+        let _ = try db.exec("ROLLBACK")
+    }
+}
+
+pub fn submit_feedback(
+    mut db: bsqlite.Database,
+    project_id: str,
+    user_id: str,
+    title: str,
+    body: str,
+    now_s: i64,
+) -> Result<FeedbackItem, str> needs { std.sys.Fs, std.sys.Random } {
+    let tenant = match validate_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let uid = user_id.trim()
+    if !is_safe_support_id(uid) {
+        return .Err("Invalid user_id")
+    }
+    let clean_title = title.trim()
+    if clean_title.is_empty() || clean_title.len() > MAX_FEEDBACK_TITLE_LEN {
+        return .Err("Feedback title must be 1..200 characters")
+    }
+    let clean_body = body.trim()
+    if clean_body.len() > MAX_FEEDBACK_BODY_LEN {
+        return .Err("Feedback body exceeds 4000 characters")
+    }
+    if now_s <= 0i64 {
+        return .Err("Timestamp must be positive")
+    }
+    let feedback_id = match gen_support_id("fb_", 10u64, false) {
+        .Ok(id) => id
+        .Err(e) => return .Err(e)
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(feedback_id),
+        bloodkit.sqlite.sql_text(uid),
+        bloodkit.sqlite.sql_text(clean_title),
+        bloodkit.sqlite.sql_text(clean_body),
+        bloodkit.sqlite.sql_int(now_s),
+        bloodkit.sqlite.sql_int(now_s),
+    ]
+    let sql = "INSERT INTO support_feedback (project_id, feedback_id, user_id, title, body, status, vote_count, total_ltv_cents, created_s, updated_s) VALUES (?, ?, ?, ?, ?, 'open', 0, 0, ?, ?)"
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(_) {
+        return .Err("Failed to create feedback item")
+    }
+    .Ok(FeedbackItem {
+        project_id: tenant,
+        feedback_id: feedback_id,
+        user_id: uid,
+        title: clean_title,
+        body: clean_body,
+        status: "open",
+        vote_count: 0i64,
+        total_ltv_cents: 0i64,
+        created_s: now_s,
+        updated_s: now_s,
+    })
+}
+
+priv fn fetch_feedback_totals(
+    mut db: bsqlite.Database,
+    tenant: str,
+    fid: str,
+) -> Option<(i64, i64)> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(fid),
+    ]
+    match try db.query_params("SELECT vote_count, total_ltv_cents FROM support_feedback WHERE project_id = ? AND feedback_id = ?", params) {
+        .Ok(rs) => {
+            if rs.rows.is_empty() {
+                .None
+            } else {
+                .Some((bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64), bloodkit.sqlite.row_i64(rs.rows[0u64], 1u64)))
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn fetch_existing_vote_ltv(
+    mut db: bsqlite.Database,
+    tenant: str,
+    fid: str,
+    uid: str,
+) -> Option<i64> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(fid),
+        bloodkit.sqlite.sql_text(uid),
+    ]
+    match try db.query_params("SELECT ltv_cents FROM support_feedback_votes WHERE project_id = ? AND feedback_id = ? AND user_id = ?", params) {
+        .Ok(rs) => if rs.rows.is_empty() { .None } else { .Some(bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64)) }
+        .Err(_) => .None
+    }
+}
+
+priv fn update_existing_vote(
+    mut db: bsqlite.Database,
+    tenant: str,
+    fid: str,
+    uid: str,
+    prev_ltv: i64,
+    ltv_cents: i64,
+    totals: (i64, i64),
+    now_s: i64,
+) -> Result<FeedbackVoteResult, str> needs { std.sys.Fs } {
+    let delta = ltv_cents - prev_ltv
+    if delta > 0i64 && delta > 9_223_372_036_854_775_807i64 - totals.1 {
+        return .Err("total_ltv_cents overflow")
+    }
+    let raw_total = totals.1 + delta
+    let new_total = if raw_total < 0i64 { 0i64 } else { raw_total }
+    if delta != 0i64 {
+        let vp: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_int(ltv_cents),
+            bloodkit.sqlite.sql_text(tenant),
+            bloodkit.sqlite.sql_text(fid),
+            bloodkit.sqlite.sql_text(uid),
+        ]
+        let vr: Result<i64, bsqlite.Error> = try {
+            .Ok(db.exec_params("UPDATE support_feedback_votes SET ltv_cents = ? WHERE project_id = ? AND feedback_id = ? AND user_id = ?", vp)?)
+        } catch {
+            e => .Err(e)
+        }
+        if vr is .Err(_) { return .Err("Failed to update vote weight") }
+
+        let fp: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_int(new_total),
+            bloodkit.sqlite.sql_int(now_s),
+            bloodkit.sqlite.sql_text(tenant),
+            bloodkit.sqlite.sql_text(fid),
+        ]
+        let fr: Result<i64, bsqlite.Error> = try {
+            .Ok(db.exec_params("UPDATE support_feedback SET total_ltv_cents = ?, updated_s = ? WHERE project_id = ? AND feedback_id = ?", fp)?)
+        } catch {
+            e => .Err(e)
+        }
+        if fr is .Err(_) { return .Err("Failed to update feedback total LTV") }
+    }
+    .Ok(FeedbackVoteResult {
+        project_id: tenant.clone(),
+        feedback_id: fid.clone(),
+        user_id: uid.clone(),
+        ltv_cents: ltv_cents,
+        already_voted: true,
+        vote_count: totals.0,
+        total_ltv_cents: new_total,
+    })
+}
+
+priv fn vote_feedback_tx(
+    mut db: bsqlite.Database,
+    tenant: str,
+    fid: str,
+    uid: str,
+    ltv_cents: i64,
+    now_s: i64,
+) -> Result<FeedbackVoteResult, str> needs { std.sys.Fs } {
+    let totals = match fetch_feedback_totals(mut db, tenant, fid) {
+        .Some(t) => t
+        .None => return .Err("Feedback item not found in tenant")
+    }
+    let existing = fetch_existing_vote_ltv(mut db, tenant, fid, uid)
+    if existing is .Some(prev_ltv) {
+        return update_existing_vote(mut db, tenant, fid, uid, prev_ltv, ltv_cents, totals, now_s)
+    }
+
+    let ins_p: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(fid),
+        bloodkit.sqlite.sql_text(uid),
+        bloodkit.sqlite.sql_int(ltv_cents),
+        bloodkit.sqlite.sql_int(now_s),
+    ]
+    let ir: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params("INSERT INTO support_feedback_votes (project_id, feedback_id, user_id, ltv_cents, created_s) VALUES (?, ?, ?, ?, ?)", ins_p)?)
+    } catch {
+        e => .Err(e)
+    }
+    if ir is .Err(_) { return .Err("Failed to record feedback vote") }
+
+    if ltv_cents > 9_223_372_036_854_775_807i64 - totals.1 {
+        return .Err("total_ltv_cents overflow")
+    }
+    let new_votes = totals.0 + 1i64
+    let new_total = totals.1 + ltv_cents
+    let up_p: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_int(new_votes),
+        bloodkit.sqlite.sql_int(new_total),
+        bloodkit.sqlite.sql_int(now_s),
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(fid),
+    ]
+    let ur: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params("UPDATE support_feedback SET vote_count = ?, total_ltv_cents = ?, updated_s = ? WHERE project_id = ? AND feedback_id = ?", up_p)?)
+    } catch {
+        e => .Err(e)
+    }
+    if ur is .Err(_) { return .Err("Failed to update feedback revenue weight") }
+
+    .Ok(FeedbackVoteResult {
+        project_id: tenant.clone(),
+        feedback_id: fid.clone(),
+        user_id: uid.clone(),
+        ltv_cents: ltv_cents,
+        already_voted: false,
+        vote_count: new_votes,
+        total_ltv_cents: new_total,
+    })
+}
+
+/// Records an idempotent revenue-weighted vote on a feedback item.
+/// Repeated votes by the same user never increment `vote_count` twice; if the user's
+/// `ltv_cents` changed, `total_ltv_cents` is adjusted by the exact delta.
+pub fn vote_feedback(
+    mut db: bsqlite.Database,
+    project_id: str,
+    feedback_id: str,
+    user_id: str,
+    ltv_cents: i64,
+    now_s: i64,
+) -> Result<FeedbackVoteResult, str> needs { std.sys.Fs } {
+    let tenant = match validate_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let fid = feedback_id.trim()
+    let uid = user_id.trim()
+    if !is_safe_support_id(fid) || !is_safe_support_id(uid) {
+        return .Err("Invalid feedback_id or user_id")
+    }
+    if ltv_cents < 0i64 || ltv_cents > MAX_LTV_CENTS {
+        return .Err("ltv_cents out of range")
+    }
+    if now_s <= 0i64 {
+        return .Err("Timestamp must be positive")
+    }
+    let began = match support_tx_begin(mut db) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let res = vote_feedback_tx(mut db, tenant, fid, uid, ltv_cents, now_s)
+    support_tx_end(mut db, began, res.is_ok())
+    res
+}
+
+/// Returns top feedback items ranked by cumulative voter LTV (`total_ltv_cents DESC`).
+pub fn top_feedback_by_revenue(
+    mut db: bsqlite.Database,
+    project_id: str,
+    limit: i64,
+) -> Vec<FeedbackItem> needs { std.sys.Fs } {
+    let tenant = match validate_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return []
+    }
+    let lim = if limit <= 0i64 { 20i64 } else if limit > 500i64 { 500i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_int(lim),
+    ]
+    let sql = "SELECT feedback_id, user_id, title, body, status, vote_count, total_ltv_cents, created_s, updated_s FROM support_feedback WHERE project_id = ? ORDER BY total_ltv_cents DESC, vote_count DESC LIMIT ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        let out = Vec.with_capacity<FeedbackItem>(rs.rows.len())
+        for row in rs.rows {
+            out.push(FeedbackItem {
+                project_id: tenant.clone(),
+                feedback_id: bloodkit.sqlite.row_str(row, 0u64),
+                user_id: bloodkit.sqlite.row_str(row, 1u64),
+                title: bloodkit.sqlite.row_str(row, 2u64),
+                body: bloodkit.sqlite.row_str(row, 3u64),
+                status: bloodkit.sqlite.row_str(row, 4u64),
+                vote_count: bloodkit.sqlite.row_i64(row, 5u64),
+                total_ltv_cents: bloodkit.sqlite.row_i64(row, 6u64),
+                created_s: bloodkit.sqlite.row_i64(row, 7u64),
+                updated_s: bloodkit.sqlite.row_i64(row, 8u64),
+            })
+        }
+        return out
+    }
+    []
+}
+
+pub fn publish_changelog_entry(
+    mut db: bsqlite.Database,
+    project_id: str,
+    version: str,
+    title: str,
+    summary: str,
+    kind: str,
+    published_s: i64,
+) -> Result<ChangelogEntry, str> needs { std.sys.Fs, std.sys.Random } {
+    let tenant = match validate_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let ver = version.trim()
+    if ver.is_empty() || ver.len() > 32u64 {
+        return .Err("Changelog version must be 1..32 characters")
+    }
+    let clean_title = title.trim()
+    if clean_title.is_empty() || clean_title.len() > MAX_FEEDBACK_TITLE_LEN {
+        return .Err("Changelog title must be 1..200 characters")
+    }
+    let clean_summary = summary.trim()
+    if clean_summary.is_empty() || clean_summary.len() > MAX_FEEDBACK_BODY_LEN {
+        return .Err("Changelog summary must be 1..4000 characters")
+    }
+    let clean_kind = ascii_lower_str(kind.trim())
+    if !is_valid_changelog_kind(clean_kind) {
+        return .Err("Invalid changelog kind (expected feature|improvement|fix|security)")
+    }
+    if published_s <= 0i64 {
+        return .Err("Published timestamp must be positive")
+    }
+    let entry_id = match gen_support_id("chg_", 10u64, false) {
+        .Ok(id) => id
+        .Err(e) => return .Err(e)
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(entry_id),
+        bloodkit.sqlite.sql_text(ver),
+        bloodkit.sqlite.sql_text(clean_title),
+        bloodkit.sqlite.sql_text(clean_summary),
+        bloodkit.sqlite.sql_text(clean_kind),
+        bloodkit.sqlite.sql_int(published_s),
+    ]
+    let sql = "INSERT INTO support_changelog (project_id, entry_id, version, title, summary, kind, published_s) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(_) {
+        return .Err("Failed to publish changelog entry")
+    }
+    .Ok(ChangelogEntry {
+        project_id: tenant,
+        entry_id: entry_id,
+        version: ver,
+        title: clean_title,
+        summary: clean_summary,
+        kind: clean_kind,
+        published_s: published_s,
+    })
+}
+
+pub fn list_changelog(
+    mut db: bsqlite.Database,
+    project_id: str,
+    limit: i64,
+) -> Vec<ChangelogEntry> needs { std.sys.Fs } {
+    let tenant = match validate_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return []
+    }
+    let lim = if limit <= 0i64 { 20i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_int(lim),
+    ]
+    let sql = "SELECT entry_id, version, title, summary, kind, published_s FROM support_changelog WHERE project_id = ? ORDER BY published_s DESC, entry_id DESC LIMIT ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        let out = Vec.with_capacity<ChangelogEntry>(rs.rows.len())
+        for row in rs.rows {
+            out.push(ChangelogEntry {
+                project_id: tenant.clone(),
+                entry_id: bloodkit.sqlite.row_str(row, 0u64),
+                version: bloodkit.sqlite.row_str(row, 1u64),
+                title: bloodkit.sqlite.row_str(row, 2u64),
+                summary: bloodkit.sqlite.row_str(row, 3u64),
+                kind: bloodkit.sqlite.row_str(row, 4u64),
+                published_s: bloodkit.sqlite.row_i64(row, 5u64),
+            })
+        }
+        return out
+    }
+    []
+}
+
+pub fn create_referral_code(
+    mut db: bsqlite.Database,
+    project_id: str,
+    owner_user_id: str,
+    now_s: i64,
+) -> Result<ReferralCode, str> needs { std.sys.Fs, std.sys.Random } {
+    let tenant = match validate_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let owner = owner_user_id.trim()
+    if !is_safe_support_id(owner) {
+        return .Err("Invalid owner_user_id")
+    }
+    if now_s <= 0i64 {
+        return .Err("Timestamp must be positive")
+    }
+    let qp: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(owner),
+    ]
+    let existing = try db.query_params("SELECT code, created_s FROM support_referrals WHERE project_id = ? AND owner_user_id = ?", qp)
+    if existing is .Ok(rs) {
+        if !rs.rows.is_empty() {
+            return .Ok(ReferralCode {
+                project_id: tenant,
+                code: bloodkit.sqlite.row_str(rs.rows[0u64], 0u64),
+                owner_user_id: owner,
+                created_s: bloodkit.sqlite.row_i64(rs.rows[0u64], 1u64),
+            })
+        }
+    }
+    let code = match gen_support_id("REF-", 4u64, true) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let ip: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(code),
+        bloodkit.sqlite.sql_text(owner),
+        bloodkit.sqlite.sql_int(now_s),
+    ]
+    let ir: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params("INSERT INTO support_referrals (project_id, code, owner_user_id, created_s) VALUES (?, ?, ?, ?)", ip)?)
+    } catch {
+        e => .Err(e)
+    }
+    if ir is .Err(_) {
+        return .Err("Failed to create referral code")
+    }
+    .Ok(ReferralCode {
+        project_id: tenant,
+        code: code,
+        owner_user_id: owner,
+        created_s: now_s,
+    })
+}
+
+priv fn redeem_referral_tx(
+    mut db: bsqlite.Database,
+    tenant: str,
+    clean_code: str,
+    redeemer: str,
+    redemption_id: str,
+    reward_cents: i64,
+    now_s: i64,
+) -> Result<ReferralRedemption, str> needs { std.sys.Fs } {
+    let qp: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(clean_code),
+    ]
+    let owner = match try db.query_params("SELECT owner_user_id FROM support_referrals WHERE project_id = ? AND code = ?", qp) {
+        .Ok(rs) => {
+            if rs.rows.is_empty() {
+                return .Err("Referral code not found in tenant")
+            }
+            bloodkit.sqlite.row_str(rs.rows[0u64], 0u64)
+        }
+        .Err(_) => return .Err("Failed to look up referral code")
+    }
+    if ascii_lower_str(owner) == ascii_lower_str(redeemer) {
+        return .Err("Self-referral is not allowed")
+    }
+    let dp: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(redeemer),
+    ]
+    let dup = try db.query_params("SELECT 1 FROM support_referral_redemptions WHERE project_id = ? AND redeemer_user_id = ?", dp)
+    if dup is .Ok(rs) {
+        if !rs.rows.is_empty() {
+            return .Err("User has already redeemed a referral code")
+        }
+    }
+    let ip: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(tenant),
+        bloodkit.sqlite.sql_text(redemption_id),
+        bloodkit.sqlite.sql_text(clean_code),
+        bloodkit.sqlite.sql_text(owner),
+        bloodkit.sqlite.sql_text(redeemer),
+        bloodkit.sqlite.sql_int(reward_cents),
+        bloodkit.sqlite.sql_int(now_s),
+    ]
+    let ir: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params("INSERT INTO support_referral_redemptions (project_id, redemption_id, code, owner_user_id, redeemer_user_id, reward_cents, redeemed_s) VALUES (?, ?, ?, ?, ?, ?, ?)", ip)?)
+    } catch {
+        e => .Err(e)
+    }
+    if ir is .Err(_) {
+        return .Err("Duplicate referral redemption rejected")
+    }
+    .Ok(ReferralRedemption {
+        project_id: tenant.clone(),
+        redemption_id: redemption_id.clone(),
+        code: clean_code.clone(),
+        owner_user_id: owner,
+        redeemer_user_id: redeemer.clone(),
+        reward_cents: reward_cents,
+        redeemed_s: now_s,
+    })
+}
+
+/// Redeems a referral code with strict anti-self-referral and duplicate-redemption guards.
+pub fn redeem_referral_code(
+    mut db: bsqlite.Database,
+    project_id: str,
+    code: str,
+    redeemer_user_id: str,
+    reward_cents: i64,
+    now_s: i64,
+) -> Result<ReferralRedemption, str> needs { std.sys.Fs, std.sys.Random } {
+    let tenant = match validate_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let clean_code = ascii_upper_str(code.trim())
+    if clean_code.is_empty() || clean_code.len() > 32u64 || !is_safe_support_id(clean_code) {
+        return .Err("Invalid referral code")
+    }
+    let redeemer = redeemer_user_id.trim()
+    if !is_safe_support_id(redeemer) {
+        return .Err("Invalid redeemer_user_id")
+    }
+    if reward_cents < 0i64 || reward_cents > MAX_REWARD_CENTS {
+        return .Err("reward_cents out of range")
+    }
+    if now_s <= 0i64 {
+        return .Err("Timestamp must be positive")
+    }
+    let redemption_id = match gen_support_id("red_", 10u64, false) {
+        .Ok(id) => id
+        .Err(e) => return .Err(e)
+    }
+    let began = match support_tx_begin(mut db) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let res = redeem_referral_tx(mut db, tenant, clean_code, redeemer, redemption_id, reward_cents, now_s)
+    support_tx_end(mut db, began, res.is_ok())
+    res
+}

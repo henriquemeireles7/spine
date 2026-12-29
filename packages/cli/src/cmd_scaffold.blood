@@ -1,0 +1,396 @@
+namespace spine.cli
+
+priv fn dir_is_non_empty(dir: str) -> bool needs { std.sys.Fs } {
+    if !file_exists(dir) { return false }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return true }
+    !entries.is_empty()
+}
+
+pub fn write_file_ensuring_parent(path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent_ok = try {
+        let p = std.path.parent(path)?
+        if !p.is_empty() {
+            std.sys.Fs.make_dir_all(p)?
+        }
+        true
+    } catch {
+        std.NotFound { .. } => true
+        std.sys.IoError { .. } => false
+    }
+    if !parent_ok {
+        return .Err("failed to create parent directory for ${path}")
+    }
+    let wrote = try {
+        std.sys.write_text(path, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        return .Err("failed to write file ${path}")
+    }
+    .Ok(())
+}
+
+priv fn format_new_result(
+    manifest: SpineManifest,
+    target_dir: str,
+    files: [ScaffoldFile],
+    dry_run: bool,
+    as_json: bool,
+) -> str {
+    let plans: Vec<ScaffoldFilePlan> = []
+    for f in files {
+        plans.push(ScaffoldFilePlan { path: f.path.clone(), bytes: f.bytes })
+    }
+    if as_json {
+        let w = std.json.Writer.with_capacity(512u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("dry_run", dry_run)
+        w.field_str("slug", manifest.slug)
+        w.field_str("name", manifest.name)
+        w.field_str("profile", manifest.profile)
+        w.field_str("dag_layout", manifest.dag_layout)
+        w.field_str("target_dir", target_dir)
+        w.field_str("deploy_target", manifest.deploy_target)
+        w.field_str("dep_source", if manifest.git_tag.is_empty() { "workspace" } else { "git" })
+        w.field_u64("file_count", plans.len())
+        try { w.field_raw("modules", std.json.encode(manifest.modules))? } catch { std.json.Bad { .. } => () }
+        try { w.field_raw("files", std.json.encode(plans))? } catch { std.json.Bad { .. } => () }
+        w.end_object()
+        return w.finish()
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let action = if dry_run { "plan (dry-run)" } else { "created" }
+    out.push_str("spine new: ${action} '${manifest.name}' (${manifest.slug}, profile=${manifest.profile}, layout=5-tier-dag) -> ${target_dir}\n")
+    for p in plans {
+        out.push_str("  - ${p.path} (${p.bytes} bytes)\n")
+    }
+    if manifest.git_tag.is_empty() {
+        out.push_str("note: spine packages resolve as workspace members, so add this app to a spine workspace.blood; for a standalone app pass --git-tag <release> and run `blood pkg lock`\n")
+    } else {
+        out.push_str("next: cd into the app and run `blood pkg lock`, then `blood check .`\n")
+        out.push_str("note: `blood pkg lock` runs git with a clean environment, so a private spine repo needs GitHub sign-in in your git config (for example `gh auth setup-git`); without it the lock stops at \"git failed\"\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_safe_display_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 || b == 34u8 || b == 36u8 || b == 60u8 || b == 62u8 || b == 92u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn resolve_new_manifest(args: [str]) -> Result<(SpineManifest, str), getzeny.mcp_kit.CliError> {
+    let pos = extract_positionals(args)
+    if pos.len() < 2u64 {
+        return .Err(make_cli_error(
+            "missing_slug",
+            "`spine new` requires an app <slug>",
+            "Usage: spine new <slug> --name \"App Name\" --out PATH --profile site|tool|desktop|saas|ai|media [--dry-run] [--force]",
+        ))
+    }
+    let slug = pos[1u64].trim()
+    if !is_valid_slug(slug) {
+        return .Err(make_cli_error(
+            "invalid_slug",
+            "Slug '${slug}' must be 2..48 chars, start with a-z, contain only lowercase a-z0-9-, and have no path traversal",
+            "Pass a clean slug such as 'acme-app' or 'my-site'",
+        ))
+    }
+    let profile = match getzeny.mcp_kit.flag_value(args, "--profile") {
+        .Some(p) => p.trim().lower()
+        .None => return .Err(make_cli_error(
+            "missing_profile",
+            "`spine new` requires --profile",
+            "Pass --profile site|tool|desktop|saas|ai|media",
+        ))
+    }
+    if !is_valid_profile(profile) {
+        return .Err(make_cli_error(
+            "invalid_profile",
+            "Unknown profile '${profile}'",
+            "Choose one of: site, tool, desktop, saas, ai, media",
+        ))
+    }
+    let target_dir = resolve_project_dir(args, slug.clone())
+    if !getzeny.macos_shell.is_safe_fs_path(target_dir) {
+        return .Err(make_cli_error(
+            "unsafe_target_dir",
+            "Target directory '${target_dir}' contains path traversal or control characters",
+            "Pass a safe --out or --dir path without '..' segments",
+        ))
+    }
+    let display_name = match getzeny.mcp_kit.flag_value(args, "--name") {
+        .Some(n) => if n.trim().is_empty() { slug_to_display_name(slug) } else { n.trim() }
+        .None => slug_to_display_name(slug)
+    }
+    if !is_safe_display_name(display_name) {
+        return .Err(make_cli_error(
+            "invalid_display_name",
+            "Display name '${display_name}' contains quotes, backslashes, interpolation, HTML brackets, or control characters",
+            "Pass a plain display name such as --name \"Acme App\"",
+        ))
+    }
+    let git_tag = match getzeny.mcp_kit.flag_value(args, "--git-tag") {
+        .Some(t) => t.trim()
+        .None => ""
+    }
+    if !git_tag.is_empty() && !getzeny.macos_shell.is_safe_version(git_tag) {
+        return .Err(make_cli_error(
+            "invalid_git_tag",
+            "Git tag '${git_tag}' contains unsafe characters",
+            "Pass a semver tag like --git-tag v1.0.0",
+        ))
+    }
+    let manifest = SpineManifest {
+        schema: SPINE_SCHEMA_VERSION,
+        dag_layout: SPINE_DAG_VERSION,
+        slug: slug.clone(),
+        name: display_name,
+        version: "0.1.0",
+        profile: profile.clone(),
+        modules: default_modules_for_profile(profile),
+        deploy_target: default_deploy_target_for_profile(profile),
+        bundle_id: "com.getzeny.${slug}",
+        money_gated: true,
+        git_tag: git_tag,
+    }
+    .Ok((manifest, target_dir))
+}
+
+priv fn write_scaffold_files_cached(target_dir: str, files: [ScaffoldFile]) -> Result<(), str> needs { std.sys.Fs } {
+    let ensured_dirs: Vec<str> = []
+    for f in files {
+        let full = std.path.join(target_dir, f.path)
+        let parent = try { std.path.parent(full)? } catch { std.NotFound { .. } => "" }
+        if !parent.is_empty() && !vec_contains_str(ensured_dirs.view_of(), parent) {
+            let mk_ok = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !mk_ok {
+                return .Err("failed to create parent directory for ${full}")
+            }
+            ensured_dirs.push(parent)
+        }
+        let wrote = try {
+            std.sys.write_text(full, f.content)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            return .Err("failed to write file ${full}")
+        }
+    }
+    .Ok(())
+}
+
+pub fn cmd_new(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    let dry_run = getzeny.mcp_kit.has_flag(args, "--dry-run")
+    let force = getzeny.mcp_kit.has_flag(args, "--force")
+    let (manifest, target_dir) = match resolve_new_manifest(args) {
+        .Ok(pair) => pair
+        .Err(err) => return fail_output(err, as_json)
+    }
+    if !dry_run && !force && dir_is_non_empty(target_dir) {
+        return fail_output(make_cli_error(
+            "target_dir_not_empty",
+            "Target directory '${target_dir}' already exists and is not empty",
+            "Pass --force to overwrite or choose an empty --out path",
+        ), as_json)
+    }
+    let files = build_scaffold_files(manifest)
+    if !dry_run {
+        if write_scaffold_files_cached(target_dir, files.view_of()) is .Err(e) {
+            return fail_output(make_cli_error(
+                "scaffold_write_failed",
+                e,
+                "Verify directory permissions for '${target_dir}'",
+            ), as_json)
+        }
+    }
+    CliOutput {
+        code: 0u8,
+        body: format_new_result(manifest, target_dir, files.view_of(), dry_run, as_json),
+    }
+}
+
+priv fn patch_package_blood_dep(pkg_text: str, pkg_name: str, dep_line: str) -> (bool, str) {
+    if dep_line.is_empty() || pkg_text.contains("name: \"${pkg_name}\"") {
+        return (false, pkg_text.clone())
+    }
+    // Insert at the end of the deps list itself, never into a later grants list.
+    let deps_at: u64 = try { pkg_text.find("    deps: [\n")? } catch { std.NotFound { .. } => return (false, pkg_text.clone()) }
+    let tail = pkg_text[deps_at..pkg_text.len()].clone()
+    let close_at: u64 = try { tail.find("\n    ]\n")? } catch { std.NotFound { .. } => return (false, pkg_text.clone()) }
+    let cut = deps_at + close_at + 1u64
+    let before = pkg_text[0u64..cut].clone()
+    let after = pkg_text[cut..pkg_text.len()].clone()
+    (true, ensure_root_grants(widen_package_caps("${before}${dep_line}\n${after}", dep_line)))
+}
+
+priv fn add_module_deps(pkg_text: str, module: str, git_tag: str) -> (bool, str) {
+    let text = pkg_text.clone()
+    let changed = false
+    if module_needs_core(module, git_tag) {
+        for name in core_dep_names() {
+            let (c, next) = patch_package_blood_dep(text, name, core_dep_line(name, git_tag))
+            if c {
+                changed = true
+                text = next
+            }
+        }
+        for name in module_peer_deps(module) {
+            let (c, next) = patch_package_blood_dep(text, name, peer_dep_line(name, git_tag))
+            if c {
+                changed = true
+                text = next
+            }
+        }
+    }
+    let (c, next) = patch_package_blood_dep(text, module_package_name(module), module_dep_line(module, git_tag))
+    if c {
+        return (true, next)
+    }
+    (changed, text)
+}
+
+priv fn format_add_result(
+    module: str,
+    dir: str,
+    already_present: bool,
+    stub_path: str,
+    stub_will_create: bool,
+    dep_added: bool,
+    dry_run: bool,
+    modules: Vec<str>,
+    as_json: bool,
+) -> str {
+    if as_json {
+        let w = std.json.Writer.with_capacity(320u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("dry_run", dry_run)
+        w.field_str("dir", dir)
+        w.field_str("module", module)
+        w.field_bool("already_present", already_present)
+        w.field_bool("dep_added", dep_added)
+        w.field_str("stub_path", stub_path)
+        w.field_bool("stub_created", stub_will_create)
+        try { w.field_raw("modules", std.json.encode(modules))? } catch { std.json.Bad { .. } => () }
+        w.end_object()
+        return w.finish()
+    }
+    let mode = if dry_run { "plan (dry-run)" } else if already_present { "already enabled" } else { "added" }
+    "spine add: ${mode} module '${module}' in ${dir} (stub=${stub_path}, dep_added=${dep_added})"
+}
+
+priv fn persist_add_changes(
+    dir: str,
+    manifest_file: str,
+    updated: SpineManifest,
+    write_manifest: bool,
+    pkg_path: str,
+    dep_changed: bool,
+    next_pkg: str,
+    stub_abs: str,
+    write_stub: bool,
+    stub_content: str,
+) -> Result<(), getzeny.mcp_kit.CliError> needs { std.sys.Fs } {
+    if write_manifest {
+        let m_path = std.path.join(dir, manifest_file)
+        let encoded = if manifest_file == "spine.json" { encode_manifest_pretty(updated) } else { encode_manifest_toml(updated) }
+        if write_file_ensuring_parent(m_path, encoded) is .Err(e) {
+            return .Err(make_cli_error("manifest_write_failed", e, "Check write permissions on ${manifest_file}"))
+        }
+    }
+    if dep_changed {
+        if write_file_ensuring_parent(pkg_path, next_pkg) is .Err(e) {
+            return .Err(make_cli_error("package_write_failed", e, "Check write permissions on package.blood"))
+        }
+    }
+    if write_stub {
+        if write_file_ensuring_parent(stub_abs, stub_content) is .Err(e) {
+            return .Err(make_cli_error("stub_write_failed", e, "Check write permissions in '${dir}'"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn cmd_add(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    let dry_run = getzeny.mcp_kit.has_flag(args, "--dry-run")
+    let pos = extract_positionals(args)
+    if pos.len() < 2u64 {
+        return fail_output(make_cli_error(
+            "missing_module",
+            "`spine add` requires a module name",
+            "Usage: spine add <ui|flows|auth|pay|macos|observe|contract|guard|ai|media> [--dir PATH] [--dry-run]",
+        ), as_json)
+    }
+    let module = pos[1u64].trim().lower()
+    if !is_valid_module(module) {
+        return fail_output(make_cli_error(
+            "unknown_module",
+            "Module '${module}' is not a supported spine module",
+            "Choose one of: ui, flows, auth, pay, macos, observe, contract, guard, ai, media",
+        ), as_json)
+    }
+    let dir = resolve_project_dir(args, ".")
+    let (manifest, manifest_file) = match read_manifest_with_source(dir) {
+        .Ok(pair) => pair
+        .Err(err) => return fail_output(err, as_json)
+    }
+    let pkg_path = std.path.join(dir, "package.blood")
+    let pkg_text = read_text_quiet(pkg_path)
+    if pkg_text.is_empty() {
+        return fail_output(make_cli_error(
+            "missing_package_blood",
+            "No readable package.blood found in '${dir}'",
+            "Ensure '${pkg_path}' exists before running `spine add`",
+        ), as_json)
+    }
+    let already = vec_contains_str(manifest.modules.view_of(), module)
+    let next_modules = manifest.modules.clone()
+    if !already { next_modules.push(module.clone()) }
+    let updated = SpineManifest {
+        schema: manifest.schema.clone(),
+        dag_layout: manifest.dag_layout.clone(),
+        slug: manifest.slug.clone(),
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        profile: manifest.profile.clone(),
+        modules: next_modules,
+        deploy_target: manifest.deploy_target.clone(),
+        bundle_id: manifest.bundle_id.clone(),
+        money_gated: manifest.money_gated,
+        git_tag: manifest.git_tag.clone(),
+    }
+    let (dep_changed, next_pkg) = add_module_deps(pkg_text, module, updated.git_tag)
+    let (stub_rel, stub_content) = module_stub_file(updated, module)
+    let stub_abs = std.path.join(dir, stub_rel)
+    let will_create_stub = !stub_rel.is_empty() && !file_exists(stub_abs)
+    if !dry_run {
+        if persist_add_changes(dir, manifest_file, updated, !already, pkg_path, dep_changed, next_pkg, stub_abs, will_create_stub, stub_content) is .Err(err) {
+            return fail_output(err, as_json)
+        }
+    }
+    CliOutput {
+        code: 0u8,
+        body: format_add_result(module, dir, already, stub_rel, will_create_stub, dep_changed, dry_run, updated.modules.clone(), as_json),
+    }
+}

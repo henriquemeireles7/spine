@@ -1,0 +1,293 @@
+namespace getzeny.flows
+
+// Speed-round harness: what an app waits for on every workflow step is
+// create -> transition -> outbox drain against a WAL file that keeps growing.
+test "bench flows WAL create transition drain throughput" {
+    provide { std.sys.Host } {
+        let ids = list_blueprint_ids()
+        let wf_id = ids[0u64].clone()
+        let .Some(spec) = get_blueprint(wf_id) else {
+            assert false
+            return
+        }
+        let compiled = compile_blueprint(wf_id)?
+        let first_role = if spec.roles.is_empty() { "admin" } else { spec.roles[0u64].clone() }
+        let picked_action = ""
+        let picked_role = first_role.clone()
+        let needs_money = false
+        for tr in spec.transitions {
+            if tr.from == spec.initial_state && !tr.by_clock && !tr.allowed_roles.is_empty() {
+                picked_action = tr.action.clone()
+                picked_role = tr.allowed_roles[0u64].clone()
+                needs_money = tr.requires_money_approval
+                break
+            }
+        }
+        assert !picked_action.is_empty()
+
+        let tmp = std.r#test.TempDir.with_prefix("spine-flows-bench-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let samples: Vec<u64> = []
+        let trial = 0u64
+        while trial < 5u64 {
+            {
+                let db_path = std.path.join(std.test.TempDir.path(tmp), "bench-${trial}.db")
+                let s = SpineFlowStore.open_wal(db_path)?
+                defer SpineFlowStore.close(move s)
+                let n = 400u64
+                let t0 = std.sys.Clock.now()
+                let i = 0u64
+                let delivered: u64 = 0u64
+                let create_ns = 0u64
+                let trans_ns = 0u64
+                let drain_ns = 0u64
+                while i < n {
+                    let now = 1_700_000_000_000i64 + (i * 1_000u64).to_i64()
+                    let ta = std.sys.Clock.now()
+                    let created = s.create_instance(
+                        compiled,
+                        bloodflows.core.CreateInstanceRequest {
+                            id: "inst-${i}",
+                            project_id: "proj-bench",
+                            actor_id: "user-a",
+                            actor_role: first_role.clone(),
+                            idempotency_key: "c-${i}",
+                            now_ms: now,
+                            is_test_mode: true,
+                            note: .None,
+                        },
+                    )?
+                    create_ns += std.sys.Clock.now() - ta
+                    let tb = std.sys.Clock.now()
+                    let exp_ver: Option<i64> = if spec.policy.require_version_match { .Some(created.instance.version) } else { .None }
+                    let _ = s.transition(
+                        compiled,
+                        bloodflows.core.TransitionRequest {
+                            instance_id: "inst-${i}",
+                            project_id: "proj-bench",
+                            action: picked_action.clone(),
+                            actor_id: "user-b",
+                            actor_role: picked_role.clone(),
+                            idempotency_key: "t-${i}",
+                            expected_rev: created.instance.rev,
+                            expected_version: exp_ver,
+                            now_ms: now + 10i64,
+                            money_approved: needs_money,
+                        },
+                    )?
+                    trans_ns += std.sys.Clock.now() - tb
+                    let tc = std.sys.Clock.now()
+                    let _ = s.drain_outbox("proj-bench", now + 20i64, 8u64, 1_000i64, true, |_item| {
+                        delivered += 1u64
+                        .Ok(())
+                    })?
+                    drain_ns += std.sys.Clock.now() - tc
+                    i += 1u64
+                }
+                let elapsed_us = (std.sys.Clock.now() - t0) / 1_000u64
+                assert delivered > 0u64
+                samples.push(elapsed_us / n)
+                std.sys.Stdio.eprintln("BENCH_SPLIT create_us=${create_ns / 1000u64 / n} transition_us=${trans_ns / 1000u64 / n} drain_us=${drain_ns / 1000u64 / n}")
+            }
+            trial += 1u64
+        }
+        std.sys.Stdio.eprintln("BENCH_FLOWS_STEP us_per_step=${samples[0u64]},${samples[1u64]},${samples[2u64]},${samples[3u64]},${samples[4u64]}")
+    }
+}
+
+priv fn run_wal_batch_us(
+    db_path: str,
+    compiled: bloodflows.core.CompiledWorkflow,
+    first_role: str,
+    picked_action: str,
+    picked_role: str,
+    needs_money: bool,
+    req_ver: bool,
+    steps: u64,
+    ckpt_every: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodflows.core.WorkflowError } {
+    let s = SpineFlowStore.open_wal(db_path)?
+    defer SpineFlowStore.close(move s)
+    s.checkpoint_every_drains = ckpt_every
+    let t0 = std.sys.Clock.now()
+    let i = 0u64
+    let delivered: u64 = 0u64
+    while i < steps {
+        let now = 1_700_000_000_000i64 + (i * 1_000u64).to_i64()
+        let created = s.create_instance(
+            compiled,
+            bloodflows.core.CreateInstanceRequest {
+                id: "ab-${i}",
+                project_id: "proj-ab",
+                actor_id: "user-a",
+                actor_role: first_role.clone(),
+                idempotency_key: "ab-c-${i}",
+                now_ms: now,
+                is_test_mode: true,
+                note: .None,
+            },
+        )?
+        let exp_ver: Option<i64> = if req_ver { .Some(created.instance.version) } else { .None }
+        let _ = s.transition(
+            compiled,
+            bloodflows.core.TransitionRequest {
+                instance_id: "ab-${i}",
+                project_id: "proj-ab",
+                action: picked_action.clone(),
+                actor_id: "user-b",
+                actor_role: picked_role.clone(),
+                idempotency_key: "ab-t-${i}",
+                expected_rev: created.instance.rev,
+                expected_version: exp_ver,
+                now_ms: now + 10i64,
+                money_approved: needs_money,
+            },
+        )?
+        let _ = s.drain_outbox("proj-ab", now + 20i64, 8u64, 1_000i64, true, |_item| {
+            delivered += 1u64
+            .Ok(())
+        })?
+        i += 1u64
+    }
+    assert delivered > 0u64
+    (std.sys.Clock.now() - t0) / 1_000u64 / steps
+}
+
+test "bench flows WAL checkpoint cadence vs per-drain interleaved A/B" {
+    provide { std.sys.Host } {
+        let ids = list_blueprint_ids()
+        let wf_id = ids[0u64].clone()
+        let .Some(spec) = get_blueprint(wf_id) else {
+            assert false
+            return
+        }
+        let compiled = compile_blueprint(wf_id)?
+        let first_role = if spec.roles.is_empty() { "admin" } else { spec.roles[0u64].clone() }
+        let picked_action = ""
+        let picked_role = first_role.clone()
+        let needs_money = false
+        for tr in spec.transitions {
+            if tr.from == spec.initial_state && !tr.by_clock && !tr.allowed_roles.is_empty() {
+                picked_action = tr.action.clone()
+                picked_role = tr.allowed_roles[0u64].clone()
+                needs_money = tr.requires_money_approval
+                break
+            }
+        }
+        assert !picked_action.is_empty()
+
+        let tmp = std.r#test.TempDir.with_prefix("spine-flows-ckpt-ab-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let every1: Vec<u64> = []
+        let cadence: Vec<u64> = []
+        let t = 0u64
+        while t < 5u64 {
+            let p_a = std.path.join(std.test.TempDir.path(tmp), "every1-${t}.db")
+            let p_b = std.path.join(std.test.TempDir.path(tmp), "cadence-${t}.db")
+            every1.push(run_wal_batch_us(p_a, compiled, first_role, picked_action, picked_role, needs_money, spec.policy.require_version_match, 30u64, 1u64)?)
+            cadence.push(run_wal_batch_us(p_b, compiled, first_role, picked_action, picked_role, needs_money, spec.policy.require_version_match, 30u64, DEFAULT_CHECKPOINT_EVERY_DRAINS)?)
+            t += 1u64
+        }
+        std.sys.Stdio.eprintln("BENCH_CKPT_AB per_drain_us=${every1[0u64]},${every1[1u64]},${every1[2u64]},${every1[3u64]},${every1[4u64]} cadence_us=${cadence[0u64]},${cadence[1u64]},${cadence[2u64]},${cadence[3u64]},${cadence[4u64]}")
+    }
+}
+
+priv fn push_flow_html_escaped_old(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    for b in raw {
+        match b {
+            38u8 => out.push_str("&amp;")
+            60u8 => out.push_str("&lt;")
+            62u8 => out.push_str("&gt;")
+            34u8 => out.push_str("&quot;")
+            39u8 => out.push_str("&#39;")
+            _ => out.push_byte(b)
+        }
+    }
+}
+
+priv fn render_timeline_html_old(model: bloodflows.adapters.TimelineViewModel) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + model.entries.len() * 160u64)
+    out.push_str("<ol class=\"spine-flow-timeline\" data-workflow=\"")
+    push_flow_html_escaped_old(mut out, model.workflow_id)
+    out.push_str("\" data-instance=\"")
+    push_flow_html_escaped_old(mut out, model.instance_id)
+    out.push_str("\">")
+    for e in model.entries {
+        out.push_str("<li class=\"spine-flow-event\" data-seq=\"")
+        out.push_u64(e.seq.to_u64())
+        out.push_str("\"><strong class=\"spine-flow-action\">")
+        push_flow_html_escaped_old(mut out, e.action)
+        out.push_str("</strong> <span class=\"spine-flow-state\">")
+        push_flow_html_escaped_old(mut out, e.to_state)
+        out.push_str("</span> <span class=\"spine-flow-actor\">")
+        push_flow_html_escaped_old(mut out, e.actor_id)
+        out.push_str("</span>")
+        if e.note is .Some(note) {
+            if !note.is_empty() {
+                out.push_str(" <span class=\"spine-flow-note\">")
+                push_flow_html_escaped_old(mut out, note)
+                out.push_str("</span>")
+            }
+        }
+        out.push_str("</li>")
+    }
+    out.push_str("</ol>")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+test "bench flows timeline html slice-copy vs per-byte interleaved A/B" {
+    provide { std.sys.Host } {
+        let entries: Vec<bloodflows.adapters.WorkflowTimelineEntry> = []
+        let k = 0u64
+        while k < 32u64 {
+            entries.push(bloodflows.adapters.WorkflowTimelineEntry {
+                seq: (k + 1u64).to_i64(),
+                at: 1_700_000_000_000i64 + (k * 1_000u64).to_i64(),
+                actor_id: "usr_founder_00000001",
+                actor_role: "admin",
+                action: "approve_milestone_step",
+                from_state: .Some("pending_review"),
+                to_state: "approved_ready_for_settlement",
+                by_clock: false,
+                note: .Some("Reviewed invoice batch & verified recipient <safe> checksum for settlement window."),
+            })
+            k += 1u64
+        }
+        let model = bloodflows.adapters.TimelineViewModel {
+            instance_id: "inst_01JQ8V9A7Z2M4N6P8Q0R2S4T6W",
+            workflow_id: "invoice_approval_v1",
+            state: "approved_ready_for_settlement",
+            total_events: 32u64,
+            entries: entries,
+        }
+        assert render_timeline_html(model) == render_timeline_html_old(model)
+
+        let iters = 600u64
+        let old_ns: Vec<u64> = []
+        let new_ns: Vec<u64> = []
+        let t = 0u64
+        while t < 5u64 {
+            let acc: u64 = 0u64
+            let a0 = std.sys.Clock.now()
+            let i = 0u64
+            while i < iters {
+                acc += render_timeline_html_old(model).len()
+                i += 1u64
+            }
+            let d_old = (std.sys.Clock.now() - a0) / iters
+            let b0 = std.sys.Clock.now()
+            let j = 0u64
+            while j < iters {
+                acc += render_timeline_html(model).len()
+                j += 1u64
+            }
+            let d_new = (std.sys.Clock.now() - b0) / iters
+            assert acc > 0u64
+            old_ns.push(d_old)
+            new_ns.push(d_new)
+            t += 1u64
+        }
+        std.sys.Stdio.eprintln("BENCH_TIMELINE_AB old_ns=${old_ns[0u64]},${old_ns[1u64]},${old_ns[2u64]},${old_ns[3u64]},${old_ns[4u64]} new_ns=${new_ns[0u64]},${new_ns[1u64]},${new_ns[2u64]},${new_ns[3u64]},${new_ns[4u64]}")
+    }
+}

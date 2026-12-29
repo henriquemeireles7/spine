@@ -1,0 +1,173 @@
+namespace getzeny.storage
+
+priv fn pack_test_vec4(a: f64, b: f64, c: f64, d: f64) -> Vec<u8> {
+    let vals: Vec<f64> = [a, b, c, d]
+    clot.lib.search.pack_f32_le(vals.view_of())
+}
+
+test "storage doc_index extracts HTML and CSV, runs hybrid FTS5+SIMD search, and detects stale embeddings" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        assert init_doc_search(mut db) is .Ok(true)
+
+        let html_bytes = std.bytes.of_str("<html><head><title>Invoice Q4</title></head><body><h1>Cloud Invoice</h1><p>Total due 420 USD for GPU cluster.</p></body></html>")
+        let (doc1, hash1) = match extract_and_index_document(
+            mut db,
+            "scaly",
+            "doc-inv-1",
+            "invoice.html",
+            "text/html",
+            html_bytes.view_of(),
+            1_000i64,
+        ) {
+            .Ok(pair) => pair
+            .Err(_) => { assert false; return }
+        }
+        assert doc1.kind == "html"
+        assert doc1.title == "Invoice Q4"
+        assert doc1.markdown.contains("Cloud Invoice")
+
+        let csv_bytes = std.bytes.of_str("item,amount\nMeta Ads,1200\nCreative Shoot,800\n")
+        let (doc2, hash2) = match extract_and_index_document(
+            mut db,
+            "scaly",
+            "doc-budget-2",
+            "budget.csv",
+            "text/csv",
+            csv_bytes.view_of(),
+            1_001i64,
+        ) {
+            .Ok(pair) => pair
+            .Err(_) => { assert false; return }
+        }
+        assert doc2.kind == "csv"
+        assert doc2.markdown.contains("Meta Ads")
+
+        // Before embedding, both documents show up as stale.
+        let stale0 = match list_stale_document_embeddings(mut db, "scaly") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert stale0.len() == 2u64
+
+        // Attach SIMD f32-LE vectors matching current content hashes.
+        let v1 = pack_test_vec4(1.0, 0.0, 0.0, 0.0)
+        let v2 = pack_test_vec4(0.0, 1.0, 0.0, 0.0)
+        assert upsert_document_embedding_scoped(mut db, "scaly", "doc-inv-1", v1.view_of(), 4u64, hash1, 1_002i64) is .Ok(true)
+        assert upsert_document_embedding_scoped(mut db, "scaly", "doc-budget-2", v2.view_of(), 4u64, hash2, 1_003i64) is .Ok(true)
+
+        let stale1 = match list_stale_document_embeddings(mut db, "scaly") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert stale1.is_empty()
+
+        // Hybrid search returns the GPU invoice first and isolates tenants.
+        let hits = match search_documents_hybrid(mut db, "scaly", "GPU cluster", v1.view_of(), 5u64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        assert !hits.is_empty()
+        assert hits[0u64].id == "doc-inv-1"
+
+        let other_tenant = match search_documents_hybrid(mut db, "eddy", "GPU cluster", v1.view_of(), 5u64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        assert other_tenant.is_empty()
+
+        // Updating doc1 content flips its content_hash so stale-embedding check catches it.
+        let updated_html = std.bytes.of_str("<html><head><title>Invoice Q4 Revised</title></head><body><p>Revised total 500 USD.</p></body></html>")
+        assert extract_and_index_document(
+            mut db,
+            "scaly",
+            "doc-inv-1",
+            "invoice.html",
+            "text/html",
+            updated_html.view_of(),
+            2_000i64,
+        ) is .Ok(_)
+
+        let stale2 = match list_stale_document_embeddings(mut db, "scaly") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert stale2.len() == 1u64
+        assert stale2[0u64] == "doc-inv-1"
+    }
+}
+
+test "attack: cross-tenant doc_id collision cannot overwrite or steal tenant documents or vectors" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        assert init_doc_search(mut db) is .Ok(true)
+
+        let a_bytes = std.bytes.of_str("# Alpha Secret\nConfidential tenant-a payroll ledger.")
+        let (_, hash_a) = match extract_and_index_document(
+            mut db,
+            "tenant-a",
+            "doc-1",
+            "payroll.md",
+            "text/markdown",
+            a_bytes.view_of(),
+            1_000i64,
+        ) {
+            .Ok(pair) => pair
+            .Err(_) => { assert false; return }
+        }
+        let va = pack_test_vec4(1.0, 0.0, 0.0, 0.0)
+        assert upsert_document_embedding_scoped(mut db, "tenant-a", "doc-1", va.view_of(), 4u64, hash_a, 1_001i64) is .Ok(true)
+
+        // Tenant B indexes the exact same raw doc_id "doc-1" with different content and vector.
+        let b_bytes = std.bytes.of_str("# Beta Public\nHarmless tenant-b marketing notes.")
+        let (_, hash_b) = match extract_and_index_document(
+            mut db,
+            "tenant-b",
+            "doc-1",
+            "notes.md",
+            "text/markdown",
+            b_bytes.view_of(),
+            2_000i64,
+        ) {
+            .Ok(pair) => pair
+            .Err(_) => { assert false; return }
+        }
+        let vb = pack_test_vec4(0.0, 1.0, 0.0, 0.0)
+        assert upsert_document_embedding_scoped(mut db, "tenant-b", "doc-1", vb.view_of(), 4u64, hash_b, 2_001i64) is .Ok(true)
+
+        // Tenant A's document and embedding MUST remain intact and readable only by Tenant A.
+        let hits_a = match search_documents_hybrid(mut db, "tenant-a", "payroll ledger", va.view_of(), 5u64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        assert hits_a.len() == 1u64
+        assert hits_a[0u64].id == "doc-1"
+        assert hits_a[0u64].snippet.contains("payroll ledger")
+
+        // Tenant B MUST NOT see Tenant A's payroll content, and sees only its own doc-1.
+        let leak_b = match search_documents_hybrid(mut db, "tenant-b", "payroll ledger", va.view_of(), 5u64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        for h in leak_b {
+            assert !h.snippet.contains("payroll ledger")
+        }
+        let hits_b = match search_documents_hybrid(mut db, "tenant-b", "marketing notes", vb.view_of(), 5u64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        assert hits_b.len() == 1u64
+        assert hits_b[0u64].id == "doc-1"
+        assert hits_b[0u64].snippet.contains("marketing notes")
+
+        // Tenant B cannot write an embedding for a doc_id that only exists in Tenant A.
+        assert extract_and_index_document(mut db, "tenant-a", "only-a", "a.md", "text/markdown", a_bytes.view_of(), 2_002i64).is_ok()
+        assert upsert_document_embedding_scoped(mut db, "tenant-b", "only-a", vb.view_of(), 4u64, hash_a, 2_003i64).is_err()
+
+        // Unscoped upsert_document_embedding fails closed; protected system/ prefix still blocked.
+        assert upsert_document_embedding(mut db, "doc-1", vb.view_of(), 4u64, hash_a, 2_004i64).is_err()
+        assert extract_and_index_document(mut db, "tenant-a", "system/prompt", "sys.md", "text/markdown", a_bytes.view_of(), 2_005i64).is_err()
+    }
+}

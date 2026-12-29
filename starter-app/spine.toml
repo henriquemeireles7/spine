@@ -1,0 +1,13 @@
+# Spine project manifest (5-Tier Strict One-Way DAG)
+[spine]
+schema = "spine.manifest.v1"
+dag_layout = "5-tier-one-way-dag.v1"
+slug = "starter-app"
+name = "Starter App"
+version = "1.0.0"
+profile = "saas"
+modules = ["ui", "flows", "auth", "pay", "macos", "observe", "contract", "guard"]
+deploy_target = "bloodserver"
+bundle_id = "com.getzeny.starter-app"
+money_gated = true
+git_tag = ""

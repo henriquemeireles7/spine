@@ -1,0 +1,105 @@
+namespace spine.cli
+
+priv fn git_cmd(argv: Vec<str>) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    dispatch_cli(argv.view_of())
+}
+
+priv fn count_of(text: str, needle: str) -> u64 {
+    text.split(needle).len() - 1u64
+}
+
+priv fn index_of_text(text: str, needle: str) -> u64 {
+    try { text.find(needle)? } catch { std.NotFound { .. } => text.len() }
+}
+
+priv fn all_table_grants() -> str {
+    let out = ""
+    for owner in grant_owners() {
+        for line in package_grant_lines(owner) {
+            out = "${out}${line}\n"
+        }
+    }
+    out
+}
+
+test "26 spine new --git-tag writes the root grants a standalone app needs, one per package" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-git-new")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let target = std.path.join(root, "acme")
+        let res = git_cmd(["new", "acme", "--out", target.clone(), "--profile", "saas", "--git-tag", "v1.0.0", "--json"])
+        assert res.code == 0u8
+        assert res.body.contains("\"dep_source\":\"git\"")
+        let pkg = read_text_quiet(std.path.join(target, "package.blood"))
+        assert pkg.contains("    grants: [\n")
+        // Blood refuses a manifest that grants the same package twice; count each leaf directly.
+        for leaf in ["bloodkit.http", "tls", "tls.io", "bloodkit.sqlite", "bloodflows.adapters", "bloodkit.mcp", "bloodkit.otel_sink", "bloodkit.vault", "bloodkit.visual", "bloodkit.extract", "bloodkit.search", "bloodkit.browser", "bloodkit.crawl", "bloodkit.resilience", "bloodkit.queue"] {
+            assert count_of(pkg, "\"${leaf}\"]") == 1u64
+        }
+        assert pkg.contains("path: \"packages/ui\" }, caps: [.Fs, .Stdio] }")
+        assert pkg.contains("path: \"packages/connectors\" }, caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }")
+        assert index_of_text(pkg, "name: \"getzeny.support\"") < index_of_text(pkg, "    grants: [")
+        let main_src = read_text_quiet(std.path.join(target, "app/main.blood"))
+        assert main_src.contains("needs { std.sys.Env, std.sys.Stdio }")
+        // A private repo fetch fails as a bare "git failed"; the human output says how to fix it.
+        let human = git_cmd(["new", "acme2", "--out", std.path.join(root, "acme2"), "--profile", "site", "--git-tag", "v1.0.0"])
+        assert human.code == 0u8
+        assert human.body.contains("blood pkg lock")
+        assert human.body.contains("gh auth setup-git")
+
+        let ws = std.path.join(root, "ws-app")
+        let ws_res = git_cmd(["new", "ws-app", "--out", ws.clone(), "--profile", "saas", "--json"])
+        assert ws_res.body.contains("\"dep_source\":\"workspace\"")
+        assert !read_text_quiet(std.path.join(ws, "package.blood")).contains("grants:")
+    }
+}
+
+test "27 spine add on a git app adds the shared core, widens caps and keeps deps out of grants" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-git-add")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let proj = std.path.join(root, "site-pay")
+        assert git_cmd(["new", "site-pay", "--out", proj.clone(), "--profile", "site", "--git-tag", "v1.0.0"]).code == 0u8
+        let first = git_cmd(["add", "pay", "--dir", proj.clone(), "--json"])
+        assert first.code == 0u8
+        assert first.body.contains("\"dep_added\":true")
+        let pkg = read_text_quiet(std.path.join(proj, "package.blood"))
+        let grants_at = index_of_text(pkg, "    grants: [")
+        assert grants_at < pkg.len()
+        for name in ["bsqlite", "getzeny.web_core", "getzeny.otel", "getzeny.connectors", "getzeny.payments"] {
+            let at = index_of_text(pkg, "name: \"${name}\"")
+            assert at < grants_at
+        }
+        assert pkg.contains("    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]\n")
+        assert count_of(pkg, "\"bloodkit.extract\"]") == 1u64
+        assert count_of(pkg, "\"bloodkit.visual\"]") == 1u64
+
+        let again = git_cmd(["add", "pay", "--dir", proj.clone(), "--json"])
+        assert again.code == 0u8
+        assert again.body.contains("\"dep_added\":false")
+        assert read_text_quiet(std.path.join(proj, "package.blood")) == pkg
+    }
+}
+
+test "28 grant table covers every capped git dep in each spine package manifest" {
+    provide { std.sys.Host } {
+        let table = all_table_grants()
+        let dirs = ["web-core", "flows", "mcp-kit", "otel", "ui", "connectors", "jobs", "storage"]
+        for d in dirs {
+            let manifest = read_text_quiet("packages/${d}/package.blood")
+            assert !manifest.is_empty()
+            for line in manifest.split("\n") {
+                if !line.contains("source: .Git") || line.contains("caps: []") { continue }
+                let name_at = index_of_text(line, "name: \"") + 7u64
+                let rest = line[name_at..line.len()].clone()
+                let dep = rest[0u64..index_of_text(rest, "\"")].clone()
+                if !dep.starts_with("bloodkit.") && !dep.starts_with("bloodflows.") { continue }
+                assert table.contains("\"${dep}\"]")
+            }
+        }
+    }
+}

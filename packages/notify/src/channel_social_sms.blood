@@ -1,0 +1,334 @@
+namespace getzeny.notify
+
+// ---------------------------------------------------------------------------
+// Instagram / Meta DM Adapter & SMS (Twilio / Telnyx) Compliance Adapter
+// ---------------------------------------------------------------------------
+
+priv const TWILIO_API_BASE: str = "https://api.twilio.com/2010-04-01/Accounts"
+priv const TELNYX_MESSAGES_URL: str = "https://api.telnyx.com/v2/messages"
+
+priv struct IgMsgFields {
+    raw_sender: str = ""
+    recipient_id: str = ""
+    ext_id: str = ""
+    reply_to: str = ""
+    text_body: str = ""
+    ts: i64 = 0i64
+    has_msg: bool = false
+}
+
+priv fn scan_ig_message_obj(mc: std.json.Cursor, mut out: IgMsgFields) {
+    out.has_msg = true
+    let c = mc
+    while (try { c.next_field()? } catch { std.json.Bad { .. } => .None }) is .Some(mf) {
+        if json_key_eq(mf.key_raw, "mid") || (json_key_eq(mf.key_raw, "id") && out.ext_id.is_empty()) {
+            out.ext_id = cursor_as_str_or_empty(mf.value)
+        } else if json_key_eq(mf.key_raw, "text") {
+            out.text_body = cursor_as_str_or_empty(mf.value)
+        } else if json_key_eq(mf.key_raw, "reply_to") {
+            let rmid = cursor_str_field(mf.value, "mid")
+            out.reply_to = if rmid.is_empty() { cursor_str_field(mf.value, "id").trim() } else { rmid.trim() }
+        }
+    }
+}
+
+priv fn extract_ig_fields(payload_json: str, now_s: i64) -> Result<IgMsgFields, str> {
+    let cur = std.json.Cursor.new(payload_json.trim())
+    let entries = match cursor_opt_field(cur, "entry") { .Some(c) => c, .None => return .Err("ig_dm webhook missing entry array") }
+    let entry = match cursor_first_elem(mut entries) { .Some(c) => c, .None => return .Err("ig_dm webhook entry array is empty") }
+    let messaging = match cursor_opt_field(entry, "messaging") { .Some(c) => c, .None => return .Err("ig_dm webhook missing messaging array") }
+    let item = match cursor_first_elem(mut messaging) { .Some(c) => c, .None => return .Err("ig_dm webhook messaging array is empty") }
+    let out = IgMsgFields { ts: now_s }
+    let ic = item
+    while (try { ic.next_field()? } catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "sender") { out.raw_sender = cursor_str_field(f.value, "id") }
+        else if json_key_eq(f.key_raw, "recipient") { out.recipient_id = cursor_str_field(f.value, "id").trim() }
+        else if json_key_eq(f.key_raw, "timestamp") { out.ts = parse_cursor_ts(f.value, now_s) }
+        else if json_key_eq(f.key_raw, "message") { scan_ig_message_obj(f.value, mut out) }
+    }
+    if !out.has_msg { return .Err("ig_dm webhook missing message object") }
+    .Ok(out)
+}
+
+/// Verifies `X-Hub-Signature-256` and parses an Instagram / Meta DM inbound webhook payload.
+pub fn parse_ig_dm_webhook(
+    project_id: str,
+    app_secret: str,
+    sig_header: str,
+    payload_json: str,
+    now_s: i64,
+) -> Result<ChannelInboundEvent, str> {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    if !verify_meta_signature(app_secret, sig_header, payload_json) {
+        return .Err("invalid_meta_webhook_signature")
+    }
+    let parsed = extract_ig_fields(payload_json, now_s)?
+    let sender_id = validate_safe_id(parsed.raw_sender, "ig sender id")?
+    let clean_ext = parsed.ext_id.trim()
+    if has_ctl_or_crlf(clean_ext) || clean_ext.len() > 256u64 { return .Err("invalid ig_dm message id") }
+    .Ok(ChannelInboundEvent {
+        project_id: tenant,
+        channel: "ig_dm",
+        provider: "meta_ig",
+        external_id: clean_ext,
+        in_reply_to: parsed.reply_to,
+        sender: sender_id,
+        recipient: parsed.recipient_id,
+        subject: "",
+        text: parsed.text_body.trim(),
+        raw_text: parsed.text_body,
+        timestamp_s: parsed.ts,
+        auto_action: "",
+    })
+}
+
+/// Builds an audited Instagram / Meta DM outbound request (defaults to `dry_run = true`).
+pub fn build_ig_dm_outbound_request(
+    ig_account_id: str,
+    access_token: str,
+    msg: ChannelMessage,
+) -> Result<getzeny.connectors.OutboundRequest, str> {
+    let tenant = getzeny.web_core.require_tenant(msg.project_id)?
+    if msg.channel.trim().lower() != "ig_dm" {
+        return .Err("channel must be 'ig_dm'")
+    }
+    let acct = validate_safe_id(ig_account_id, "ig_account_id")?
+    let recip = validate_safe_id(msg.recipient, "ig recipient id")?
+    if has_ctl_or_crlf(access_token) { return .Err("access_token contains control bytes") }
+    if !msg.dry_run && access_token.trim().is_empty() {
+        return .Err("live ig_dm send requires non-empty access_token")
+    }
+    let txt = msg.body_text.trim()
+    if txt.is_empty() || txt.len() > 1000u64 {
+        return .Err("ig_dm body_text must be 1..1000 bytes")
+    }
+    let idem = resolve_channel_idem(tenant, "ig_dm", recip, txt, msg.idempotency_key)?
+    let w = std.json.Writer.with_capacity(160u64 + txt.len())
+    w.begin_object()
+    w.key("recipient")
+    w.begin_object()
+    w.field_str("id", recip)
+    w.end_object()
+    w.key("message")
+    w.begin_object()
+    w.field_str("text", txt)
+    w.end_object()
+    w.end_object()
+    .Ok(build_json_post_request("${META_GRAPH_BASE}/${acct}/messages", access_token, idem, w.finish(), msg.dry_run))
+}
+
+// ---------------------------------------------------------------------------
+// SMS Adapter (Twilio / Telnyx Wire Formats + STOP/HELP Compliance)
+// ---------------------------------------------------------------------------
+
+priv fn clean_sms_keyword(text: str) -> str {
+    let t = text.trim()
+    let end = t.len()
+    while end > 0u64 {
+        let b = t.byte(end - 1u64)
+        if b == 46u8 || b == 33u8 || b == 63u8 || b == 44u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    t[0u64..end].trim().upper()
+}
+
+/// Returns true if an inbound SMS text is a CTIA/TCPA mandatory opt-out keyword.
+pub fn is_sms_stop_keyword(text: str) -> bool {
+    let kw = clean_sms_keyword(text)
+    kw == "STOP"
+        || kw == "STOPALL"
+        || kw == "UNSUBSCRIBE"
+        || kw == "CANCEL"
+        || kw == "END"
+        || kw == "QUIT"
+}
+
+/// Returns true if an inbound SMS text requests HELP/INFO compliance instructions.
+pub fn is_sms_help_keyword(text: str) -> bool {
+    let kw = clean_sms_keyword(text)
+    kw == "HELP" || kw == "INFO"
+}
+
+/// Formats a compliant SMS HELP auto-reply message.
+pub fn build_sms_help_reply(brand_name: str, support_contact: str) -> str {
+    let brand = if brand_name.trim().is_empty() { "Support" } else { brand_name.trim() }
+    let contact = if support_contact.trim().is_empty() { "help@getzeny.com" } else { support_contact.trim() }
+    "${brand}: Help & support at ${contact}. Reply STOP to unsubscribe. Msg & data rates may apply."
+}
+
+priv fn parse_sms_form(payload: str) -> (str, str, str, str) {
+    let params = getzeny.web_core.parse_query_params(payload)
+    let from = ""
+    let to = ""
+    let body = ""
+    let sid = ""
+    for pair in params {
+        if pair.0 == "From" || pair.0 == "from" { from = pair.1.clone() }
+        else if pair.0 == "To" || pair.0 == "to" { to = pair.1.clone() }
+        else if pair.0 == "Body" || pair.0 == "body" || pair.0 == "text" { body = pair.1.clone() }
+        else if pair.0 == "MessageSid" || pair.0 == "SmsSid" || pair.0 == "id" { sid = pair.1.clone() }
+    }
+    (from, to, body, sid)
+}
+
+priv fn parse_telnyx_payload(pc: std.json.Cursor) -> (str, str, str, str, str) {
+    let from = ""
+    let to = ""
+    let body = ""
+    let sid = ""
+    let c = pc
+    while (try { c.next_field()? } catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "from") {
+            from = cursor_str_field(f.value, "phone_number")
+        } else if json_key_eq(f.key_raw, "to") {
+            let tarr = f.value
+            if cursor_first_elem(mut tarr) is .Some(first) {
+                to = cursor_str_field(first, "phone_number")
+            }
+        } else if json_key_eq(f.key_raw, "text") || (json_key_eq(f.key_raw, "body") && body.is_empty()) {
+            body = cursor_as_str_or_empty(f.value)
+        } else if json_key_eq(f.key_raw, "id") {
+            sid = cursor_as_str_or_empty(f.value)
+        }
+    }
+    (from, to, body, sid, "telnyx")
+}
+
+priv fn parse_sms_json(payload: str) -> Result<(str, str, str, str, str), str> {
+    let cur = std.json.Cursor.new(payload)
+    let k = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("invalid inbound sms json") }
+    if k != std.json.Kind.Object { return .Err("inbound sms json must be an object") }
+    let from = ""
+    let to = ""
+    let body = ""
+    let sid = ""
+    let c = cur
+    while (try { c.next_field()? } catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "data") {
+            if cursor_opt_field(f.value, "payload") is .Some(pc) {
+                return .Ok(parse_telnyx_payload(pc))
+            }
+        } else if json_key_eq(f.key_raw, "From") || json_key_eq(f.key_raw, "from") {
+            from = cursor_as_str_or_empty(f.value)
+        } else if json_key_eq(f.key_raw, "To") || json_key_eq(f.key_raw, "to") {
+            to = cursor_as_str_or_empty(f.value)
+        } else if json_key_eq(f.key_raw, "Body") || json_key_eq(f.key_raw, "body") || json_key_eq(f.key_raw, "text") {
+            body = cursor_as_str_or_empty(f.value)
+        } else if json_key_eq(f.key_raw, "MessageSid") || json_key_eq(f.key_raw, "id") {
+            sid = cursor_as_str_or_empty(f.value)
+        }
+    }
+    .Ok((from, to, body, sid, "twilio"))
+}
+
+/// Parses inbound SMS (Twilio form-urlencoded/JSON or Telnyx JSON), auto-suppresses STOP keywords
+/// into `notify_suppressions`, and flags HELP keywords for auto-reply.
+pub fn parse_inbound_sms_webhook(
+    mut db: bsqlite.Database,
+    project_id: str,
+    payload: str,
+    now_s: i64,
+) -> Result<ChannelInboundEvent, str> needs { std.sys.Fs } {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let trimmed = payload.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_INBOUND_PAYLOAD_BYTES {
+        return .Err("inbound sms payload empty or exceeds size limit")
+    }
+    let (raw_from, raw_to, body, ext_id, provider) = if trimmed.starts_with("{") {
+        parse_sms_json(trimmed)?
+    } else {
+        let (f, t, b, s) = parse_sms_form(trimmed)
+        (f, t, b, s, "twilio")
+    }
+    let sender = normalize_phone_e164(raw_from)?
+    let recipient = if raw_to.trim().is_empty() { "" } else { normalize_phone_e164(raw_to)? }
+    if has_ctl_or_crlf(ext_id) || ext_id.len() > 256u64 {
+        return .Err("invalid sms message id")
+    }
+    let action = if is_sms_stop_keyword(body) {
+        suppress_channel_recipient(mut db, tenant, "sms", sender, "sms_stop_keyword", now_s)?
+        "suppressed_stop"
+    } else if is_sms_help_keyword(body) {
+        "help_reply_requested"
+    } else {
+        ""
+    }
+    .Ok(ChannelInboundEvent {
+        project_id: tenant,
+        channel: "sms",
+        provider: provider,
+        external_id: ext_id.trim(),
+        in_reply_to: "",
+        sender: sender,
+        recipient: recipient,
+        subject: "",
+        text: body.trim(),
+        raw_text: body,
+        timestamp_s: now_s,
+        auto_action: action,
+    })
+}
+
+/// Builds an audited Twilio or Telnyx outbound SMS request (defaults to `dry_run = true`).
+pub fn build_sms_outbound_request(
+    provider: str,
+    account_id: str,
+    api_token: str,
+    msg: ChannelMessage,
+) -> Result<getzeny.connectors.OutboundRequest, str> {
+    let tenant = getzeny.web_core.require_tenant(msg.project_id)?
+    if msg.channel.trim().lower() != "sms" {
+        return .Err("channel must be 'sms'")
+    }
+    let prov = provider.trim().lower()
+    if prov != "twilio" && prov != "telnyx" {
+        return .Err("unsupported sms provider: must be 'twilio' or 'telnyx'")
+    }
+    if has_ctl_or_crlf(api_token) { return .Err("sms api_token contains control bytes") }
+    if !msg.dry_run && api_token.trim().is_empty() {
+        return .Err("live sms send requires non-empty api_token")
+    }
+    let to_e164 = normalize_phone_e164(msg.recipient)?
+    let from_e164 = normalize_phone_e164(msg.sender)?
+    let body_txt = msg.body_text.trim()
+    if body_txt.is_empty() || body_txt.len() > 1600u64 {
+        return .Err("sms body_text must be 1..1600 bytes")
+    }
+    let idem = resolve_channel_idem(tenant, "sms", to_e164, body_txt, msg.idempotency_key)?
+    let w = std.json.Writer.with_capacity(192u64 + body_txt.len())
+    w.begin_object()
+    if prov == "twilio" {
+        w.field_str("From", from_e164)
+        w.field_str("To", to_e164)
+        w.field_str("Body", body_txt)
+    } else {
+        w.field_str("from", from_e164)
+        w.field_str("to", to_e164)
+        w.field_str("text", body_txt)
+    }
+    w.end_object()
+    let url = if prov == "twilio" {
+        let sid = validate_safe_id(account_id, "twilio account_sid")?
+        "${TWILIO_API_BASE}/${sid}/Messages.json"
+    } else {
+        TELNYX_MESSAGES_URL
+    }
+    .Ok(build_json_post_request(url, api_token, idem, w.finish(), msg.dry_run))
+}
+
+/// Checks `notify_suppressions` before building an outbound SMS request.
+pub fn build_checked_sms_outbound_request(
+    mut db: bsqlite.Database,
+    provider: str,
+    account_id: str,
+    api_token: str,
+    msg: ChannelMessage,
+) -> Result<getzeny.connectors.OutboundRequest, str> needs { std.sys.Fs } {
+    if is_channel_suppressed(mut db, msg.project_id, "sms", msg.recipient) {
+        return .Err("sms_recipient_suppressed")
+    }
+    build_sms_outbound_request(provider, account_id, api_token, msg)
+}

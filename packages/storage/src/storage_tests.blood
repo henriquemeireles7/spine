@@ -1,0 +1,440 @@
+namespace getzeny.storage
+
+priv fn open_test_storage_db() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    let res = try init_storage_schema(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+test "local blob storage deduplicates content and detects sha256 tampering" {
+    assert package_name() == "getzeny.storage"
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("st-local")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_test_storage_db()?
+        defer bsqlite.Database.close(move db)
+
+        let cfg = StorageConfig {
+            root_dir: root.clone(),
+            max_object_bytes: 1024u64,
+            signing_secret: "unit-test-storage-secret",
+        }
+        let payload = std.bytes.of_str("hello-content-addressed-blob-2026")
+        let r1 = put_blob_local(mut db, cfg, "eddy", "../clips/demo (1).mp4", "video/mp4", payload.view_of(), 1_700_000_001i64)
+        assert r1.is_ok()
+        let r2 = put_blob_local(mut db, cfg, "eddy", "duplicate_copy.mp4", "VIDEO/MP4", payload.view_of(), 1_700_000_002i64)
+        assert r2.is_ok()
+
+        if r1 is .Ok(o1) && r2 is .Ok(o2) {
+            assert o1.object_id != o2.object_id
+            assert o1.sha256 == o2.sha256
+            assert o1.rel_path == o2.rel_path
+            assert o1.filename == "demo__1_.mp4"
+            assert o2.content_type == "video/mp4"
+            assert o1.size_bytes == payload.len()
+
+            // Roundtrip read succeeds and matches bytes.
+            let got = get_blob_local(mut db, cfg, "eddy", o1.object_id)
+            assert got.is_ok()
+            if got is .Ok(pair) {
+                assert pair.0.sha256 == o1.sha256
+                assert std.bytes.eq(pair.1.view_of(), payload.view_of())
+            }
+
+            // Tamper with blob on disk (same size, flipped byte) -> SHA-256 integrity failure!
+            let full_path = std.path.join(root, o1.rel_path)
+            let tampered = std.bytes.of_str("Xello-content-addressed-blob-2026")
+            std.sys.Fs.write(full_path, tampered)?
+            let bad_read = get_blob_local(mut db, cfg, "eddy", o1.object_id)
+            assert bad_read.is_err()
+
+            // Delete record removes only that object_id for its tenant.
+            assert !delete_object_record(mut db, "scaly", o1.object_id)
+            assert delete_object_record(mut db, "eddy", o1.object_id)
+            assert !delete_object_record(mut db, "eddy", o1.object_id)
+        }
+
+        // Reject oversized payloads and disallowed content types.
+        let big = std.bytes.Bytes.zeroed(2048u64)
+        assert put_blob_local(mut db, cfg, "eddy", "big.bin", "application/octet-stream", big.view_of(), 1_700_000_003i64).is_err()
+        assert put_blob_local(mut db, cfg, "eddy", "xss.html", "text/html", payload.view_of(), 1_700_000_004i64).is_err()
+        assert put_blob_local(mut db, cfg, "eddy", "xss.svg", "image/svg+xml", payload.view_of(), 1_700_000_005i64).is_err()
+    }
+}
+
+test "storage rejects path traversal and enforces cross-tenant isolation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("st-iso")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_test_storage_db()?
+        defer bsqlite.Database.close(move db)
+
+        let cfg = default_storage_config(root.clone(), "unit-test-storage-secret")
+        let data = std.bytes.of_str("tenant-a-confidential-asset")
+
+        // Bad tenant IDs and bad filenames rejected.
+        assert put_blob_local(mut db, cfg, "../escape", "ok.png", "image/png", data.view_of(), 100i64).is_err()
+        assert put_blob_local(mut db, cfg, "a/b", "ok.png", "image/png", data.view_of(), 100i64).is_err()
+        assert sanitize_filename("..").is_err()
+        assert sanitize_filename("/").is_err()
+        assert confine_storage_path(root, "../etc/passwd").is_err()
+        assert confine_storage_path(root, "eddy/../../etc/passwd").is_err()
+        assert confine_storage_path(root, "/etc/passwd").is_err()
+
+        let stored = put_blob_local(mut db, cfg, "tenant_alpha", "report.pdf", "application/pdf", data.view_of(), 200i64)
+        assert stored.is_ok()
+        if stored is .Ok(obj) {
+            // Tenant Beta cannot read or share Tenant Alpha's object.
+            assert get_blob_local(mut db, cfg, "tenant_beta", obj.object_id).is_err()
+            assert create_share_link(mut db, cfg, "tenant_beta", obj.object_id, 600i64, 5i64, 1_000i64).is_err()
+
+            // Even if a DB row rel_path is corrupted to traverse outside root, read is blocked.
+            let evil_p: Vec<bsqlite.OwnedVal> = [
+                getzeny.web_core.sql_text("../../etc/passwd"),
+                getzeny.web_core.sql_text("tenant_alpha"),
+                getzeny.web_core.sql_text(obj.object_id),
+            ]
+            let _ = db.exec_params("UPDATE storage_objects SET rel_path = ? WHERE project_id = ? AND object_id = ?", evil_p)?
+            assert get_blob_local(mut db, cfg, "tenant_alpha", obj.object_id).is_err()
+        }
+    }
+}
+
+test "signed share links enforce expiry max_downloads revocation and hmac verification" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("st-share")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_test_storage_db()?
+        defer bsqlite.Database.close(move db)
+
+        let cfg = default_storage_config(root.clone(), "share-hmac-unit-secret-2026")
+        let data = std.bytes.of_str("frame-review-clip-bytes")
+        let obj_res = put_blob_local(mut db, cfg, "eddy", "cut_v3.mp4", "video/mp4", data.view_of(), 5_000i64)
+        assert obj_res.is_ok()
+        if obj_res is .Ok(obj) {
+            // Create share capped at 2 downloads, TTL 600s.
+            let grant_res = create_share_link(mut db, cfg, "eddy", obj.object_id, 600i64, 2i64, 10_000i64)
+            assert grant_res.is_ok()
+            if grant_res is .Ok(g) {
+                assert g.token.starts_with("sh1.eddy.${g.share_id}.10600.")
+
+                // Wrong secret or tampered signature rejected before consuming quota.
+                let bad_cfg = default_storage_config(root.clone(), "different-secret")
+                assert verify_and_consume_share(mut db, bad_cfg, g.token, 10_100i64).is_err()
+                let last_ch = if g.token.ends_with("0") { "1" } else { "0" }
+                let tampered = "${g.token[0u64..(g.token.len() - 1u64)]}${last_ch}"
+                assert verify_and_consume_share(mut db, cfg, tampered, 10_100i64).is_err()
+
+                // Expired timestamp rejected without consuming quota.
+                assert verify_and_consume_share(mut db, cfg, g.token, 10_600i64).is_err()
+
+                // Download 1 and Download 2 succeed.
+                let d1 = verify_and_consume_share(mut db, cfg, g.token, 10_200i64)
+                assert d1 is .Ok(o1) && o1.object_id == obj.object_id
+                let d2 = verify_and_consume_share(mut db, cfg, g.token, 10_300i64)
+                assert d2 is .Ok(o2) && o2.object_id == obj.object_id
+
+                // Download 3 rejected because max_downloads == 2 exhausted.
+                assert verify_and_consume_share(mut db, cfg, g.token, 10_400i64).is_err()
+            }
+
+            // Create unlimited share (max_downloads = 0), verify revocation stops access.
+            let g2_res = create_share_link(mut db, cfg, "eddy", obj.object_id, 600i64, 0i64, 10_000i64)
+            assert g2_res.is_ok()
+            if g2_res is .Ok(g2) {
+                assert verify_and_consume_share(mut db, cfg, g2.token, 10_100i64).is_ok()
+                // Cross-tenant revoke fails.
+                assert !revoke_share(mut db, "scaly", g2.share_id, 10_150i64)
+                // Same-tenant revoke succeeds once.
+                assert revoke_share(mut db, "eddy", g2.share_id, 10_150i64)
+                assert !revoke_share(mut db, "eddy", g2.share_id, 10_160i64)
+                // Post-revocation consume fails.
+                assert verify_and_consume_share(mut db, cfg, g2.token, 10_200i64).is_err()
+            }
+        }
+    }
+}
+
+test "sigv4 presigner matches deterministic vectors and enforces strict validation" {
+    let k_sign = derive_sigv4_signing_key("test-secret-key", "20261228", "us-east-1", "s3")
+    assert std.enc.hex_32(k_sign) == "c50fdce207c328484aeb77b557a65b20e1c8b3ecec577a981578eca9069f0ad1"
+
+    let s3_cfg = S3Config {
+        endpoint: "https://s3.us-east-1.amazonaws.com",
+        r#region: "us-east-1",
+        bucket: "my-media-bucket",
+        access_key_id: "test-access-key",
+        secret_access_key: "test-secret-key",
+    }
+    let v1 = presign_s3_url(s3_cfg, "GET", "clips/2026/hello world.mp4", 3600i64, "20261228T000000Z")
+    assert v1 == .Ok("https://s3.us-east-1.amazonaws.com/my-media-bucket/clips/2026/hello%20world.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=test-access-key%2F20261228%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261228T000000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=a28320d43610b24dfe306ec05df868d13aaee2adb615b868253335725465491f")
+
+    let r2_cfg = S3Config {
+        endpoint: "https://acct0001.r2.cloudflarestorage.com/",
+        r#region: "auto",
+        bucket: "zeny-uploads",
+        access_key_id: "r2-key-id",
+        secret_access_key: "r2-secret-val",
+    }
+    let v2 = presign_s3_url(r2_cfg, "PUT", "eddy/render_01.mp4", 900i64, "20261228T123045Z")
+    assert v2 == .Ok("https://acct0001.r2.cloudflarestorage.com/zeny-uploads/eddy/render_01.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=r2-key-id%2F20261228%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261228T123045Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=4cd097e9b3bd185e01a0fec24972fe285a8007810c7fdfda662cda0716e89c3a")
+
+    // Strict input rejections.
+    assert presign_s3_url(s3_cfg, "DELETE", "clips/a.mp4", 60i64, "20261228T000000Z").is_err()
+    assert presign_s3_url(s3_cfg, "GET", "clips/a.mp4", 0i64, "20261228T000000Z").is_err()
+    assert presign_s3_url(s3_cfg, "GET", "clips/a.mp4", 604_801i64, "20261228T000000Z").is_err()
+    assert presign_s3_url(s3_cfg, "GET", "../secret.txt", 60i64, "20261228T000000Z").is_err()
+    assert presign_s3_url(s3_cfg, "GET", "/leading/slash.mp4", 60i64, "20261228T000000Z").is_err()
+    assert presign_s3_url(s3_cfg, "GET", "clips/a.mp4", 60i64, "2026-12-28T00:00:00Z").is_err()
+
+    let http_cfg = S3Config {
+        endpoint: "http://s3.us-east-1.amazonaws.com",
+        r#region: "us-east-1",
+        bucket: "my-media-bucket",
+        access_key_id: "test-access-key",
+        secret_access_key: "test-secret-key",
+    }
+    assert presign_s3_url(http_cfg, "GET", "clips/a.mp4", 60i64, "20261228T000000Z").is_err()
+
+    // Uppercase host normalizes identically to lowercase host.
+    let upper_cfg = S3Config {
+        endpoint: "https://S3.US-EAST-1.AMAZONAWS.COM",
+        r#region: "us-east-1",
+        bucket: "my-media-bucket",
+        access_key_id: "test-access-key",
+        secret_access_key: "test-secret-key",
+    }
+    assert presign_s3_url(upper_cfg, "GET", "clips/2026/hello world.mp4", 3600i64, "20261228T000000Z") == v1
+}
+
+test "storage blocks symlink escape handles empty blob and rejects share for deleted object" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("st-edge")?
+        let root = std.path.join(dir.path(), "blobs_root")
+        let outside = std.path.join(dir.path(), "outside.txt")
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write(outside, std.bytes.of_str("outside-secret-data"))?
+
+        let db = open_test_storage_db()?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_storage_config(root.clone(), "edge-secret-2026")
+
+        // Empty blob roundtrip produces canonical empty SHA-256.
+        let empty: Vec<u8> = []
+        let e_res = put_blob_local(mut db, cfg, "yaptocash", "empty.txt", "text/plain", empty.view_of(), 100i64)
+        assert e_res is .Ok(eobj)
+            && eobj.sha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            && eobj.size_bytes == 0u64
+
+        // Symlink inside root pointing outside root is blocked on read.
+        let data = std.bytes.of_str("outside-secret-data")
+        let o_res = put_blob_local(mut db, cfg, "yaptocash", "file.txt", "text/plain", data.view_of(), 200i64)
+        assert o_res.is_ok()
+        if o_res is .Ok(obj) {
+            let link_path = std.path.join(root, obj.rel_path)
+            std.sys.Fs.remove(link_path)?
+            std.sys.Fs.symlink(outside, link_path)?
+            assert get_blob_local(mut db, cfg, "yaptocash", obj.object_id).is_err()
+
+            // Share for deleted object returns error cleanly.
+            let g = create_share_link(mut db, cfg, "yaptocash", obj.object_id, 300i64, 1i64, 500i64)
+            assert g.is_ok()
+            assert delete_object_record(mut db, "yaptocash", obj.object_id)
+            if g is .Ok(grant) {
+                assert verify_and_consume_share(mut db, cfg, grant.token, 550i64).is_err()
+            }
+        }
+    }
+}
+
+test "hardening: storage blocks symlink parent dir on write, heals corrupted existing blob, and rejects overflowing share expiry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("st-hard")?
+        let root = std.path.join(dir.path(), "root")
+        let escape_dir = std.path.join(dir.path(), "escape_target")
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(escape_dir)?
+
+        let db = open_test_storage_db()?
+        defer bsqlite.Database.close(move db)
+        let cfg = default_storage_config(root.clone(), "hardening-secret-2026")
+
+        // Intermediate symlink directory under tenant/blobs escapes root_dir -> write must fail!
+        let tenant_dir = std.path.join(root, "evil_tenant")
+        std.sys.Fs.make_dir_all(tenant_dir)?
+        std.sys.Fs.symlink(escape_dir, std.path.join(tenant_dir, "blobs"))?
+        let payload = std.bytes.of_str("must-not-write-outside")
+        assert put_blob_local(mut db, cfg, "evil_tenant", "a.txt", "text/plain", payload.view_of(), 100i64).is_err()
+
+        // Same-size corrupted blob on disk is healed upon re-upload
+        let good_data = std.bytes.of_str("heal-me-content-2026")
+        let r1 = put_blob_local(mut db, cfg, "eddy", "a.txt", "text/plain", good_data.view_of(), 100i64)
+        assert r1.is_ok()
+        if r1 is .Ok(o1) {
+            let full_path = std.path.join(root, o1.rel_path)
+            std.sys.Fs.write(full_path, std.bytes.of_str("CORRUPTED-BYTES-2026"))?
+            assert get_blob_local(mut db, cfg, "eddy", o1.object_id).is_err()
+            // Re-upload heals the file on disk
+            let r2 = put_blob_local(mut db, cfg, "eddy", "a2.txt", "text/plain", good_data.view_of(), 200i64)
+            assert r2.is_ok()
+            assert get_blob_local(mut db, cfg, "eddy", o1.object_id).is_ok()
+            // Overflowing share expiry rejected
+            assert create_share_link(mut db, cfg, "eddy", o1.object_id, 600i64, 1i64, 9_223_372_036_854_775_700i64).is_err()
+        }
+    }
+}
+
+test "every storage error message is classified as a client mistake or a server fault" {
+    provide { std.sys.Host } {
+        let server_faults = [
+            "blob file not found", "blob integrity check failed: sha256 mismatch", "blob integrity check failed: size mismatch",
+            "blob parent directory escapes storage root_dir", "created_ms must be positive", "existing blob escapes storage root_dir",
+            "failed to commit blob rename", "failed to consume share link", "failed to create blob directory",
+            "failed to create storage root_dir", "failed to insert storage object record", "failed to load share object",
+            "failed to persist share grant", "failed to query storage object", "failed to read blob file",
+            "failed to resolve blob directory", "failed to resolve existing blob", "failed to start share transaction",
+            "failed to stat existing blob", "failed to write temporary blob", "failed to inspect share state",
+            "invalid storage root_dir", "missing blob parent directory", "now_s must be positive", "now_s out of range",
+            "random entropy failure", "resolved blob escapes storage root_dir", "storage path escapes root_dir",
+            "storage root_dir cannot be resolved", "storage root_dir must not contain path traversal",
+            "storage signing_secret must not be empty", "unsafe storage relative path",
+        ]
+        let client_mistakes = [
+            "filename must not be empty", "invalid content_type", "invalid filename", "invalid object_id",
+            "invalid share expiry", "invalid share signature", "invalid share_id in token", "malformed share signature",
+            "malformed share token", "max_downloads must be non-negative", "object exceeds max_object_bytes limit",
+            "object not found", "share link expired", "share token must not be empty", "share ttl_s out of range",
+            "content_type not allowed: x", "share link not found", "share link revoked", "share download limit reached",
+            "share link unavailable", "Missing tenant project_id", "Tenant project_id exceeds 64 characters",
+        ]
+        for m in server_faults { assert storage_error_is_server_fault(m) }
+        for m in client_mistakes { assert !storage_error_is_server_fault(m) }
+
+        // A new message must be added to one list on purpose.
+        for file in ["packages/storage/src/lib.blood", "packages/storage/src/shares.blood"] {
+            let src = std.sys.Fs.read_text(file)?
+            assert src.contains(".Err(\"")
+            for chunk in src.split(".Err(\"") {
+                let end: u64 = try { chunk.find("\")")? } catch { std.NotFound { .. } => continue }
+                let msg = chunk[0u64..end].clone()
+                if msg.contains("$") || msg.contains("\n") { continue }
+                let known = listed_message(server_faults, msg) || listed_message(client_mistakes, msg)
+                if !known { std.sys.Stdio.eprintln("unclassified storage error: ${msg}") }
+                assert known
+            }
+        }
+    }
+}
+
+priv fn listed_message(list: [str], msg: str) -> bool {
+    for m in list {
+        if m == msg { return true }
+    }
+    false
+}
+
+test "delete_object_record deletes by rowid on reopened WAL DB with tenant guard and tx parity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("st-rowid-del")?
+        let root = std.path.join(dir.path(), "blobs")
+        let db_path = std.path.join(dir.path(), "storage.db")
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let cfg = default_storage_config(root.clone(), "rowid-delete-secret-2026")
+        let data_a = std.bytes.of_str("shared-blob-payload-alpha")
+        let data_b = std.bytes.of_str("other-blob-payload-beta")
+        let oid_e1 = ""
+        let oid_e2 = ""
+        let oid_s1 = ""
+        let sha_a = ""
+
+        {
+            let db = getzeny.web_core.open_wal_db(db_path)?
+            defer bsqlite.Database.close(move db)
+            init_storage_schema(mut db)?
+            let r1 = put_blob_local(mut db, cfg, "eddy", "a1.bin", "application/octet-stream", data_a.view_of(), 1_000i64)
+            let r2 = put_blob_local(mut db, cfg, "eddy", "a2.bin", "application/octet-stream", data_a.view_of(), 1_001i64)
+            let r3 = put_blob_local(mut db, cfg, "scaly", "b1.bin", "application/octet-stream", data_b.view_of(), 1_002i64)
+            assert r1.is_ok() && r2.is_ok() && r3.is_ok()
+            if r1 is .Ok(o1) { oid_e1 = o1.object_id.clone(); sha_a = o1.sha256.clone() }
+            if r2 is .Ok(o2) { oid_e2 = o2.object_id.clone() }
+            if r3 is .Ok(o3) { oid_s1 = o3.object_id.clone() }
+        }
+
+        // Reopen WAL DB cold: verify cross-tenant rejection, missing-row false, rowid-reuse guard, tx rollback/commit, and index integrity.
+        {
+            let db = getzeny.web_core.open_wal_db(db_path)?
+            defer bsqlite.Database.close(move db)
+
+            // Cross-tenant and invalid/missing deletes return false without mutating rows.
+            assert !delete_object_record(mut db, "scaly", oid_e1)
+            assert !delete_object_record(mut db, "eddy", "")
+            assert !delete_object_record(mut db, "eddy", "obj_does_not_exist")
+            assert !delete_object_record(mut db, "../bad", oid_e1)
+            assert get_object_record(mut db, "eddy", oid_e1).is_ok()
+
+            // Guarded rowid DELETE must NOT delete a row when tenant or object_id does not match (rowid-reuse safety).
+            let rid_rs = db.query_params(
+                "SELECT rowid FROM storage_objects WHERE project_id = ?1 AND object_id = ?2 LIMIT 1",
+                [getzeny.web_core.sql_text("eddy"), getzeny.web_core.sql_text(oid_e1)],
+            )?
+            assert rid_rs.rows.len() == 1u64
+            let rid_e1 = getzeny.web_core.row_i64(rid_rs.rows[0u64], 0u64)
+            let _ = db.exec_params(
+                "DELETE FROM storage_objects WHERE rowid = ?1 AND project_id = ?2 AND object_id = ?3",
+                [getzeny.web_core.sql_int(rid_e1), getzeny.web_core.sql_text("scaly"), getzeny.web_core.sql_text(oid_e1)],
+            )?
+            assert db.changes() == 0i64
+            assert get_object_record(mut db, "eddy", oid_e1).is_ok()
+
+            // Respects caller-owned transaction rollback.
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            assert delete_object_record(mut db, "eddy", oid_e1)
+            assert get_object_record(mut db, "eddy", oid_e1).is_err()
+            let _ = db.exec("ROLLBACK")?
+            assert get_object_record(mut db, "eddy", oid_e1).is_ok()
+
+            // Standalone delete removes exact row; repeat delete returns false; sibling sharing sha256 survives.
+            assert delete_object_record(mut db, "eddy", oid_e1)
+            assert !delete_object_record(mut db, "eddy", oid_e1)
+            assert get_object_record(mut db, "eddy", oid_e1).is_err()
+            assert get_object_record(mut db, "eddy", oid_e2).is_ok()
+            assert get_object_record(mut db, "scaly", oid_s1).is_ok()
+
+            // Secondary index idx_storage_objects_sha reflects exactly 1 remaining row for (eddy, sha_a).
+            let sha_rs = db.query_params(
+                "SELECT object_id FROM storage_objects WHERE project_id = ?1 AND sha256 = ?2",
+                [getzeny.web_core.sql_text("eddy"), getzeny.web_core.sql_text(sha_a)],
+            )?
+            assert sha_rs.rows.len() == 1u64
+            assert getzeny.web_core.row_str(sha_rs.rows[0u64], 0u64) == oid_e2
+
+            // Caller-owned transaction commit persists cleanly.
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            assert delete_object_record(mut db, "scaly", oid_s1)
+            let _ = db.exec("COMMIT")?
+            assert get_object_record(mut db, "scaly", oid_s1).is_err()
+        }
+
+        // Reopen a second time and verify durable deletes + full B-tree / secondary index integrity.
+        {
+            let db = getzeny.web_core.open_wal_db(db_path)?
+            defer bsqlite.Database.close(move db)
+            assert get_object_record(mut db, "eddy", oid_e1).is_err()
+            assert get_object_record(mut db, "eddy", oid_e2).is_ok()
+            assert get_object_record(mut db, "scaly", oid_s1).is_err()
+            let ic = db.query("PRAGMA integrity_check")?
+            assert ic.rows.len() == 1u64
+            assert getzeny.web_core.row_str(ic.rows[0u64], 0u64) == "ok"
+        }
+    }
+}

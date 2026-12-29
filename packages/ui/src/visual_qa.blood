@@ -1,0 +1,52 @@
+namespace getzeny.ui
+
+// ---------------------------------------------------------------------------
+// Visual QA & Screenshot Verification Bridge (backed by bloodkit.visual)
+// ---------------------------------------------------------------------------
+
+/// Validates a PNG byte buffer (8-byte signature, IHDR dimensions, CRC-32).
+pub fn qa_verify_png_bytes(bytes: [u8]) -> Result<bloodkit.visual.PngInfo, str> {
+    match try bloodkit.visual.inspect_png_bytes(bytes) {
+        .Ok(info) => .Ok(info)
+        .Err(e) => .Err("${e.code}: ${e.message}")
+    }
+}
+
+/// Verifies a saved PNG screenshot file matches the target viewport spec and byte floor.
+pub fn qa_check_screenshot(
+    path: str,
+    spec: bloodkit.visual.ViewportSpec,
+    min_bytes: u64,
+) -> Result<bloodkit.visual.ViewportCheckResult, str> needs { std.sys.Fs } {
+    match try bloodkit.visual.check_png_matches_viewport(path, spec, min_bytes) {
+        .Ok(res) => .Ok(res)
+        .Err(e) => .Err("${e.code}: ${e.message}")
+    }
+}
+
+/// Runs SIMD RGBA pixel buffer diffing with per-channel tolerance.
+pub fn qa_diff_rgba(
+    a: [u8],
+    b: [u8],
+    width: u32,
+    height: u32,
+    channel_tolerance: u8,
+) -> Result<bloodkit.visual.VisualDiff, str> {
+    match try bloodkit.visual.diff_rgba_buffers(a, b, width, height, channel_tolerance) {
+        .Ok(d) => .Ok(d)
+        .Err(e) => .Err("${e.code}: ${e.message}")
+    }
+}
+
+/// Checks WCAG 2.2 AA contrast using `bloodkit.visual`'s exact sRGB LUT.
+pub fn qa_contrast_passes_aa(fg_hex: str, bg_hex: str, large_text: bool) -> Result<bool, str> {
+    let fg = match try bloodkit.visual.parse_hex_rgb(fg_hex) {
+        .Ok(c) => c
+        .Err(e) => return .Err("${e.code}: ${e.message}")
+    }
+    let bg = match try bloodkit.visual.parse_hex_rgb(bg_hex) {
+        .Ok(c) => c
+        .Err(e) => return .Err("${e.code}: ${e.message}")
+    }
+    .Ok(bloodkit.visual.passes_wcag_aa(fg, bg, large_text))
+}

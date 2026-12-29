@@ -1,0 +1,205 @@
+namespace getzeny.media
+
+pub const TARGET_LUFS: f64 = -14.0
+pub const MIN_LUFS: f64 = -15.0
+pub const MAX_LUFS: f64 = -13.0
+pub const MAX_TRUE_PEAK_DBTP: f64 = -1.5
+pub const TARGET_LRA: f64 = 11.0
+pub const MAX_UPSCALE_FACTOR: f64 = 1.0
+
+pub fn package_name() -> str {
+    "getzeny.media"
+}
+
+/// Returns true when measured integrated loudness is within [-15.0, -13.0] LUFS.
+pub fn is_lufs_in_range(lufs: f64) -> bool {
+    lufs >= MIN_LUFS && lufs <= MAX_LUFS
+}
+
+// 64-bit ASCII bitmasks for single-pass branchless path byte validation:
+// MEDIA_BAD_LO: control bytes 0..31 + ':'(58 -> bit 58, blocks FFmpeg protocol SSRF like http://, tcp://, file:, concat:).
+// MEDIA_BAD_HI: '\' (92 -> bit 28), DEL (127 -> bit 63).
+// FILTER_BAD_LO: 0..31 + '"'(34) '%'(37) '''(39) ','(44) ':'(58) ';'(59) '='(61).
+// FILTER_BAD_HI: '['(91 -> 27) '\'(92 -> 28) ']'(93 -> 29) '{'(123 -> 59) '}'(125 -> 61) DEL(127 -> 63).
+priv const MEDIA_BAD_LO: u64 = 0x04000000FFFFFFFFu64
+priv const MEDIA_BAD_HI: u64 = 0x8000000010000000u64
+priv const FILTER_BAD_LO: u64 = 0x2C0010A4FFFFFFFFu64
+priv const FILTER_BAD_HI: u64 = 0xA800000038000000u64
+
+priv fn validate_path_span(path: str, left: u64, right: u64, bad_lo: u64, bad_hi: u64) -> bool {
+    if left >= right || path.byte(left) == 45u8 { return false }
+    let seg_len: u64 = 0u64
+    let dot_count: u64 = 0u64
+    let pos = left
+    while pos < right {
+        let ch = path.byte(pos)
+        if ch < 64u8 {
+            if ((bad_lo >> ch.to_u64()) & 1u64) != 0u64 { return false }
+        } else if ch < 128u8 {
+            if ((bad_hi >> (ch - 64u8).to_u64()) & 1u64) != 0u64 { return false }
+        }
+        if ch == 47u8 {
+            if seg_len == 2u64 && dot_count == 2u64 { return false }
+            seg_len = 0u64
+            dot_count = 0u64
+        } else {
+            seg_len += 1u64
+            if ch == 46u8 { dot_count += 1u64 }
+        }
+        pos += 1u64
+    }
+    !(seg_len == 2u64 && dot_count == 2u64)
+}
+
+/// Zero-allocation validator for local media file paths (blocks empty, control bytes, leading flags, backslashes, `..`).
+pub fn is_safe_media_path(path: str) -> bool {
+    let total = path.len()
+    let left: u64 = 0u64
+    while left < total && path.byte(left) == 32u8 { left += 1u64 }
+    let right: u64 = total
+    while right > left && path.byte(right - 1u64) == 32u8 { right -= 1u64 }
+    validate_path_span(path, left, right, MEDIA_BAD_LO, MEDIA_BAD_HI)
+}
+
+/// Zero-allocation single-pass validator for FFmpeg filtergraph & concat-list paths.
+/// Enforces `is_safe_media_path` plus rejects filter metacharacters (`,`, `;`, `'`, `"`, `:`, `=`, `[`, `]`, `%`, `{`, `}`, `\`, control bytes, leading/trailing spaces).
+pub fn is_safe_ffmpeg_filter_path(path: str) -> bool {
+    let total = path.len()
+    if total == 0u64 || path.byte(0u64) == 32u8 || path.byte(total - 1u64) == 32u8 { return false }
+    validate_path_span(path, 0u64, total, FILTER_BAD_LO, FILTER_BAD_HI)
+}
+
+priv fn read_be_u32(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32() << 24u32
+    let b1 = bytes[offset + 1u64].to_u32() << 16u32
+    let b2 = bytes[offset + 2u64].to_u32() << 8u32
+    let b3 = bytes[offset + 3u64].to_u32()
+    b0 | b1 | b2 | b3
+}
+
+/// Parses `(width, height)` from a 24-byte PNG signature + IHDR chunk in pure Blood (zero allocations, zero subprocess).
+pub fn parse_png_dimensions(bytes: [u8]) -> Result<(u32, u32), str> {
+    if bytes.len() < 24u64 { return .Err("png header too short: need at least 24 bytes") }
+    let sig_hi = read_be_u32(bytes, 0u64)
+    let sig_lo = read_be_u32(bytes, 4u64)
+    let ihdr_len = read_be_u32(bytes, 8u64)
+    let ihdr_tag = read_be_u32(bytes, 12u64)
+    if sig_hi != 0x89504E47u32 || sig_lo != 0x0D0A1A0Au32 || ihdr_len != 13u32 || ihdr_tag != 0x49484452u32 {
+        return .Err("invalid png signature or IHDR header")
+    }
+    let width = read_be_u32(bytes, 16u64)
+    let height = read_be_u32(bytes, 20u64)
+    if width == 0u32 || height == 0u32 || width > 0x7FFFFFFFu32 || height > 0x7FFFFFFFu32 {
+        return .Err("invalid png dimensions: ${width}x${height}")
+    }
+    .Ok((width, height))
+}
+
+/// Reads `(width, height)` from the first 24 bytes (PNG signature + IHDR chunk) directly from disk (O(1) I/O, zero subprocess).
+pub fn read_png_dimensions(png_path: str) -> Result<(u32, u32), str> needs { std.sys.Fs } {
+    if !is_safe_media_path(png_path) { return .Err("unsafe png path") }
+    let fd = try { std.sys.Fs.open(png_path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return .Err("cannot open png: ${png_path}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = try { std.sys.Fs.read_exact_at(fd, 0u64, 24u64)? } catch { std.sys.IoError { .. } => return .Err("png file too short or unreadable: ${png_path}") }
+    parse_png_dimensions(head)
+}
+
+/// Computes the effective upscale factor required to fill (dst_width, dst_height) from (src_width, src_height).
+pub fn compute_upscale_factor(src_width: u32, src_height: u32, dst_width: u32, dst_height: u32) -> f64 {
+    if src_width == 0u32 || src_height == 0u32 || dst_width == 0u32 || dst_height == 0u32 {
+        return 999.0
+    }
+    let sx = dst_width.to_f64() / src_width.to_f64()
+    let sy = dst_height.to_f64() / src_height.to_f64()
+    if sx > sy { sx } else { sy }
+}
+
+/// Returns Ok(upscale_factor) if within the hard 1.00x upscale cap, otherwise Err.
+pub fn check_upscale_cap(src_width: u32, src_height: u32, dst_width: u32, dst_height: u32) -> Result<f64, str> {
+    let factor = compute_upscale_factor(src_width, src_height, dst_width, dst_height)
+    if factor > MAX_UPSCALE_FACTOR {
+        return .Err("upscale factor ${factor}x exceeds 1.00x cap (${src_width}x${src_height} -> ${dst_width}x${dst_height})")
+    }
+    .Ok(factor)
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MediaToolchain {
+    pub ffmpeg_path: str
+    pub ffprobe_path: str
+    pub whisper_path: str
+    pub whisper_model_dir: str
+    pub ffmpeg_ok: bool
+    pub ffprobe_ok: bool
+    pub whisper_ok: bool
+    pub whisper_model_ok: bool
+    pub ready: bool
+}
+
+priv fn fs_path_exists(p: str) -> bool needs { std.sys.Fs } {
+    if p.is_empty() { return false }
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Resolves an executable binary checking $HOME/.local/bin, PATH, and fallback.
+pub fn resolve_binary(name: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let local_bin = std.path.join(std.path.join(home, ".local/bin"), name)
+        if fs_path_exists(local_bin) { return local_bin }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            let clean = dir.trim()
+            if clean.is_empty() { continue }
+            let cand = std.path.join(clean, name)
+            if fs_path_exists(cand) { return cand }
+        }
+    }
+    let brew_bin = std.path.join("/opt/homebrew/bin", name)
+    if fs_path_exists(brew_bin) { return brew_bin }
+    let usr_local = std.path.join("/usr/local/bin", name)
+    if fs_path_exists(usr_local) { return usr_local }
+    if fs_path_exists(fallback) { return fallback.clone() }
+    ""
+}
+
+/// Resolves the local faster-whisper model directory.
+pub fn resolve_whisper_model_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("ZENY_WHISPER_MODEL_DIR") is .Some(custom) {
+        let trimmed = custom.trim()
+        if !trimmed.is_empty() && fs_path_exists(trimmed) { return trimmed }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let default_dir = std.path.join(home, ".local/share/whisper-models/faster-whisper-tiny")
+        if fs_path_exists(default_dir) { return default_dir }
+    }
+    ""
+}
+
+/// Probes host media toolchain binaries (ffmpeg, ffprobe, whisper-ctranslate2, model dir).
+pub fn media_doctor() -> MediaToolchain needs { std.sys.Fs, std.sys.Env } {
+    let ffmpeg = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    let ffprobe = resolve_binary("ffprobe", "/usr/bin/ffprobe")
+    let whisper = resolve_binary("whisper-ctranslate2", "/usr/local/bin/whisper-ctranslate2")
+    let model = resolve_whisper_model_dir()
+    let ff_ok = !ffmpeg.is_empty()
+    let fp_ok = !ffprobe.is_empty()
+    let wh_ok = !whisper.is_empty()
+    let md_ok = !model.is_empty()
+    MediaToolchain {
+        ffmpeg_path: ffmpeg,
+        ffprobe_path: ffprobe,
+        whisper_path: whisper,
+        whisper_model_dir: model,
+        ffmpeg_ok: ff_ok,
+        ffprobe_ok: fp_ok,
+        whisper_ok: wh_ok,
+        whisper_model_ok: md_ok,
+        ready: ff_ok && fp_ok && wh_ok && md_ok,
+    }
+}
+
+/// JSON report of host media toolchain availability.
+pub fn media_doctor_json() -> str needs { std.sys.Fs, std.sys.Env } {
+    std.json.encode(media_doctor())
+}

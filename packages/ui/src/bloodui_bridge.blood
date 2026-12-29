@@ -1,0 +1,144 @@
+/// Spine composition bridge delegating directly to MIT `bloodui` (`core`, `themes`, `site`).
+namespace getzeny.ui
+
+/// Returns the composed upstream `bloodui.core` semantic version.
+pub fn bloodui_version() -> str {
+    bloodui.core.version()
+}
+
+/// Resolves a `bloodui.themes.ThemePresetId` from a preset name or Spine app identifier.
+pub fn bloodui_preset_for_app(app_or_preset: str) -> bloodui.themes.ThemePresetId {
+    let key = app_or_preset.trim().lower()
+    match bloodui.themes.preset_by_name(key) {
+        .Some(id) => id
+        .None => {
+            if key == "eddy" || key == "yappy" || key == "yaptocash" {
+                .Obsidian
+            } else if key == "stucky" || key == "unstucky" || key == "decidy" {
+                .Forest
+            } else {
+                .Paper
+            }
+        }
+    }
+}
+
+/// Returns the `bloodui.themes.ThemeTokens` for a given preset.
+pub fn bloodui_preset_tokens(preset: bloodui.themes.ThemePresetId) -> bloodui.themes.ThemeTokens {
+    bloodui.themes.preset_tokens(preset)
+}
+
+/// Emits complete WCAG 2.2 AA theme + component CSS directly from `bloodui.themes`.
+pub fn render_bloodui_theme_css(preset: bloodui.themes.ThemePresetId) -> str {
+    bloodui.themes.emit_theme_css(preset)
+}
+
+/// Emits complete `bloodui.themes` CSS for an app or preset name (`paper`, `obsidian`, `forest`, etc.).
+pub fn render_bloodui_theme_css_by_name(app_or_preset: str) -> str {
+    bloodui.themes.emit_theme_css(bloodui_preset_for_app(app_or_preset))
+}
+
+/// Verifies WCAG 2.2 AA contrast compliance across both light and dark modes via `bloodui.themes`.
+pub fn verify_bloodui_preset_aa(preset: bloodui.themes.ThemePresetId) -> bool fails { std.Malformed } {
+    bloodui.themes.verify_theme_aa(bloodui.themes.preset_tokens(preset))?
+}
+
+/// Computes WCAG contrast ratio via `bloodui.themes`.
+pub fn bloodui_contrast_ratio(fg_hex: str, bg_hex: str) -> f64 fails { std.Malformed } {
+    bloodui.themes.contrast_ratio(fg_hex, bg_hex)?
+}
+
+/// Renders an accessible badge primitive via `bloodui.core`.
+pub fn render_bloodui_badge(label: str, tone: bloodui.core.Tone) -> str {
+    bloodui.core.render_badge(label, tone)
+}
+
+/// Renders an accessible button primitive via `bloodui.core`.
+pub fn render_bloodui_button(props: bloodui.core.ButtonProps) -> str {
+    bloodui.core.render_button(props)
+}
+
+/// Renders an accessible alert banner primitive via `bloodui.core`.
+pub fn render_bloodui_alert(tone: bloodui.core.AlertTone, title: str, message: str) -> str {
+    bloodui.core.render_alert(tone, title, message)
+}
+
+/// Renders a landing hero section via `bloodui.site`.
+pub fn render_bloodui_hero(props: bloodui.site.HeroProps) -> str {
+    bloodui.site.render_hero(props)
+}
+
+/// Renders a transparent pricing grid section via `bloodui.site`.
+pub fn render_bloodui_pricing(props: bloodui.site.PricingGridProps) -> str {
+    bloodui.site.render_pricing_grid(props)
+}
+
+/// Renders a blog post article via `bloodui.site`.
+pub fn render_bloodui_blog_post(entry: bloodui.site.PostEntry) -> str {
+    bloodui.site.render_blog_post(entry)
+}
+
+/// Renders a documentation shell with sidebar navigation via `bloodui.site`.
+pub fn render_bloodui_docs_page(props: bloodui.site.DocsShellProps) -> str {
+    bloodui.site.render_docs_shell(props)
+}
+
+/// Composes a complete HTML5 website page (navbar + body + legal footer + theme CSS + SEO head) via `bloodui.site`.
+pub fn render_bloodui_site_page(
+    meta: bloodui.site.SiteMeta,
+    nav: bloodui.site.NavbarProps,
+    body_html: str,
+    footer: bloodui.site.LegalFooterProps,
+) -> str {
+    let nav_html = bloodui.site.render_navbar(nav)
+    let footer_html = bloodui.site.render_legal_footer(footer)
+    bloodui.site.render_page_shell(meta, nav_html, body_html, footer_html)
+}
+
+/// Prebuilt controls may carry application-specific data attributes. The label is plain text.
+pub fn render_labeled_control(id: str, label: str, control_html: str) -> str {
+    let sid = bloodui.core.escape_attr(id)
+    "<div class=\"bui-field\"><label class=\"bui-label\" for=\"$sid\">${bloodui.core.escape_html(label)}</label>$control_html</div>"
+}
+
+pub fn render_choice(id: str, label: str, name: str, options: Vec<(str, str)>, selected: str) -> str {
+    let items = options.map { p => bloodui.core.SelectOption { value: p.0.clone(), label: p.1.clone() } }
+    bloodui.core.render_select(bloodui.core.SelectProps {
+        id: id.clone(), name: name.clone(), label: label.clone(), selected: selected.clone(),
+        options: items, required: true,
+    })
+}
+
+pub fn render_panel(title: str, subtitle: str, body_html: str) -> str {
+    let hint = if subtitle.is_empty() { "" } else { "<p>${bloodui.core.escape_html(subtitle)}</p>" }
+    let head = "<header><h2>${bloodui.core.escape_html(title)}</h2>$hint</header>"
+    bloodui.core.render_card(.Section, .Neutral, "", "$head$body_html")
+}
+
+pub fn render_empty_action(title: str, next_html: str) -> str {
+    bloodui.core.render_empty_state(bloodui.core.EmptyStateProps {
+        title: title.clone(), heading_level: .H3, action_html: "<p>$next_html</p>",
+    })
+}
+
+/// The core text table escapes every cell. Preserve the caller's trusted action
+/// forms and mobile data-label attributes, while escaping all plain labels.
+pub fn render_action_table(caption: str, labels: Vec<str>, rows_html: Vec<str>) -> str {
+    let title = bloodui.core.escape_attr(caption)
+    let th = labels.map { h => "<th scope=\"col\">${bloodui.core.escape_html(h)}</th>" }
+    "<table class=\"bui-table\" aria-label=\"$title\"><thead><tr>${std.text.join(th, "")}</tr></thead><tbody>${std.text.join(rows_html, "")}</tbody></table>"
+}
+
+priv fn page_link(url: str, rel: str, text: str) -> str {
+    if url.is_empty() { return "" }
+    let target = bloodui.core.sanitize_url(url)
+    if target == "#" { return "" }
+    "<a class=\"gz-btn\" href=\"${bloodui.core.escape_attr(target)}\" rel=\"$rel\">$text</a>"
+}
+
+pub fn render_time_pager(page: i64, previous_url: str, next_url: str) -> str {
+    let prev = page_link(previous_url, "prev", "Newer")
+    let next = page_link(next_url, "next", "Older")
+    if prev.is_empty() && next.is_empty() { return "" }
+    "<nav class=\"bui-pager\" aria-label=\"Pages\">$prev<span>Page $page</span>$next</nav>"
+}

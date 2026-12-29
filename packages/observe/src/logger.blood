@@ -1,0 +1,284 @@
+/// Canonical Wide-Event Structured JSON Logger, W3C traceparent propagation,
+/// and fail-closed secret scrubbing for `spine` surfaces (HTTP, jobs, MCP).
+namespace getzeny.observe
+
+/// Canonical log severity levels.
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+}
+
+/// Distributed trace context propagated across HTTP -> jobs -> MCP boundaries.
+@derive(std.Json, Eq, Show)
+pub struct TraceContext {
+    pub trace_id: str
+    pub span_id: str
+    pub parent_span_id: str = ""
+}
+
+/// Arbitrary key-value structured field attached to a `WideEvent`.
+@derive(std.Json, Eq, Show)
+pub struct LogField {
+    pub key: str
+    pub value: str
+}
+
+/// Canonical wide event emitted once per request, job, or MCP tool invocation.
+@derive(Eq, Show)
+pub struct WideEvent {
+    pub timestamp_ms: i64 = 0i64
+    pub level: LogLevel = .Info
+    pub trace_id: str = ""
+    pub span_id: str = ""
+    pub surface: str = ""
+    pub action: str = ""
+    pub tenant_id: str = ""
+    pub status_code: i64 = 200i64
+    pub duration_ms: i64 = 0i64
+    pub db_queries: i64 = 0i64
+    pub bytes_out: i64 = 0i64
+    pub error_code: str = ""
+    pub fields: Vec<LogField> = []
+}
+
+/// Returns the lowercase canonical name of a `LogLevel`.
+pub fn log_level_name(level: LogLevel) -> str {
+    match level {
+        .Debug => "debug"
+        .Info => "info"
+        .Warn => "warn"
+        .Error => "error"
+        .Fatal => "fatal"
+    }
+}
+
+/// Returns numeric severity rank (`0` = Debug .. `4` = Fatal) for log filtering.
+pub fn log_level_rank(level: LogLevel) -> u8 {
+    match level {
+        .Debug => 0u8
+        .Info => 1u8
+        .Warn => 2u8
+        .Error => 3u8
+        .Fatal => 4u8
+    }
+}
+
+/// Parses a case-insensitive log level string.
+pub fn parse_log_level(raw: str) -> Option<LogLevel> {
+    let clean = raw.trim().lower()
+    if clean == "debug" { return .Some(.Debug) }
+    if clean == "info" { return .Some(.Info) }
+    if clean == "warn" || clean == "warning" { return .Some(.Warn) }
+    if clean == "error" { return .Some(.Error) }
+    if clean == "fatal" { return .Some(.Fatal) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// W3C traceparent Parsing & Formatting
+// ---------------------------------------------------------------------------
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 97u8 && b <= 102u8)
+        || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn is_valid_hex_id(s: str, expected_len: u64, allow_all_zero: bool) -> bool {
+    let raw: [u8] = s
+    if raw.len() != expected_len {
+        return false
+    }
+    let all_zero = true
+    for b in raw {
+        if !is_hex_byte(b) {
+            return false
+        }
+        if b != 48u8 {
+            all_zero = false
+        }
+    }
+    allow_all_zero || !all_zero
+}
+
+priv fn slice_ascii(raw: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(raw[start..end])
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Parses a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
+/// Rejects malformed headers, unsupported versions, and all-zero trace/span IDs.
+pub fn parse_traceparent(header: str) -> Option<TraceContext> {
+    let trimmed = header.trim()
+    let raw: [u8] = trimmed
+    if raw.len() != 55u64 {
+        return .None
+    }
+    if raw[0u64] != 48u8 || raw[1u64] != 48u8 {
+        return .None
+    }
+    if raw[2u64] != 45u8 || raw[35u64] != 45u8 || raw[52u64] != 45u8 {
+        return .None
+    }
+    let trace_id = slice_ascii(raw, 3u64, 35u64).lower()
+    let parent_id = slice_ascii(raw, 36u64, 52u64).lower()
+    let flags = slice_ascii(raw, 53u64, 55u64).lower()
+    if !is_valid_hex_id(trace_id, 32u64, false) {
+        return .None
+    }
+    if !is_valid_hex_id(parent_id, 16u64, false) {
+        return .None
+    }
+    if !is_valid_hex_id(flags, 2u64, true) {
+        return .None
+    }
+    .Some(TraceContext {
+        trace_id: trace_id,
+        span_id: parent_id.clone(),
+        parent_span_id: parent_id,
+    })
+}
+
+/// Derives a child `TraceContext` for downstream work (e.g., HTTP -> job -> MCP)
+/// preserving `trace_id` and recording the incoming `span_id` as `parent_span_id`.
+pub fn child_trace_context(parent: TraceContext, new_span_id: str) -> TraceContext {
+    let next_span = new_span_id.trim().lower()
+    TraceContext {
+        trace_id: parent.trace_id.trim().lower(),
+        span_id: next_span,
+        parent_span_id: parent.span_id.trim().lower(),
+    }
+}
+
+/// Formats a `TraceContext` as a W3C `traceparent` header with explicit sampling flag.
+pub fn format_traceparent_sampled(ctx: TraceContext, sampled: bool) -> str {
+    let tid = ctx.trace_id.trim().lower()
+    let raw_sid = ctx.span_id.trim().lower()
+    let sid = if raw_sid.is_empty() { ctx.parent_span_id.trim().lower() } else { raw_sid }
+    if !is_valid_hex_id(tid, 32u64, false) || !is_valid_hex_id(sid, 16u64, false) {
+        return ""
+    }
+    let flags = if sampled { "01" } else { "00" }
+    "00-${tid}-${sid}-${flags}"
+}
+
+/// Formats a `TraceContext` as a sampled W3C `traceparent` header (`00-<trace>-<span>-01`).
+pub fn format_traceparent(ctx: TraceContext) -> str {
+    format_traceparent_sampled(ctx, true)
+}
+
+// ---------------------------------------------------------------------------
+// Automatic Secret Scrubbing (delegates to single-pass getzeny.otel.redact_sensitive)
+// ---------------------------------------------------------------------------
+
+/// Returns true when a structured field key names a credential or secret.
+pub fn is_sensitive_key(key: str) -> bool {
+    let k = key.trim().lower()
+    k.contains("password")
+        || k.contains("passwd")
+        || k.contains("secret")
+        || k.contains("token")
+        || k.contains("api_key")
+        || k.contains("api-key")
+        || k.contains("apikey")
+        || k.contains("authorization")
+        || k.contains("private_key")
+        || k.contains("private-key")
+        || k.contains("access_key")
+        || k.contains("access-key")
+        || k.contains("cookie")
+}
+
+/// Scrubs Bearer/Basic tokens, `sk_live_`/`sk_test_`, `ghp_`, JWT `eyJ...`,
+/// PEM blocks, emails, cards, and inline/JSON `password`/`secret`/`token`/`api_key`/`authorization` values.
+pub fn scrub_sensitive(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    getzeny.otel.redact_sensitive(s)
+}
+
+// ---------------------------------------------------------------------------
+// Single-Pass Pre-Sized Wide-Event JSON Renderer
+// ---------------------------------------------------------------------------
+
+pub fn push_i64_ascii(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(45u8)
+        let mag = if v == -9_223_372_036_854_775_807i64 - 1i64 {
+            9_223_372_036_854_775_808u64
+        } else {
+            (-v).to_u64()
+        }
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_json_str_field(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
+    out.push_str(if comma { ",\"" } else { "\"" })
+    getzeny.otel.push_json_escaped(mut out, key)
+    out.push_str("\":\"")
+    getzeny.otel.push_json_escaped(mut out, val)
+    out.push_byte(34u8)
+}
+
+priv fn push_json_i64_field(mut out: std.bytes.Bytes, key: str, val: i64, comma: bool) {
+    out.push_str(if comma { ",\"" } else { "\"" })
+    out.push_str(key)
+    out.push_str("\":")
+    push_i64_ascii(mut out, val)
+}
+
+/// Renders a canonical structured JSON log line for `ev` in a single pre-sized pass.
+/// Automatically scrubs all sensitive values and keys and escapes every JSON character.
+pub fn render_wide_event_json(ev: WideEvent) -> str {
+    let est = 320u64 + ev.surface.len() + ev.action.len() + ev.tenant_id.len() + ev.fields.len() * 48u64
+    let out = std.bytes.Bytes.with_capacity(est)
+    out.push_byte(123u8)
+    push_json_i64_field(mut out, "timestamp_ms", ev.timestamp_ms, false)
+    push_json_str_field(mut out, "level", log_level_name(ev.level), true)
+    push_json_str_field(mut out, "trace_id", scrub_sensitive(ev.trace_id), true)
+    push_json_str_field(mut out, "span_id", scrub_sensitive(ev.span_id), true)
+    push_json_str_field(mut out, "surface", scrub_sensitive(ev.surface), true)
+    push_json_str_field(mut out, "action", scrub_sensitive(ev.action), true)
+    push_json_str_field(mut out, "tenant_id", scrub_sensitive(ev.tenant_id), true)
+    push_json_i64_field(mut out, "status_code", ev.status_code, true)
+    push_json_i64_field(mut out, "duration_ms", ev.duration_ms, true)
+    push_json_i64_field(mut out, "db_queries", ev.db_queries, true)
+    push_json_i64_field(mut out, "bytes_out", ev.bytes_out, true)
+    push_json_str_field(mut out, "error_code", scrub_sensitive(ev.error_code), true)
+    out.push_str(",\"fields\":{")
+    let i: u64 = 0u64
+    while i < ev.fields.len() {
+        let f = ev.fields[i]
+        let safe_val = if is_sensitive_key(f.key) { "[REDACTED]" } else { scrub_sensitive(f.value) }
+        push_json_str_field(mut out, f.key, safe_val, i > 0u64)
+        i += 1u64
+    }
+    out.push_str("}}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Converts a `WideEvent` into a `getzeny.otel.OtelSpan` for pluggable OTel sink export.
+pub fn wide_event_to_otel_span(ev: WideEvent, project_id: str) -> getzeny.otel.OtelSpan {
+    let status = if ev.status_code >= 500i64 || !ev.error_code.is_empty() { "error" } else { "ok" }
+    let start_ms = if ev.timestamp_ms < 0i64 { 0u64 } else { ev.timestamp_ms.to_u64() }
+    let dur_ms = if ev.duration_ms < 0i64 { 0u64 } else { ev.duration_ms.to_u64() }
+    getzeny.otel.OtelSpan {
+        trace_id: scrub_sensitive(ev.trace_id),
+        span_id: scrub_sensitive(ev.span_id),
+        project_id: project_id.clone(),
+        name: "${scrub_sensitive(ev.surface)}:${scrub_sensitive(ev.action)}",
+        start_ms: start_ms,
+        duration_ms: dur_ms,
+        status: status,
+        attrs: "status=${ev.status_code},db_queries=${ev.db_queries},bytes_out=${ev.bytes_out}",
+    }
+}

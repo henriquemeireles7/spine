@@ -1,0 +1,72 @@
+/// `getzeny.observe` (`spine.observe`) — Canonical wide-event JSON logging,
+/// W3C traceparent propagation, secret scrubbing, fingerprinted error tracking,
+/// live p50/p95/p99 metrics, Prometheus/JSON `/metrics`, and SLO alerting.
+namespace getzeny.observe
+
+/// Returns the canonical package name.
+pub fn package_name() -> str {
+    "getzeny.observe"
+}
+
+priv fn format_health_envelope(
+    app_name: str,
+    reg: MetricsRegistry,
+    policy: SloPolicy,
+    errors_json: str,
+) -> str {
+    let eval = evaluate_slo(reg, policy)
+    let metrics_json = render_metrics_json(reg)
+    let slo_json = render_bloodserver_alert_json(eval, app_name)
+    let out = std.bytes.Bytes.with_capacity(256u64 + metrics_json.len() + slo_json.len() + errors_json.len())
+    out.push_str("{\"app\":\"")
+    getzeny.otel.push_json_escaped(mut out, app_name.trim())
+    out.push_str("\",\"ok\":")
+    out.push_str(if eval.ok { "true" } else { "false" })
+    out.push_str(",\"status\":\"")
+    out.push_str(if eval.ok { "healthy" } else { "degraded" })
+    out.push_str("\",\"slo\":")
+    out.push_str(slo_json)
+    out.push_str(",\"metrics\":")
+    out.push_str(metrics_json)
+    out.push_str(",\"errors\":")
+    out.push_str(errors_json)
+    out.push_byte(125u8)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{}" }
+}
+
+/// Renders a unified `/healthz` + `bloodserver` live cockpit JSON snapshot combining
+/// live metrics, SLO evaluation, and in-memory error ring buffer telemetry.
+pub fn health_snapshot_json(
+    app_name: str,
+    reg: MetricsRegistry,
+    buf: ErrorRingBuffer,
+    policy: SloPolicy,
+) -> str {
+    let open_errors = ring_open_error_count(buf)
+    let err_out = std.bytes.Bytes.with_capacity(160u64)
+    err_out.push_str("{\"open_unique\":")
+    err_out.push_u64(open_errors)
+    err_out.push_str(",\"ring_size\":")
+    err_out.push_u64(buf.entries.len())
+    err_out.push_str(",\"ring_capacity\":")
+    err_out.push_u64(buf.capacity)
+    err_out.push_str(",\"total_recorded\":")
+    err_out.push_u64(buf.total_recorded)
+    err_out.push_str(",\"evicted\":")
+    err_out.push_u64(buf.evicted)
+    err_out.push_byte(125u8)
+    let err_json = try { std.bytes.Bytes.into_str(move err_out)? } catch { _ => "{}" }
+    format_health_envelope(app_name, reg, policy, err_json)
+}
+
+/// Renders a unified `/healthz` JSON snapshot backed by persisted SQLite WAL `observe_errors`.
+pub fn health_snapshot_db_json(
+    app_name: str,
+    reg: MetricsRegistry,
+    mut db: bsqlite.Database,
+    tenant_id: str,
+    policy: SloPolicy,
+) -> str needs { std.sys.Fs } {
+    let err_json = error_summary_json(mut db, tenant_id, 10i64)
+    format_health_envelope(app_name, reg, policy, err_json)
+}

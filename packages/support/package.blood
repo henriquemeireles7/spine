@@ -1,0 +1,11 @@
+Package {
+    name: "getzeny.support"
+    version: "0.2.0"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ab6fe7ee157f961d686f9fd1c026197676358bab", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "getzeny.otel", caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Random] }
+        Dep { name: "getzeny.ui", caps: [.Fs, .Stdio] }
+    ]
+}

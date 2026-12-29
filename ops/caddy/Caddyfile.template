@@ -1,0 +1,135 @@
+# bloodspine Caddyfile Template — Automatic HTTPS Reverse Proxy for Blood Apps
+#
+# Usage (single app via envsubst):
+#   export APP_DOMAIN=eddy.getzeny.app APP_PORT=8082
+#   envsubst '${APP_DOMAIN} ${APP_PORT}' < ops/caddy/Caddyfile.template > /etc/caddy/Caddyfile
+#   caddy validate --config /etc/caddy/Caddyfile
+#
+# Usage (Caddy runtime env vars):
+#   Replace ${APP_DOMAIN} / ${APP_PORT} with {$APP_DOMAIN} / {$APP_PORT} if you
+#   prefer Caddy environment variable expansion at reload time.
+
+{
+	# Automatic HTTPS via ACME (Let's Encrypt / ZeroSSL).
+	# Set ACME_EMAIL in Caddy's environment or uncomment and set an ops address:
+	# email ops@getzeny.app
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+# Shared strict security headers + HSTS + server fingerprint removal
+(zeny_security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Cross-Origin-Opener-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(self)"
+		-Server
+		-X-Powered-By
+	}
+}
+
+# Shared compression + request size limit (adjust per app for large media uploads)
+(zeny_transport_defaults) {
+	encode zstd gzip
+	request_body {
+		max_size 10MB
+	}
+}
+
+# Shared reverse proxy profile for getzeny.web_core (HTTP/1.1 keep-alive + SSE + /healthz)
+(zeny_upstream) {
+	reverse_proxy 127.0.0.1:{args[0]} {
+		# Active upstream health check
+		health_uri /healthz
+		health_interval 15s
+		health_timeout 3s
+		health_status 200
+
+		# Immediate flushing for Server-Sent Events (SSE) progress streams
+		flush_interval -1
+
+		# Forwarding headers
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Request-Id {http.request.uuid}
+
+		transport http {
+			dial_timeout 3s
+			response_header_timeout 30s
+			read_timeout 60s
+			write_timeout 60s
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# 1. Single-App Default Site Block (parameterized via APP_DOMAIN & APP_PORT)
+# ---------------------------------------------------------------------------
+${APP_DOMAIN} {
+	import zeny_security_headers
+	import zeny_transport_defaults
+	import zeny_upstream ${APP_PORT}
+}
+
+# ---------------------------------------------------------------------------
+# 2. Multi-App Subdomain Example (uncomment to host all apps on one VPS)
+# ---------------------------------------------------------------------------
+# yaptocash.getzeny.app {
+# 	import zeny_security_headers
+# 	import zeny_transport_defaults
+# 	import zeny_upstream 8081
+# }
+#
+# eddy.getzeny.app {
+# 	import zeny_security_headers
+# 	import zeny_transport_defaults
+# 	# Raise request_body max_size if accepting direct video/audio uploads
+# 	request_body {
+# 		max_size 250MB
+# 	}
+# 	import zeny_upstream 8082
+# }
+#
+# scaly.getzeny.app {
+# 	import zeny_security_headers
+# 	import zeny_transport_defaults
+# 	import zeny_upstream 8083
+# }
+#
+# stucky.getzeny.app {
+# 	import zeny_security_headers
+# 	import zeny_transport_defaults
+# 	import zeny_upstream 8084
+# }
+
+# ---------------------------------------------------------------------------
+# 3. Multi-App Path-Prefix Example (single domain: getzeny.app/<app>)
+# ---------------------------------------------------------------------------
+# getzeny.app {
+# 	import zeny_security_headers
+# 	import zeny_transport_defaults
+#
+# 	handle_path /yaptocash/* {
+# 		import zeny_upstream 8081
+# 	}
+#
+# 	handle_path /eddy/* {
+# 		import zeny_upstream 8082
+# 	}
+#
+# 	handle_path /scaly/* {
+# 		import zeny_upstream 8083
+# 	}
+#
+# 	handle_path /stucky/* {
+# 		import zeny_upstream 8084
+# 	}
+#
+# 	handle {
+# 		respond "Not Found" 404
+# 	}
+# }

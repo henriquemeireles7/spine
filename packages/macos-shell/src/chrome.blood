@@ -1,0 +1,651 @@
+namespace getzeny.macos_shell
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VibrancyMaterial {
+    Sidebar,
+    HudWindow,
+    UnderWindowBackground,
+    Popover,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MacChromeConfig {
+    pub window_width: u32
+    pub window_height: u32
+    pub min_width: u32
+    pub min_height: u32
+    pub transparent_titlebar: bool
+    pub movable_by_background: bool
+    pub traffic_light_inset_x: u32
+    pub traffic_light_inset_y: u32
+    pub vibrancy_enabled: bool
+    pub vibrancy_material: VibrancyMaterial
+    pub menu_bar_enabled: bool
+    pub command_palette_key: str
+    pub tray_enabled: bool
+    pub tray_only: bool
+    pub tray_symbol: str
+    pub tray_popover_width: u32
+    pub tray_popover_height: u32
+    pub metal_slot_enabled: bool
+    pub metal_canvas: MetalCanvasConfig
+    pub updater_feed_url: str
+}
+
+@derive(Eq, Show)
+pub struct MacBundleConfig {
+    pub bundle: AppBundleSpec
+    pub chrome: MacChromeConfig
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FlagshipBundleInstallResult {
+    pub base: BundleInstallResult
+    pub swift_launcher_path: str
+    pub chrome_css_path: str
+}
+
+/// Default flagship macOS chrome configuration (transparent titlebar, frosted vibrancy, native NSMenu, Cmd+K).
+pub fn default_mac_chrome_config() -> MacChromeConfig {
+    MacChromeConfig {
+        window_width: 1280u32,
+        window_height: 820u32,
+        min_width: 720u32,
+        min_height: 480u32,
+        transparent_titlebar: true,
+        movable_by_background: true,
+        traffic_light_inset_x: 78u32,
+        traffic_light_inset_y: 38u32,
+        vibrancy_enabled: true,
+        vibrancy_material: .UnderWindowBackground,
+        menu_bar_enabled: true,
+        command_palette_key: "k",
+        tray_enabled: false,
+        tray_only: false,
+        tray_symbol: "sparkles",
+        tray_popover_width: 360u32,
+        tray_popover_height: 460u32,
+        metal_slot_enabled: false,
+        metal_canvas: default_metal_canvas_config(),
+        updater_feed_url: "",
+    }
+}
+
+/// Wraps an existing AppBundleSpec with flagship default MacChromeConfig.
+pub fn default_mac_bundle_config(spec: AppBundleSpec) -> MacBundleConfig {
+    MacBundleConfig {
+        bundle: spec.clone(),
+        chrome: default_mac_chrome_config(),
+    }
+}
+
+/// Maps VibrancyMaterial to its Swift NSVisualEffectView.Material literal.
+pub fn vibrancy_material_swift(mat: VibrancyMaterial) -> str {
+    match mat {
+        .Sidebar => ".sidebar"
+        .HudWindow => ".hudWindow"
+        .UnderWindowBackground => ".underWindowBackground"
+        .Popover => ".popover"
+    }
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let n = v & 15u8
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+@inline(always)
+priv fn is_swift_esc_byte(b: u8) -> bool {
+    b < 32u8 || b == 34u8 || b == 92u8 || b == 127u8
+}
+
+priv fn push_swift_esc_byte(mut out: std.bytes.Bytes, b: u8) {
+    if b == 92u8 { out.push_str("\\\\") }
+    else if b == 34u8 { out.push_str("\\\"") }
+    else if b == 10u8 { out.push_str("\\n") }
+    else if b == 13u8 { out.push_str("\\r") }
+    else if b == 9u8 { out.push_str("\\t") }
+    else if b == 0u8 { out.push_str("\\0") }
+    else {
+        out.push_str("\\u{")
+        out.push_byte(hex_digit_lower(b >> 4u8))
+        out.push_byte(hex_digit_lower(b))
+        out.push_byte(125u8)
+    }
+}
+
+/// Strictly escapes a string for safe embedding inside a Swift double-quoted string literal.
+/// Neutralizes quotes, backslashes, newlines, tabs, NULs, control chars, and `\(...)` interpolation.
+pub fn swift_escape_string(s: str) -> str {
+    let raw: [u8] = s
+    let n = raw.len()
+    let first: u64 = 0u64
+    while first < n && !is_swift_esc_byte(raw[first]) { first += 1u64 }
+    if first == n { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    if first > 0u64 { out.push_bytes(raw[0u64..first]) }
+    push_swift_esc_byte(mut out, raw[first])
+    let copied = first + 1u64
+    let i = copied
+    while i < n {
+        let b = raw[i]
+        if is_swift_esc_byte(b) {
+            if i > copied { out.push_bytes(raw[copied..i]) }
+            push_swift_esc_byte(mut out, b)
+            copied = i + 1u64
+        }
+        i += 1u64
+    }
+    if copied < n { out.push_bytes(raw[copied..n]) }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Wraps swift_escape_string(s) in Swift double quotes.
+pub fn swift_quote_string(s: str) -> str {
+    let esc = swift_escape_string(s)
+    "\"${esc}\""
+}
+
+/// Strict SF Symbol name validation (alnum, '.', '_', 1..=64 chars, no leading/trailing/double dots).
+pub fn is_safe_sf_symbol(sym: str) -> bool {
+    let n = sym.len()
+    if n == 0u64 || n > 64u64 { return false }
+    if !std.text.is_ascii_alnum(sym.byte(0u64)) { return false }
+    if sym.byte(n - 1u64) == 46u8 { return false }
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let b = sym.byte(i)
+        if b == 46u8 && prev == 46u8 { return false }
+        let ok = std.text.is_ascii_alnum(b) || b == 46u8 || b == 95u8
+        if !ok { return false }
+        prev = b
+        i += 1u64
+    }
+    true
+}
+
+/// Validates a single-character AppKit keyEquivalent (lowercase ASCII alphanumeric).
+pub fn is_safe_menu_key_equivalent(key: str) -> bool {
+    if key.len() != 1u64 { return false }
+    let b = key.byte(0u64)
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn validate_window_bounds(cfg: MacChromeConfig) -> Result<(), str> {
+    if cfg.window_width < 320u32 || cfg.window_width > 7680u32 {
+        return .Err("window_width must be within 320..=7680")
+    }
+    if cfg.window_height < 240u32 || cfg.window_height > 4320u32 {
+        return .Err("window_height must be within 240..=4320")
+    }
+    if cfg.min_width < 200u32 || cfg.min_width > cfg.window_width {
+        return .Err("min_width must be within 200..=window_width")
+    }
+    if cfg.min_height < 200u32 || cfg.min_height > cfg.window_height {
+        return .Err("min_height must be within 200..=window_height")
+    }
+    if cfg.traffic_light_inset_x > 240u32 || cfg.traffic_light_inset_y > 160u32 {
+        return .Err("traffic_light insets exceed safe bounds")
+    }
+    .Ok(())
+}
+
+priv fn validate_tray_bounds(cfg: MacChromeConfig) -> Result<(), str> {
+    if cfg.tray_only && !cfg.tray_enabled {
+        return .Err("tray_only requires tray_enabled = true")
+    }
+    if !cfg.tray_enabled { return .Ok(()) }
+    if !is_safe_sf_symbol(cfg.tray_symbol) {
+        return .Err("invalid SF Symbol name for tray_symbol")
+    }
+    if cfg.tray_popover_width < 180u32 || cfg.tray_popover_width > 1200u32 {
+        return .Err("tray_popover_width must be within 180..=1200")
+    }
+    if cfg.tray_popover_height < 160u32 || cfg.tray_popover_height > 1200u32 {
+        return .Err("tray_popover_height must be within 160..=1200")
+    }
+    .Ok(())
+}
+
+/// Fail-closed validation of MacChromeConfig (window bounds, insets, tray, Metal slot, updater URL).
+pub fn validate_mac_chrome_config(cfg: MacChromeConfig) -> Result<(), str> {
+    validate_window_bounds(cfg)?
+    if !is_safe_menu_key_equivalent(cfg.command_palette_key) {
+        return .Err("command_palette_key must be a single lowercase ASCII alphanumeric character")
+    }
+    validate_tray_bounds(cfg)?
+    validate_metal_canvas_config(cfg.metal_canvas)?
+    if !is_safe_https_url(cfg.updater_feed_url) {
+        return .Err("updater_feed_url must be empty or a non-private https:// URL")
+    }
+    .Ok(())
+}
+
+/// Fail-closed validation of a full MacBundleConfig (AppBundleSpec + MacChromeConfig).
+pub fn validate_mac_bundle_config(cfg: MacBundleConfig) -> Result<(), str> {
+    validate_bundle_spec(cfg.bundle)?
+    validate_mac_chrome_config(cfg.chrome)
+}
+
+/// Renders Contents/Info.plist including flagship macOS chrome, ATS, graphics switching, and LSUIElement.
+pub fn render_info_plist_with_chrome(spec: AppBundleSpec, chrome: MacChromeConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(1664u64)
+    push_plist_core_fields(mut out, spec)
+    out.push_str("    <key>NSSupportsAutomaticGraphicsSwitching</key><true/>\n")
+    if chrome.tray_enabled && chrome.tray_only {
+        out.push_str("    <key>LSUIElement</key><true/>\n")
+    }
+    out.push_str("    <key>NSAppTransportSecurity</key>\n    <dict>\n        <key>NSAllowsArbitraryLoads</key><false/>\n        <key>NSAllowsLocalNetworking</key><true/>\n    </dict>\n")
+    if !chrome.updater_feed_url.is_empty() && is_safe_https_url(chrome.updater_feed_url) {
+        push_plist_static_key(mut out, "    <key>SpineUpdateFeedURL</key><string>", chrome.updater_feed_url)
+    }
+    push_plist_url_types(mut out, spec)
+    out.push_str(PLIST_FOOTER)
+    bytes_into_str(move out)
+}
+
+/// Renders Contents/Info.plist for a MacBundleConfig.
+pub fn render_info_plist_for_bundle(cfg: MacBundleConfig) -> str {
+    render_info_plist_with_chrome(cfg.bundle, cfg.chrome)
+}
+
+/// Renders desktop-native CSS tokens disabling web overscroll/selection quirks with light/dark & WCAG AA parity.
+pub fn render_desktop_chrome_css(cfg: MacChromeConfig) -> str {
+    let titlebar_h = if cfg.transparent_titlebar { cfg.traffic_light_inset_y } else { 0u32 }
+    let inset_left = if cfg.transparent_titlebar { cfg.traffic_light_inset_x } else { 0u32 }
+    let light_bg = if cfg.vibrancy_enabled { "rgba(255, 255, 255, 0.72)" } else { "#ffffff" }
+    let dark_bg = if cfg.vibrancy_enabled { "rgba(22, 24, 29, 0.72)" } else { "#111318" }
+    let out = std.bytes.Bytes.with_capacity(1408u64)
+    out.push_str("/* getzeny.macos_shell flagship desktop chrome tokens */\n")
+    out.push_str(":root {\n")
+    out.push_str("  color-scheme: light dark;\n")
+    out.push_str("  --spine-titlebar-height: ${titlebar_h}px;\n")
+    out.push_str("  --spine-traffic-inset-left: ${inset_left}px;\n")
+    out.push_str("  --spine-vibrancy-bg: ")
+    out.push_str(light_bg)
+    out.push_str(";\n")
+    out.push_str("  --spine-focus-ring: #005fcc;\n")
+    out.push_str("}\n")
+    out.push_str("@media (prefers-color-scheme: dark) {\n")
+    out.push_str("  :root {\n")
+    out.push_str("    --spine-vibrancy-bg: ")
+    out.push_str(dark_bg)
+    out.push_str(";\n")
+    out.push_str("    --spine-focus-ring: #66b2ff;\n")
+    out.push_str("  }\n")
+    out.push_str("}\n")
+    out.push_str("html, body {\n")
+    out.push_str("  margin: 0;\n")
+    out.push_str("  padding: 0;\n")
+    out.push_str("  overscroll-behavior: none;\n")
+    out.push_str("  background: var(--spine-vibrancy-bg);\n")
+    out.push_str("  -webkit-font-smoothing: antialiased;\n")
+    out.push_str("}\n")
+    out.push_str(".spine-chrome, .spine-titlebar, .spine-toolbar, nav, header, button {\n")
+    out.push_str("  -webkit-user-select: none;\n")
+    out.push_str("  user-select: none;\n")
+    out.push_str("}\n")
+    out.push_str(".spine-selectable, input, textarea, pre, code, [contenteditable=\"true\"] {\n")
+    out.push_str("  -webkit-user-select: text;\n")
+    out.push_str("  user-select: text;\n")
+    out.push_str("}\n")
+    out.push_str(".spine-titlebar, .spine-drag-region {\n")
+    out.push_str("  -webkit-app-region: drag;\n")
+    out.push_str("}\n")
+    out.push_str(".spine-no-drag, .spine-titlebar button, .spine-titlebar a, .spine-titlebar input, .spine-titlebar select {\n")
+    out.push_str("  -webkit-app-region: no-drag;\n")
+    out.push_str("}\n")
+    out.push_str(".spine-titlebar {\n")
+    out.push_str("  min-height: var(--spine-titlebar-height);\n")
+    out.push_str("  padding-left: var(--spine-traffic-inset-left);\n")
+    out.push_str("  display: flex;\n")
+    out.push_str("  align-items: center;\n")
+    out.push_str("  box-sizing: border-box;\n")
+    out.push_str("}\n")
+    out.push_str(".spine-safe-content {\n")
+    out.push_str("  padding-top: var(--spine-titlebar-height);\n")
+    out.push_str("}\n")
+    out.push_str(":focus-visible {\n")
+    out.push_str("  outline: 2px solid var(--spine-focus-ring);\n")
+    out.push_str("  outline-offset: 2px;\n")
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_swift_window_setup(mut out: std.bytes.Bytes, spec: AppBundleSpec, chrome: MacChromeConfig) {
+    let app_q = swift_quote_string(spec.app_name)
+    let mask = if chrome.transparent_titlebar {
+        "[.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]"
+    } else {
+        "[.titled, .closable, .miniaturizable, .resizable]"
+    }
+    let movable = if chrome.movable_by_background { "true" } else { "false" }
+    out.push_str("    private func setupMainWindow() {\n")
+    out.push_str("        let contentRect = NSRect(x: 0, y: 0, width: ${chrome.window_width}, height: ${chrome.window_height})\n")
+    out.push_str("        let win = NSWindow(contentRect: contentRect, styleMask: ")
+    out.push_str(mask)
+    out.push_str(", backing: .buffered, defer: false)\n")
+    out.push_str("        win.title = ")
+    out.push_str(app_q)
+    out.push_str("\n")
+    out.push_str("        win.minSize = NSSize(width: ${chrome.min_width}, height: ${chrome.min_height})\n")
+    if chrome.transparent_titlebar {
+        out.push_str("        win.titlebarAppearsTransparent = true\n")
+        out.push_str("        win.titleVisibility = .hidden\n")
+        out.push_str("        win.titlebarSeparatorStyle = .none\n")
+        out.push_str("        win.isMovableByWindowBackground = ")
+        out.push_str(movable)
+        out.push_str("\n")
+    }
+    out.push_str("        let web = makeWebView(frame: contentRect)\n")
+    if chrome.vibrancy_enabled {
+        let mat = vibrancy_material_swift(chrome.vibrancy_material)
+        out.push_str("        win.isOpaque = false\n")
+        out.push_str("        win.backgroundColor = .clear\n")
+        out.push_str("        let vibrancyView = NSVisualEffectView(frame: contentRect)\n")
+        out.push_str("        vibrancyView.autoresizingMask = [.width, .height]\n")
+        out.push_str("        vibrancyView.blendingMode = .behindWindow\n")
+        out.push_str("        vibrancyView.material = ")
+        out.push_str(mat)
+        out.push_str("\n")
+        out.push_str("        vibrancyView.state = .followsWindowActiveState\n")
+        if chrome.metal_slot_enabled {
+            out.push_str("        let metalView = SpineMetalHostView(frame: contentRect)\n")
+            out.push_str("        metalView.autoresizingMask = [.width, .height]\n")
+            out.push_str("        vibrancyView.addSubview(metalView)\n")
+            out.push_str("        self.metalHostView = metalView\n")
+        }
+        out.push_str("        vibrancyView.addSubview(web)\n")
+        out.push_str("        win.contentView = vibrancyView\n")
+    } else {
+        out.push_str("        win.isOpaque = true\n")
+        if chrome.metal_slot_enabled {
+            out.push_str("        let rootView = NSView(frame: contentRect)\n")
+            out.push_str("        rootView.autoresizingMask = [.width, .height]\n")
+            out.push_str("        let metalView = SpineMetalHostView(frame: contentRect)\n")
+            out.push_str("        metalView.autoresizingMask = [.width, .height]\n")
+            out.push_str("        rootView.addSubview(metalView)\n")
+            out.push_str("        rootView.addSubview(web)\n")
+            out.push_str("        self.metalHostView = metalView\n")
+            out.push_str("        win.contentView = rootView\n")
+        } else {
+            out.push_str("        win.contentView = web\n")
+        }
+    }
+    out.push_str("        win.center()\n")
+    out.push_str("        self.mainWindow = win\n")
+    out.push_str("        self.webView = web\n")
+    if !chrome.tray_only {
+        out.push_str("        win.makeKeyAndOrderFront(nil)\n")
+    }
+    out.push_str("    }\n\n")
+}
+
+priv fn push_swift_webview_factory(mut out: std.bytes.Bytes, spec: AppBundleSpec, chrome: MacChromeConfig) {
+    let css = render_desktop_chrome_css(chrome)
+    let css_q = swift_quote_string(css)
+    let url_q = swift_quote_string("http://127.0.0.1:${spec.port}/")
+    let draws_bg = if chrome.vibrancy_enabled { "false" } else { "true" }
+    out.push_str("    private func makeWebView(frame: NSRect) -> WKWebView {\n")
+    out.push_str("        let cfg = WKWebViewConfiguration()\n")
+    out.push_str("        let cssPayload = ")
+    out.push_str(css_q)
+    out.push_str("\n")
+    out.push_str("        let encodedCss = (try? JSONSerialization.data(withJSONObject: [cssPayload])).flatMap { String(data: $0, encoding: .utf8) } ?? \"[\\\"\\\"]\"\n")
+    out.push_str("        let injectJs = \"(function(){var s=document.createElement('style');s.id='spine-desktop-chrome';s.textContent=\" + encodedCss + \"[0];(document.head||document.documentElement).appendChild(s);})();\"\n")
+    out.push_str("        let userScript = WKUserScript(source: injectJs, injectionTime: .atDocumentEnd, forMainFrameOnly: true)\n")
+    out.push_str("        cfg.userContentController.addUserScript(userScript)\n")
+    out.push_str("        let web = WKWebView(frame: frame, configuration: cfg)\n")
+    out.push_str("        web.autoresizingMask = [.width, .height]\n")
+    out.push_str("        web.setValue(")
+    out.push_str(draws_bg)
+    out.push_str(", forKey: \"drawsBackground\")\n")
+    out.push_str("        if let url = URL(string: ")
+    out.push_str(url_q)
+    out.push_str(") { web.load(URLRequest(url: url)) }\n")
+    out.push_str("        return web\n")
+    out.push_str("    }\n\n")
+}
+
+priv fn push_swift_menu_setup(mut out: std.bytes.Bytes, spec: AppBundleSpec, chrome: MacChromeConfig) {
+    if !chrome.menu_bar_enabled { return }
+    let app_q = swift_quote_string(spec.app_name)
+    let about_q = swift_quote_string("About ${spec.app_name}")
+    let hide_q = swift_quote_string("Hide ${spec.app_name}")
+    let quit_q = swift_quote_string("Quit ${spec.app_name}")
+    let cmd_k_q = swift_quote_string(chrome.command_palette_key)
+    out.push_str("    private func setupMainMenu() {\n")
+    out.push_str("        let mainMenu = NSMenu()\n")
+    out.push_str("        let appItem = NSMenuItem()\n")
+    out.push_str("        let appMenu = NSMenu(title: ")
+    out.push_str(app_q)
+    out.push_str(")\n")
+    out.push_str("        appMenu.addItem(withTitle: ")
+    out.push_str(about_q)
+    out.push_str(", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: \"\")\n")
+    out.push_str("        appMenu.addItem(NSMenuItem.separator())\n")
+    out.push_str("        let settingsItem = NSMenuItem(title: \"Settings\\u{2026}\", action: #selector(openSettings(_:)), keyEquivalent: \",\")\n")
+    out.push_str("        settingsItem.target = self\n")
+    out.push_str("        appMenu.addItem(settingsItem)\n")
+    out.push_str("        appMenu.addItem(NSMenuItem.separator())\n")
+    out.push_str("        appMenu.addItem(withTitle: ")
+    out.push_str(hide_q)
+    out.push_str(", action: #selector(NSApplication.hide(_:)), keyEquivalent: \"h\")\n")
+    out.push_str("        let hideOthers = appMenu.addItem(withTitle: \"Hide Others\", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: \"h\")\n")
+    out.push_str("        hideOthers.keyEquivalentModifierMask = [.command, .option]\n")
+    out.push_str("        appMenu.addItem(withTitle: \"Show All\", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: \"\")\n")
+    out.push_str("        appMenu.addItem(NSMenuItem.separator())\n")
+    out.push_str("        appMenu.addItem(withTitle: ")
+    out.push_str(quit_q)
+    out.push_str(", action: #selector(NSApplication.terminate(_:)), keyEquivalent: \"q\")\n")
+    out.push_str("        appItem.submenu = appMenu\n")
+    out.push_str("        mainMenu.addItem(appItem)\n\n")
+    out.push_str("        let fileItem = NSMenuItem()\n")
+    out.push_str("        let fileMenu = NSMenu(title: \"File\")\n")
+    out.push_str("        let newWinItem = NSMenuItem(title: \"New Window\", action: #selector(showMainWindow(_:)), keyEquivalent: \"n\")\n")
+    out.push_str("        newWinItem.target = self\n")
+    out.push_str("        fileMenu.addItem(newWinItem)\n")
+    out.push_str("        fileMenu.addItem(withTitle: \"Close Window\", action: #selector(NSWindow.performClose(_:)), keyEquivalent: \"w\")\n")
+    out.push_str("        fileItem.submenu = fileMenu\n")
+    out.push_str("        mainMenu.addItem(fileItem)\n\n")
+    out.push_str("        let editItem = NSMenuItem()\n")
+    out.push_str("        let editMenu = NSMenu(title: \"Edit\")\n")
+    out.push_str("        editMenu.addItem(withTitle: \"Undo\", action: Selector((\"undo:\")), keyEquivalent: \"z\")\n")
+    out.push_str("        let redo = editMenu.addItem(withTitle: \"Redo\", action: Selector((\"redo:\")), keyEquivalent: \"z\")\n")
+    out.push_str("        redo.keyEquivalentModifierMask = [.command, .shift]\n")
+    out.push_str("        editMenu.addItem(NSMenuItem.separator())\n")
+    out.push_str("        editMenu.addItem(withTitle: \"Cut\", action: #selector(NSText.cut(_:)), keyEquivalent: \"x\")\n")
+    out.push_str("        editMenu.addItem(withTitle: \"Copy\", action: #selector(NSText.copy(_:)), keyEquivalent: \"c\")\n")
+    out.push_str("        editMenu.addItem(withTitle: \"Paste\", action: #selector(NSText.paste(_:)), keyEquivalent: \"v\")\n")
+    out.push_str("        editMenu.addItem(withTitle: \"Select All\", action: #selector(NSText.selectAll(_:)), keyEquivalent: \"a\")\n")
+    out.push_str("        editItem.submenu = editMenu\n")
+    out.push_str("        mainMenu.addItem(editItem)\n\n")
+    out.push_str("        let viewItem = NSMenuItem()\n")
+    out.push_str("        let viewMenu = NSMenu(title: \"View\")\n")
+    out.push_str("        let paletteItem = NSMenuItem(title: \"Command Palette\\u{2026}\", action: #selector(openCommandPalette(_:)), keyEquivalent: ")
+    out.push_str(cmd_k_q)
+    out.push_str(")\n")
+    out.push_str("        paletteItem.target = self\n")
+    out.push_str("        viewMenu.addItem(paletteItem)\n")
+    out.push_str("        let reloadItem = NSMenuItem(title: \"Reload\", action: #selector(reloadWebView(_:)), keyEquivalent: \"r\")\n")
+    out.push_str("        reloadItem.target = self\n")
+    out.push_str("        viewMenu.addItem(reloadItem)\n")
+    out.push_str("        viewMenu.addItem(NSMenuItem.separator())\n")
+    out.push_str("        let fullScreen = viewMenu.addItem(withTitle: \"Enter Full Screen\", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: \"f\")\n")
+    out.push_str("        fullScreen.keyEquivalentModifierMask = [.command, .control]\n")
+    out.push_str("        viewItem.submenu = viewMenu\n")
+    out.push_str("        mainMenu.addItem(viewItem)\n\n")
+    out.push_str("        let windowItem = NSMenuItem()\n")
+    out.push_str("        let windowMenu = NSMenu(title: \"Window\")\n")
+    out.push_str("        windowMenu.addItem(withTitle: \"Minimize\", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: \"m\")\n")
+    out.push_str("        windowMenu.addItem(withTitle: \"Zoom\", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: \"\")\n")
+    out.push_str("        windowMenu.addItem(NSMenuItem.separator())\n")
+    out.push_str("        windowMenu.addItem(withTitle: \"Bring All to Front\", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: \"\")\n")
+    out.push_str("        windowItem.submenu = windowMenu\n")
+    out.push_str("        mainMenu.addItem(windowItem)\n")
+    out.push_str("        NSApp.mainMenu = mainMenu\n")
+    out.push_str("        NSApp.windowsMenu = windowMenu\n")
+    out.push_str("    }\n\n")
+}
+
+priv fn push_swift_tray_setup(mut out: std.bytes.Bytes, spec: AppBundleSpec, chrome: MacChromeConfig) {
+    if !chrome.tray_enabled { return }
+    let sym_q = swift_quote_string(chrome.tray_symbol)
+    let app_q = swift_quote_string(spec.app_name)
+    out.push_str("    private func setupTrayPopover() {\n")
+    out.push_str("        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)\n")
+    out.push_str("        if let button = item.button {\n")
+    out.push_str("            button.image = NSImage(systemSymbolName: ")
+    out.push_str(sym_q)
+    out.push_str(", accessibilityDescription: ")
+    out.push_str(app_q)
+    out.push_str(")\n")
+    out.push_str("            button.action = #selector(toggleTrayPopover(_:))\n")
+    out.push_str("            button.target = self\n")
+    out.push_str("        }\n")
+    out.push_str("        let pop = NSPopover()\n")
+    out.push_str("        pop.contentSize = NSSize(width: ${chrome.tray_popover_width}, height: ${chrome.tray_popover_height})\n")
+    out.push_str("        pop.behavior = .transient\n")
+    out.push_str("        let vc = NSViewController()\n")
+    out.push_str("        vc.view = makeWebView(frame: NSRect(x: 0, y: 0, width: ${chrome.tray_popover_width}, height: ${chrome.tray_popover_height}))\n")
+    out.push_str("        pop.contentViewController = vc\n")
+    out.push_str("        self.statusItem = item\n")
+    out.push_str("        self.trayPopover = pop\n")
+    out.push_str("    }\n\n")
+    out.push_str("    @objc private func toggleTrayPopover(_ sender: AnyObject?) {\n")
+    out.push_str("        guard let pop = self.trayPopover, let button = self.statusItem?.button else { return }\n")
+    out.push_str("        if pop.isShown { pop.performClose(sender) } else { pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }\n")
+    out.push_str("    }\n\n")
+}
+
+/// Generates a complete AppKit/WebKit Swift launcher with unified titlebar, vibrancy, NSMenu, optional tray, and Metal slot.
+pub fn render_swift_launcher(spec: AppBundleSpec, chrome: MacChromeConfig) -> Result<str, str> {
+    validate_bundle_spec(spec)?
+    validate_mac_chrome_config(chrome)?
+    let metal_cfg = MetalCanvasConfig {
+        enabled: chrome.metal_slot_enabled,
+        pixel_format: chrome.metal_canvas.pixel_format,
+        preferred_fps: chrome.metal_canvas.preferred_fps,
+        framebuffer_only: chrome.metal_canvas.framebuffer_only,
+        transparent_clear: chrome.metal_canvas.transparent_clear,
+        presents_with_transaction: chrome.metal_canvas.presents_with_transaction,
+        max_drawable_count: chrome.metal_canvas.max_drawable_count,
+        sample_count: chrome.metal_canvas.sample_count,
+        layer_id: chrome.metal_canvas.layer_id.clone(),
+    }
+    let metal_swift = render_metal_host_bridge_swift(metal_cfg)?
+    let out = std.bytes.Bytes.with_capacity(6144u64)
+    out.push_str("// Generated by getzeny.macos_shell (spine flagship macOS chrome)\n")
+    out.push_str("import AppKit\nimport Foundation\nimport WebKit\n")
+    if chrome.metal_slot_enabled {
+        out.push_str("import Metal\nimport MetalKit\n")
+    }
+    out.push_str("\n")
+    if !metal_swift.is_empty() {
+        out.push_str(metal_swift)
+        out.push_str("\n")
+    }
+    out.push_str("final class AppDelegate: NSObject, NSApplicationDelegate {\n")
+    out.push_str("    private var mainWindow: NSWindow?\n")
+    out.push_str("    private var webView: WKWebView?\n")
+    if chrome.tray_enabled {
+        out.push_str("    private var statusItem: NSStatusItem?\n")
+        out.push_str("    private var trayPopover: NSPopover?\n")
+    }
+    if chrome.metal_slot_enabled {
+        out.push_str("    private var metalHostView: SpineMetalHostView?\n")
+    }
+    out.push_str("\n    func applicationDidFinishLaunching(_ notification: Notification) {\n")
+    if chrome.menu_bar_enabled {
+        out.push_str("        setupMainMenu()\n")
+    }
+    out.push_str("        setupMainWindow()\n")
+    if chrome.tray_enabled {
+        out.push_str("        setupTrayPopover()\n")
+    }
+    out.push_str("        NSApp.activate(ignoringOtherApps: true)\n")
+    out.push_str("    }\n\n")
+    push_swift_window_setup(mut out, spec, chrome)
+    push_swift_webview_factory(mut out, spec, chrome)
+    push_swift_menu_setup(mut out, spec, chrome)
+    push_swift_tray_setup(mut out, spec, chrome)
+    out.push_str("    @objc private func openCommandPalette(_ sender: AnyObject?) {\n")
+    out.push_str("        self.webView?.evaluateJavaScript(\"window.dispatchEvent(new CustomEvent('spine:command-palette'))\", completionHandler: nil)\n")
+    out.push_str("    }\n\n")
+    out.push_str("    @objc private func openSettings(_ sender: AnyObject?) {\n")
+    out.push_str("        self.webView?.evaluateJavaScript(\"window.dispatchEvent(new CustomEvent('spine:settings'))\", completionHandler: nil)\n")
+    out.push_str("    }\n\n")
+    out.push_str("    @objc private func showMainWindow(_ sender: AnyObject?) {\n")
+    out.push_str("        self.mainWindow?.makeKeyAndOrderFront(sender)\n")
+    out.push_str("        NSApp.activate(ignoringOtherApps: true)\n")
+    out.push_str("    }\n\n")
+    out.push_str("    @objc private func reloadWebView(_ sender: AnyObject?) {\n")
+    out.push_str("        self.webView?.reload()\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+    out.push_str("let app = NSApplication.shared\n")
+    let policy = if chrome.tray_enabled && chrome.tray_only { ".accessory" } else { ".regular" }
+    out.push_str("app.setActivationPolicy(")
+    out.push_str(policy)
+    out.push_str(")\n")
+    out.push_str("let delegate = AppDelegate()\n")
+    out.push_str("app.delegate = delegate\n")
+    out.push_str("app.run()\n")
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Flagship convenience wrapper over render_swift_launcher taking a MacBundleConfig.
+pub fn render_flagship_swift_launcher(cfg: MacBundleConfig) -> Result<str, str> {
+    render_swift_launcher(cfg.bundle, cfg.chrome)
+}
+
+/// Builds a validated UpdateManifest directly from a MacBundleConfig and release artifact details.
+pub fn build_update_manifest_for_bundle(
+    cfg: MacBundleConfig,
+    target_version: str,
+    artifact_path: str,
+    expected_sha256: str,
+) -> Result<UpdateManifest, str> {
+    validate_mac_bundle_config(cfg)?
+    let manifest = UpdateManifest {
+        app_name: cfg.bundle.app_name.clone(),
+        current_version: cfg.bundle.version.clone(),
+        target_version: target_version.clone(),
+        artifact_url: cfg.chrome.updater_feed_url.clone(),
+        artifact_path: artifact_path.clone(),
+        target_binary_path: cfg.bundle.binary_path.clone(),
+        expected_sha256: expected_sha256.clone(),
+    }
+    validate_manifest(manifest)?
+    .Ok(manifest)
+}
+
+/// Installs a flagship `.app` bundle layout including chrome Info.plist, Swift launcher source, and desktop CSS.
+pub fn install_flagship_app_bundle(
+    cfg: MacBundleConfig,
+    target_dir: str,
+) -> Result<FlagshipBundleInstallResult, str> needs { std.sys.Fs, std.sys.Process } {
+    validate_mac_bundle_config(cfg)?
+    let swift_src = render_flagship_swift_launcher(cfg)?
+    let base = install_app_bundle(cfg.bundle, target_dir)?
+    let res_dir = std.path.join(std.path.join(base.app_dir, "Contents"), "Resources")
+    let swift_path = std.path.join(res_dir, "Launcher.swift")
+    let css_path = std.path.join(res_dir, "desktop-chrome.css")
+    let plist_body = render_info_plist_for_bundle(cfg)
+    let css_body = render_desktop_chrome_css(cfg.chrome)
+    let wrote = try {
+        std.sys.write_text(base.plist_path, plist_body)?
+        std.sys.write_text(swift_path, swift_src)?
+        std.sys.write_text(css_path, css_body)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        return .Err("failed to write flagship chrome bundle assets in ${base.app_dir}")
+    }
+    .Ok(FlagshipBundleInstallResult {
+        base: base,
+        swift_launcher_path: swift_path,
+        chrome_css_path: css_path,
+    })
+}

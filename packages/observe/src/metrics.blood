@@ -1,0 +1,493 @@
+/// Live Metrics Registry, Exact p50/p95/p99 Percentiles, Prometheus/JSON `/metrics`,
+/// SLO Alerting, `bloodserver` Alert Payload, and Pluggable OTel Export Bridge.
+namespace getzeny.observe
+
+pub const DEFAULT_SAMPLE_CAPACITY: u64 = 256u64
+pub const DEFAULT_MAX_ROUTES: u64 = 256u64
+
+/// Exact nearest-rank latency percentile summary in milliseconds.
+@derive(std.Json, Eq, Show)
+pub struct PercentileSummary {
+    pub count: u64 = 0u64
+    pub min_ms: i64 = 0i64
+    pub p50_ms: i64 = 0i64
+    pub p95_ms: i64 = 0i64
+    pub p99_ms: i64 = 0i64
+    pub max_ms: i64 = 0i64
+}
+
+/// Bounded per-surface/route counters and latency sample ring buffer.
+@derive(Eq, Show)
+pub struct RouteMetrics {
+    pub surface: str
+    pub route: str
+    pub requests_total: u64 = 0u64
+    pub db_queries_total: u64 = 0u64
+    pub bytes_out_total: u64 = 0u64
+    pub status_2xx: u64 = 0u64
+    pub status_4xx: u64 = 0u64
+    pub status_5xx: u64 = 0u64
+    pub sample_cap: u64
+    pub sample_cursor: u64 = 0u64
+    pub samples: Vec<i64> = []
+}
+
+/// Live in-memory metrics registry with bounded latency ring buffers per surface/route.
+@derive(Eq, Show)
+pub struct MetricsRegistry {
+    pub sample_cap: u64
+    pub max_routes: u64
+    pub sample_cursor: u64 = 0u64
+    pub samples: Vec<i64> = []
+    pub requests_total: u64 = 0u64
+    pub status_2xx: u64 = 0u64
+    pub status_4xx: u64 = 0u64
+    pub status_5xx: u64 = 0u64
+    pub db_queries_total: u64 = 0u64
+    pub bytes_out_total: u64 = 0u64
+    pub active_jobs: i64 = 0i64
+    pub routes: Vec<RouteMetrics> = []
+    route_index: Map<str, u64> = Map.new()
+}
+
+/// Creates a new `MetricsRegistry` with bounded latency ring capacity per route and globally.
+pub fn new_metrics_registry(sample_capacity: u64) -> MetricsRegistry {
+    let cap = if sample_capacity == 0u64 { DEFAULT_SAMPLE_CAPACITY } else { sample_capacity }
+    MetricsRegistry {
+        sample_cap: cap,
+        max_routes: DEFAULT_MAX_ROUTES,
+        samples: Vec.with_capacity<i64>(cap),
+        routes: [],
+        route_index: Map.new(),
+    }
+}
+
+priv fn push_bounded_sample(mut samples: Vec<i64>, cap: u64, cursor: u64, val: i64) -> u64 {
+    let clamped = if val < 0i64 { 0i64 } else { val }
+    if samples.len() < cap {
+        samples.push(clamped)
+        return cursor
+    }
+    let idx = cursor % cap
+    samples[idx] = clamped
+    (idx + 1u64) % cap
+}
+
+priv fn route_map_key(surface: str, route: str) -> str {
+    "${surface}\0${route}"
+}
+
+priv fn trim_or_unknown(v: str) -> str {
+    let n = v.len()
+    if n == 0u64 { return "unknown" }
+    let first = v.byte(0u64)
+    let last = v.byte(n - 1u64)
+    if first > 32u8 && first < 128u8 && last > 32u8 && last < 128u8 {
+        return v.clone()
+    }
+    let t = v.trim()
+    if t.is_empty() { "unknown" } else { t }
+}
+
+priv fn find_route_idx_linear(routes: [RouteMetrics], surface: str, route: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < routes.len() {
+        if routes[i].surface == surface && routes[i].route == route {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rebuild_route_index(mut reg: MetricsRegistry) {
+    reg.route_index = Map.new()
+    let i: u64 = 0u64
+    while i < reg.routes.len() {
+        reg.route_index.insert(route_map_key(reg.routes[i].surface, reg.routes[i].route), i)
+        i += 1u64
+    }
+}
+
+priv fn find_route_idx(reg: MetricsRegistry, surface: str, route: str) -> Option<u64> {
+    let key = route_map_key(surface, route)
+    if reg.route_index.lookup(key) is .Some(idx) {
+        if idx < reg.routes.len() && reg.routes[idx].surface == surface && reg.routes[idx].route == route {
+            return .Some(idx)
+        }
+        return find_route_idx_linear(reg.routes.view_of(), surface, route)
+    }
+    if reg.route_index.len() == reg.routes.len() {
+        return .None
+    }
+    find_route_idx_linear(reg.routes.view_of(), surface, route)
+}
+
+priv fn apply_route_record(
+    mut rm: RouteMetrics,
+    status_code: i64,
+    duration_ms: i64,
+    db_queries: u64,
+    bytes_out: u64,
+) {
+    rm.requests_total += 1u64
+    if status_code >= 200i64 && status_code < 300i64 {
+        rm.status_2xx += 1u64
+    } else if status_code >= 400i64 && status_code < 500i64 {
+        rm.status_4xx += 1u64
+    } else if status_code >= 500i64 {
+        rm.status_5xx += 1u64
+    }
+    rm.db_queries_total += db_queries
+    rm.bytes_out_total += bytes_out
+    rm.sample_cursor = push_bounded_sample(mut rm.samples, rm.sample_cap, rm.sample_cursor, duration_ms)
+}
+
+/// Records one completed request/job/tool invocation into global and per-route metrics.
+pub fn record_request(
+    mut reg: MetricsRegistry,
+    surface: str,
+    route: str,
+    status_code: i64,
+    duration_ms: i64,
+    db_queries: i64,
+    bytes_out: i64,
+) {
+    let dq = if db_queries < 0i64 { 0u64 } else { db_queries.to_u64() }
+    let bo = if bytes_out < 0i64 { 0u64 } else { bytes_out.to_u64() }
+    reg.requests_total += 1u64
+    if status_code >= 200i64 && status_code < 300i64 {
+        reg.status_2xx += 1u64
+    } else if status_code >= 400i64 && status_code < 500i64 {
+        reg.status_4xx += 1u64
+    } else if status_code >= 500i64 {
+        reg.status_5xx += 1u64
+    }
+    reg.db_queries_total += dq
+    reg.bytes_out_total += bo
+    reg.sample_cursor = push_bounded_sample(mut reg.samples, reg.sample_cap, reg.sample_cursor, duration_ms)
+
+    let s = trim_or_unknown(surface)
+    let r = trim_or_unknown(route)
+    if reg.route_index.len() != reg.routes.len() {
+        rebuild_route_index(mut reg)
+    }
+    if find_route_idx(reg, s, r) is .Some(idx) {
+        apply_route_record(mut reg.routes[idx], status_code, duration_ms, dq, bo)
+        return
+    }
+    if reg.routes.len() >= reg.max_routes {
+        return
+    }
+    let key = route_map_key(s, r)
+    let new_idx = reg.routes.len()
+    let fresh = RouteMetrics {
+        surface: s,
+        route: r,
+        sample_cap: reg.sample_cap,
+        samples: Vec.with_capacity<i64>(reg.sample_cap),
+    }
+    apply_route_record(mut fresh, status_code, duration_ms, dq, bo)
+    reg.routes.push(fresh)
+    reg.route_index.insert(key, new_idx)
+}
+
+/// Records metrics directly from a `WideEvent`.
+pub fn record_wide_event_metrics(mut reg: MetricsRegistry, ev: WideEvent) {
+    record_request(
+        mut reg,
+        ev.surface,
+        ev.action,
+        ev.status_code,
+        ev.duration_ms,
+        ev.db_queries,
+        ev.bytes_out,
+    )
+}
+
+/// Sets the live active jobs gauge (clamped to `>= 0`).
+pub fn set_active_jobs(mut reg: MetricsRegistry, active: i64) {
+    reg.active_jobs = if active < 0i64 { 0i64 } else { active }
+}
+
+/// Adjusts the live active jobs gauge by `delta` (clamped to `>= 0`).
+pub fn inc_active_jobs(mut reg: MetricsRegistry, delta: i64) {
+    let next = reg.active_jobs + delta
+    reg.active_jobs = if next < 0i64 { 0i64 } else { next }
+}
+
+/// Computes the 5xx error rate in basis points (`100` = `1.00%`, `10000` = `100%`).
+pub fn error_rate_bps(reg: MetricsRegistry) -> u64 {
+    if reg.requests_total == 0u64 {
+        return 0u64
+    }
+    (reg.status_5xx * 10_000u64) / reg.requests_total
+}
+
+// ---------------------------------------------------------------------------
+// Exact Nearest-Rank Percentile Calculation (Shell Sort on Bounded Copy)
+// ---------------------------------------------------------------------------
+
+priv fn shell_sort_i64(mut xs: Vec<i64>) {
+    let n = xs.len()
+    if n < 2u64 {
+        return
+    }
+    let gap: u64 = 1u64
+    while gap < n / 3u64 {
+        gap = gap * 3u64 + 1u64
+    }
+    while gap >= 1u64 {
+        let i = gap
+        while i < n {
+            let cur = xs[i]
+            let j = i
+            while j >= gap && xs[j - gap] > cur {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = cur
+            i += 1u64
+        }
+        gap = gap / 3u64
+    }
+}
+
+priv fn nearest_rank_sorted(sorted: [i64], pct: u64) -> i64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        return 0i64
+    }
+    let p = if pct > 100u64 { 100u64 } else { pct }
+    if p == 0u64 {
+        return sorted[0u64]
+    }
+    let rank = (p * n + 99u64) / 100u64
+    let idx = if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
+    sorted[idx]
+}
+
+/// Computes exact nearest-rank min/p50/p95/p99/max latency summary over `samples`.
+pub fn compute_percentiles(samples: [i64]) -> PercentileSummary {
+    let n = samples.len()
+    if n == 0u64 {
+        return PercentileSummary {}
+    }
+    let sorted = Vec.with_capacity<i64>(n)
+    for v in samples {
+        sorted.push(v)
+    }
+    shell_sort_i64(mut sorted)
+    let view = sorted.view_of()
+    PercentileSummary {
+        count: n,
+        min_ms: view[0u64],
+        p50_ms: nearest_rank_sorted(view, 50u64),
+        p95_ms: nearest_rank_sorted(view, 95u64),
+        p99_ms: nearest_rank_sorted(view, 99u64),
+        max_ms: view[n - 1u64],
+    }
+}
+
+/// Returns exact global latency percentiles across all recorded requests.
+pub fn registry_percentiles(reg: MetricsRegistry) -> PercentileSummary {
+    compute_percentiles(reg.samples.view_of())
+}
+
+/// Returns exact latency percentiles for a specific `(surface, route)`.
+pub fn route_percentiles(reg: MetricsRegistry, surface: str, route: str) -> PercentileSummary {
+    match find_route_idx(reg, surface.trim(), route.trim()) {
+        .Some(idx) => compute_percentiles(reg.routes[idx].samples.view_of())
+        .None => PercentileSummary {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prometheus Text Exposition & Structured JSON `/metrics` Renderers
+// ---------------------------------------------------------------------------
+
+priv fn push_prom_label_escaped(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    for b in raw {
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_prom_route_line(
+    mut out: std.bytes.Bytes,
+    metric_name: str,
+    surface: str,
+    route: str,
+    quantile: str,
+    val: i64,
+) {
+    out.push_str(metric_name)
+    out.push_str("{surface=\"")
+    push_prom_label_escaped(mut out, surface)
+    out.push_str("\",route=\"")
+    push_prom_label_escaped(mut out, route)
+    if !quantile.is_empty() {
+        out.push_str("\",quantile=\"")
+        out.push_str(quantile)
+    }
+    out.push_str("\"} ")
+    push_i64_ascii(mut out, val)
+    out.push_byte(10u8)
+}
+
+/// Renders standard Prometheus text exposition format for `/metrics`.
+pub fn render_prometheus_metrics(reg: MetricsRegistry) -> str {
+    let p = registry_percentiles(reg)
+    let bps = error_rate_bps(reg)
+    let out = std.bytes.Bytes.with_capacity(1024u64 + reg.routes.len() * 256u64)
+
+    out.push_str("# HELP spine_requests_total Total handled requests across all surfaces.\n")
+    out.push_str("# TYPE spine_requests_total counter\n")
+    out.push_str("spine_requests_total ")
+    out.push_u64(reg.requests_total)
+    out.push_byte(10u8)
+
+    out.push_str("# HELP spine_responses_total Responses partitioned by HTTP status class.\n")
+    out.push_str("# TYPE spine_responses_total counter\n")
+    out.push_str("spine_responses_total{class=\"2xx\"} ")
+    out.push_u64(reg.status_2xx)
+    out.push_str("\nspine_responses_total{class=\"4xx\"} ")
+    out.push_u64(reg.status_4xx)
+    out.push_str("\nspine_responses_total{class=\"5xx\"} ")
+    out.push_u64(reg.status_5xx)
+    out.push_byte(10u8)
+
+    out.push_str("# HELP spine_db_queries_total Total SQLite queries executed.\n")
+    out.push_str("# TYPE spine_db_queries_total counter\n")
+    out.push_str("spine_db_queries_total ")
+    out.push_u64(reg.db_queries_total)
+    out.push_byte(10u8)
+
+    out.push_str("# HELP spine_bytes_out_total Total response payload bytes sent.\n")
+    out.push_str("# TYPE spine_bytes_out_total counter\n")
+    out.push_str("spine_bytes_out_total ")
+    out.push_u64(reg.bytes_out_total)
+    out.push_byte(10u8)
+
+    out.push_str("# HELP spine_active_jobs Currently executing background jobs.\n")
+    out.push_str("# TYPE spine_active_jobs gauge\n")
+    out.push_str("spine_active_jobs ")
+    push_i64_ascii(mut out, reg.active_jobs)
+    out.push_byte(10u8)
+
+    out.push_str("# HELP spine_error_rate_bps Current 5xx error rate in basis points.\n")
+    out.push_str("# TYPE spine_error_rate_bps gauge\n")
+    out.push_str("spine_error_rate_bps ")
+    out.push_u64(bps)
+    out.push_byte(10u8)
+
+    out.push_str("# HELP spine_request_duration_ms Exact request latency quantiles in ms.\n")
+    out.push_str("# TYPE spine_request_duration_ms summary\n")
+    out.push_str("spine_request_duration_ms{quantile=\"0.5\"} ")
+    push_i64_ascii(mut out, p.p50_ms)
+    out.push_str("\nspine_request_duration_ms{quantile=\"0.95\"} ")
+    push_i64_ascii(mut out, p.p95_ms)
+    out.push_str("\nspine_request_duration_ms{quantile=\"0.99\"} ")
+    push_i64_ascii(mut out, p.p99_ms)
+    out.push_byte(10u8)
+
+    if !reg.routes.is_empty() {
+        out.push_str("# HELP spine_route_requests_total Requests by surface and route.\n")
+        out.push_str("# TYPE spine_route_requests_total counter\n")
+        for rm in reg.routes {
+            push_prom_route_line(mut out, "spine_route_requests_total", rm.surface, rm.route, "", rm.requests_total.to_i64())
+        }
+        out.push_str("# HELP spine_route_duration_ms Exact route latency quantiles in ms.\n")
+        out.push_str("# TYPE spine_route_duration_ms summary\n")
+        for rm in reg.routes {
+            let rp = compute_percentiles(rm.samples.view_of())
+            push_prom_route_line(mut out, "spine_route_duration_ms", rm.surface, rm.route, "0.5", rp.p50_ms)
+            push_prom_route_line(mut out, "spine_route_duration_ms", rm.surface, rm.route, "0.95", rp.p95_ms)
+            push_prom_route_line(mut out, "spine_route_duration_ms", rm.surface, rm.route, "0.99", rp.p99_ms)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn push_percentile_json(mut out: std.bytes.Bytes, p: PercentileSummary) {
+    out.push_str("{\"count\":")
+    out.push_u64(p.count)
+    out.push_str(",\"min_ms\":")
+    push_i64_ascii(mut out, p.min_ms)
+    out.push_str(",\"p50_ms\":")
+    push_i64_ascii(mut out, p.p50_ms)
+    out.push_str(",\"p95_ms\":")
+    push_i64_ascii(mut out, p.p95_ms)
+    out.push_str(",\"p99_ms\":")
+    push_i64_ascii(mut out, p.p99_ms)
+    out.push_str(",\"max_ms\":")
+    push_i64_ascii(mut out, p.max_ms)
+    out.push_byte(125u8)
+}
+
+priv fn push_route_metrics_json(mut out: std.bytes.Bytes, rm: RouteMetrics) {
+    let rp = compute_percentiles(rm.samples.view_of())
+    out.push_str("{\"surface\":\"")
+    getzeny.otel.push_json_escaped(mut out, rm.surface)
+    out.push_str("\",\"route\":\"")
+    getzeny.otel.push_json_escaped(mut out, rm.route)
+    out.push_str("\",\"requests_total\":")
+    out.push_u64(rm.requests_total)
+    out.push_str(",\"status_2xx\":")
+    out.push_u64(rm.status_2xx)
+    out.push_str(",\"status_4xx\":")
+    out.push_u64(rm.status_4xx)
+    out.push_str(",\"status_5xx\":")
+    out.push_u64(rm.status_5xx)
+    out.push_str(",\"db_queries_total\":")
+    out.push_u64(rm.db_queries_total)
+    out.push_str(",\"bytes_out_total\":")
+    out.push_u64(rm.bytes_out_total)
+    out.push_str(",\"latency_ms\":")
+    push_percentile_json(mut out, rp)
+    out.push_byte(125u8)
+}
+
+/// Renders structured JSON metrics for dashboards and `bloodserver` polling.
+pub fn render_metrics_json(reg: MetricsRegistry) -> str {
+    let p = registry_percentiles(reg)
+    let bps = error_rate_bps(reg)
+    let out = std.bytes.Bytes.with_capacity(512u64 + reg.routes.len() * 224u64)
+    out.push_str("{\"requests_total\":")
+    out.push_u64(reg.requests_total)
+    out.push_str(",\"status_2xx\":")
+    out.push_u64(reg.status_2xx)
+    out.push_str(",\"status_4xx\":")
+    out.push_u64(reg.status_4xx)
+    out.push_str(",\"status_5xx\":")
+    out.push_u64(reg.status_5xx)
+    out.push_str(",\"db_queries_total\":")
+    out.push_u64(reg.db_queries_total)
+    out.push_str(",\"bytes_out_total\":")
+    out.push_u64(reg.bytes_out_total)
+    out.push_str(",\"active_jobs\":")
+    push_i64_ascii(mut out, reg.active_jobs)
+    out.push_str(",\"error_rate_bps\":")
+    out.push_u64(bps)
+    out.push_str(",\"latency_ms\":")
+    push_percentile_json(mut out, p)
+    out.push_str(",\"routes\":[")
+    let i: u64 = 0u64
+    while i < reg.routes.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_route_metrics_json(mut out, reg.routes[i])
+        i += 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{}" }
+}

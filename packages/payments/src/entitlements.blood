@@ -1,0 +1,591 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Payments v3: Plan Entitlements, Usage Metering & Atomic Hard Quotas
+// ---------------------------------------------------------------------------
+
+pub const UNLIMITED_QUOTA: i64 = -1i64
+priv const MAX_USAGE_UNITS: i64 = 1_000_000_000_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct EntitlementOpResult {
+    pub ok: bool
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EntitlementCheck {
+    pub allowed: bool
+    pub remaining: i64 = 0
+    pub plan_code: str = ""
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageRecordResult {
+    pub ok: bool
+    pub duplicate: bool = false
+    pub units_recorded: i64 = 0
+    pub total_used: i64 = 0
+    pub remaining: i64 = 0
+    pub plan_code: str = ""
+    pub reason: str = ""
+}
+
+priv struct AccountFeatureSnapshot {
+    pub plan_code: str
+    pub status: str
+    pub period_start_s: i64
+    pub period_end_s: i64
+    pub feature_defined: bool
+    pub feature_enabled: bool
+    pub monthly_quota: i64
+    pub units_used: i64
+}
+
+priv const ENTITLEMENTS_SCHEMA_DDL: str = "CREATE TABLE IF NOT EXISTS pay_account_plans(project_id TEXT NOT NULL,account_id TEXT NOT NULL,plan_code TEXT NOT NULL,status TEXT NOT NULL,period_start_s INTEGER NOT NULL,period_end_s INTEGER NOT NULL,updated_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,account_id));CREATE INDEX IF NOT EXISTS idx_pay_account_plans_status ON pay_account_plans(project_id,status);CREATE TABLE IF NOT EXISTS pay_usage_ledger(project_id TEXT NOT NULL,idempotency_key TEXT NOT NULL,account_id TEXT NOT NULL,meter_key TEXT NOT NULL,units INTEGER NOT NULL,period_start_s INTEGER NOT NULL,recorded_at INTEGER NOT NULL,PRIMARY KEY(project_id,idempotency_key));CREATE INDEX IF NOT EXISTS idx_pay_usage_ledger_acct ON pay_usage_ledger(project_id,account_id,meter_key,period_start_s);CREATE TABLE IF NOT EXISTS pay_plan_entitlements(project_id TEXT NOT NULL,plan_code TEXT NOT NULL,feature_key TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,monthly_quota INTEGER NOT NULL DEFAULT -1,updated_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,plan_code,feature_key));CREATE TABLE IF NOT EXISTS pay_usage_periods(project_id TEXT NOT NULL,account_id TEXT NOT NULL,meter_key TEXT NOT NULL,period_start_s INTEGER NOT NULL,period_end_s INTEGER NOT NULL,units_used INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,account_id,meter_key,period_start_s));"
+
+pub fn init_entitlements_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(ENTITLEMENTS_SCHEMA_DDL)?
+}
+
+pub fn is_valid_account_plan_status(status: str) -> bool {
+    status == "trial"
+        || status == "active"
+        || status == "cancel_scheduled"
+        || status == "past_due"
+        || status == "suspended"
+        || status == "canceled"
+        || status == "refunded"
+        || status == "disputed"
+}
+
+priv fn deny_reason_for_status(status: str) -> Option<str> {
+    if status == "trial" || status == "active" || status == "cancel_scheduled" || status == "past_due" {
+        return .None
+    }
+    if status == "suspended" {
+        return .Some("account_suspended")
+    }
+    if status == "canceled" {
+        return .Some("account_canceled")
+    }
+    .Some("account_inactive")
+}
+
+pub fn define_plan_feature(
+    mut db: bsqlite.Database,
+    project_id: str,
+    plan_code: str,
+    feature_key: str,
+    enabled: bool,
+    monthly_quota: i64,
+) -> EntitlementOpResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_valid_project_id(project_id) {
+        return EntitlementOpResult { ok: false, reason: "invalid_project_id" }
+    }
+    if !is_safe_key(plan_code, 64u64) || !is_safe_key(feature_key, 96u64) {
+        return EntitlementOpResult { ok: false, reason: "invalid_plan_or_feature_key" }
+    }
+    if monthly_quota < UNLIMITED_QUOTA || monthly_quota > MAX_USAGE_UNITS {
+        return EntitlementOpResult { ok: false, reason: "invalid_monthly_quota" }
+    }
+    let sql = "INSERT INTO pay_plan_entitlements (project_id, plan_code, feature_key, enabled, monthly_quota, updated_at) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT(project_id, plan_code, feature_key) DO UPDATE SET enabled = excluded.enabled, monthly_quota = excluded.monthly_quota"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(project_id),
+        sql_text(plan_code),
+        sql_text(feature_key),
+        sql_bool(enabled),
+        sql_int(monthly_quota),
+    ]
+    let _ = db.exec_params(sql, params)?
+    EntitlementOpResult { ok: true, reason: "defined" }
+}
+
+pub fn assign_account_plan(
+    mut db: bsqlite.Database,
+    project_id: str,
+    account_id: str,
+    plan_code: str,
+    status: str,
+    period_start_s: i64,
+    period_end_s: i64,
+) -> EntitlementOpResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_valid_project_id(project_id) {
+        return EntitlementOpResult { ok: false, reason: "invalid_project_id" }
+    }
+    if !is_safe_key(account_id, 128u64) || !is_safe_key(plan_code, 64u64) {
+        return EntitlementOpResult { ok: false, reason: "invalid_account_or_plan" }
+    }
+    if !is_valid_account_plan_status(status) {
+        return EntitlementOpResult { ok: false, reason: "invalid_status" }
+    }
+    if period_start_s <= 0i64 || period_end_s <= period_start_s || period_end_s >= FIRST_MILLIS_TIMESTAMP {
+        return EntitlementOpResult { ok: false, reason: "invalid_billing_period" }
+    }
+    let sql = "INSERT INTO pay_account_plans (project_id, account_id, plan_code, status, period_start_s, period_end_s, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, account_id) DO UPDATE SET plan_code = excluded.plan_code, status = excluded.status, period_start_s = excluded.period_start_s, period_end_s = excluded.period_end_s, updated_at = excluded.updated_at"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(project_id),
+        sql_text(account_id),
+        sql_text(plan_code),
+        sql_text(status),
+        sql_int(period_start_s),
+        sql_int(period_end_s),
+        sql_int(period_start_s),
+    ]
+    let _ = db.exec_params(sql, params)?
+    EntitlementOpResult { ok: true, reason: "assigned" }
+}
+
+priv const SNAPSHOT_SQL: str = "SELECT ap.plan_code, ap.status, ap.period_start_s, ap.period_end_s, COALESCE(pe.enabled, -1), COALESCE(pe.monthly_quota, 0), COALESCE(up.units_used, 0) FROM pay_account_plans ap LEFT JOIN pay_plan_entitlements pe ON pe.project_id = ap.project_id AND pe.plan_code = ap.plan_code AND pe.feature_key = ? LEFT JOIN pay_usage_periods up ON up.project_id = ap.project_id AND up.account_id = ap.account_id AND up.meter_key = ? AND up.period_start_s = ap.period_start_s WHERE ap.project_id = ? AND ap.account_id = ? LIMIT 1"
+
+priv fn decode_account_feature_row(row: bsqlite.OutRow) -> AccountFeatureSnapshot {
+    let enabled_raw = row_i64(row, 4u64)
+    AccountFeatureSnapshot {
+        plan_code: row_str(row, 0u64),
+        status: row_str(row, 1u64),
+        period_start_s: row_i64(row, 2u64),
+        period_end_s: row_i64(row, 3u64),
+        feature_defined: enabled_raw >= 0i64,
+        feature_enabled: enabled_raw == 1i64,
+        monthly_quota: row_i64(row, 5u64),
+        units_used: row_i64(row, 6u64),
+    }
+}
+
+priv fn fetch_account_feature_snapshot(
+    mut db: bsqlite.Database,
+    project_id: str,
+    account_id: str,
+    feature_key: str,
+) -> Option<AccountFeatureSnapshot> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(feature_key),
+        sql_text(feature_key),
+        sql_text(project_id),
+        sql_text(account_id),
+    ]
+    let rs = db.query_params(SNAPSHOT_SQL, params)?
+    if rs.rows.is_empty() {
+        return .None
+    }
+    .Some(decode_account_feature_row(rs.rows[0u64]))
+}
+
+priv fn evaluate_snapshot(snap: AccountFeatureSnapshot) -> EntitlementCheck {
+    if deny_reason_for_status(snap.status) is .Some(why) {
+        return EntitlementCheck {
+            allowed: false,
+            remaining: 0i64,
+            plan_code: snap.plan_code.clone(),
+            reason: why,
+        }
+    }
+    if !snap.feature_defined {
+        return EntitlementCheck {
+            allowed: false,
+            remaining: 0i64,
+            plan_code: snap.plan_code.clone(),
+            reason: "feature_not_in_plan",
+        }
+    }
+    if !snap.feature_enabled {
+        return EntitlementCheck {
+            allowed: false,
+            remaining: 0i64,
+            plan_code: snap.plan_code.clone(),
+            reason: "feature_disabled",
+        }
+    }
+    if snap.monthly_quota == UNLIMITED_QUOTA {
+        return EntitlementCheck {
+            allowed: true,
+            remaining: UNLIMITED_QUOTA,
+            plan_code: snap.plan_code.clone(),
+            reason: "allowed_unlimited",
+        }
+    }
+    if snap.units_used >= snap.monthly_quota {
+        return EntitlementCheck {
+            allowed: false,
+            remaining: 0i64,
+            plan_code: snap.plan_code.clone(),
+            reason: "quota_exceeded",
+        }
+    }
+    EntitlementCheck {
+        allowed: true,
+        remaining: snap.monthly_quota - snap.units_used,
+        plan_code: snap.plan_code.clone(),
+        reason: "allowed",
+    }
+}
+
+pub fn can_use_feature(
+    mut db: bsqlite.Database,
+    project_id: str,
+    account_id: str,
+    feature_key: str,
+) -> EntitlementCheck needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_valid_project_id(project_id) {
+        return EntitlementCheck { allowed: false, reason: "invalid_project_id" }
+    }
+    if !is_safe_key(account_id, 128u64) || !is_safe_key(feature_key, 96u64) {
+        return EntitlementCheck { allowed: false, reason: "invalid_account_or_feature" }
+    }
+    match fetch_account_feature_snapshot(mut db, project_id, account_id, feature_key)? {
+        .None => EntitlementCheck { allowed: false, remaining: 0i64, plan_code: "", reason: "no_active_plan" }
+        .Some(snap) => evaluate_snapshot(snap)
+    }
+}
+
+priv fn validate_usage_inputs(
+    project_id: str,
+    account_id: str,
+    meter_key: str,
+    units: i64,
+    idempotency_key: str,
+    now_s: i64,
+) -> Option<str> {
+    if !is_valid_project_id(project_id) {
+        return .Some("invalid_project_id")
+    }
+    if !is_safe_key(account_id, 128u64) || !is_safe_key(meter_key, 96u64) || !is_safe_key(idempotency_key, 128u64) {
+        return .Some("invalid_usage_key")
+    }
+    if units <= 0i64 || units > MAX_USAGE_UNITS {
+        return .Some("invalid_units")
+    }
+    if now_s < 0i64 || now_s >= FIRST_MILLIS_TIMESTAMP {
+        return .Some("invalid_timestamp")
+    }
+    .None
+}
+
+priv struct UsageCheckSnapshot {
+    pub has_plan: bool
+    pub plan_code: str
+    pub status: str
+    pub period_start_s: i64
+    pub period_end_s: i64
+    pub feature_defined: bool
+    pub feature_enabled: bool
+    pub monthly_quota: i64
+    pub units_used: i64
+    pub has_idem: bool
+    pub idem_account_id: str
+    pub idem_meter_key: str
+    pub idem_units: i64
+}
+
+priv const USAGE_SNAPSHOT_SQL: str = "SELECT ap.plan_code, ap.status, ap.period_start_s, ap.period_end_s, COALESCE(pe.enabled, -1), COALESCE(pe.monthly_quota, 0), COALESCE(up.units_used, 0), COALESCE(ul.account_id, ''), COALESCE(ul.meter_key, ''), COALESCE(ul.units, -1) FROM pay_account_plans ap LEFT JOIN pay_plan_entitlements pe ON pe.project_id = ap.project_id AND pe.plan_code = ap.plan_code AND pe.feature_key = ? LEFT JOIN pay_usage_periods up ON up.project_id = ap.project_id AND up.account_id = ap.account_id AND up.meter_key = ? AND up.period_start_s = ap.period_start_s LEFT JOIN pay_usage_ledger ul ON ul.project_id = ap.project_id AND ul.idempotency_key = ? WHERE ap.project_id = ? AND ap.account_id = ? LIMIT 1"
+
+priv fn fetch_usage_check_snapshot(
+    mut db: bsqlite.Database,
+    project_id: str,
+    account_id: str,
+    meter_key: str,
+    idempotency_key: str,
+) -> UsageCheckSnapshot needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(meter_key),
+        sql_text(meter_key),
+        sql_text(idempotency_key),
+        sql_text(project_id),
+        sql_text(account_id),
+    ]
+    let rs = db.query_params(USAGE_SNAPSHOT_SQL, params)?
+    if rs.rows.is_empty() {
+        return UsageCheckSnapshot {
+            has_plan: false,
+            plan_code: "",
+            status: "",
+            period_start_s: 0i64,
+            period_end_s: 0i64,
+            feature_defined: false,
+            feature_enabled: false,
+            monthly_quota: 0i64,
+            units_used: 0i64,
+            has_idem: false,
+            idem_account_id: "",
+            idem_meter_key: "",
+            idem_units: -1i64,
+        }
+    }
+    let row = rs.rows[0u64]
+    let feat = decode_account_feature_row(row)
+    let idem_units = row_i64(row, 9u64)
+    UsageCheckSnapshot {
+        has_plan: true,
+        plan_code: feat.plan_code,
+        status: feat.status,
+        period_start_s: feat.period_start_s,
+        period_end_s: feat.period_end_s,
+        feature_defined: feat.feature_defined,
+        feature_enabled: feat.feature_enabled,
+        monthly_quota: feat.monthly_quota,
+        units_used: feat.units_used,
+        has_idem: idem_units >= 0i64,
+        idem_account_id: row_str(row, 7u64),
+        idem_meter_key: row_str(row, 8u64),
+        idem_units: idem_units,
+    }
+}
+
+priv fn compute_remaining(monthly_quota: i64, units_used: i64) -> i64 {
+    if monthly_quota == UNLIMITED_QUOTA {
+        return UNLIMITED_QUOTA
+    }
+    if monthly_quota > units_used {
+        monthly_quota - units_used
+    } else {
+        0i64
+    }
+}
+
+priv fn eval_idem_hit(
+    snap: UsageCheckSnapshot,
+    account_id: str,
+    meter_key: str,
+    units: i64,
+) -> UsageRecordResult {
+    if snap.idem_account_id != account_id || snap.idem_meter_key != meter_key || snap.idem_units != units {
+        return UsageRecordResult {
+            ok: false,
+            duplicate: true,
+            reason: "idempotency_key_conflict",
+        }
+    }
+    UsageRecordResult {
+        ok: true,
+        duplicate: true,
+        units_recorded: 0i64,
+        total_used: snap.units_used,
+        remaining: compute_remaining(snap.monthly_quota, snap.units_used),
+        plan_code: snap.plan_code.clone(),
+        reason: "duplicate_idempotency_key",
+    }
+}
+
+priv fn exec_conditional_period_update(
+    mut db: bsqlite.Database,
+    snap: UsageCheckSnapshot,
+    project_id: str,
+    account_id: str,
+    meter_key: str,
+    units: i64,
+    now_s: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let upd_params: Vec<bsqlite.OwnedVal> = [
+        sql_int(units),
+        sql_int(now_s),
+        sql_text(project_id),
+        sql_text(account_id),
+        sql_text(meter_key),
+        sql_int(snap.period_start_s),
+        sql_int(snap.monthly_quota),
+        sql_int(units),
+        sql_int(snap.monthly_quota),
+    ]
+    db.exec_params(
+        "UPDATE pay_usage_periods SET units_used = units_used + ?, updated_at = ? WHERE project_id = ? AND account_id = ? AND meter_key = ? AND period_start_s = ? AND (? < 0 OR units_used + ? <= ?)",
+        upd_params,
+    )?
+}
+
+priv fn write_usage_atomic_in_tx(
+    mut db: bsqlite.Database,
+    snap: UsageCheckSnapshot,
+    project_id: str,
+    account_id: str,
+    meter_key: str,
+    units: i64,
+    idempotency_key: str,
+    now_s: i64,
+) -> UsageRecordResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ledger_params: Vec<bsqlite.OwnedVal> = [
+        sql_text(project_id),
+        sql_text(idempotency_key),
+        sql_text(account_id),
+        sql_text(meter_key),
+        sql_int(units),
+        sql_int(snap.period_start_s),
+        sql_int(now_s),
+    ]
+    let ins_ledger = db.exec_params(
+        "INSERT OR IGNORE INTO pay_usage_ledger (project_id, idempotency_key, account_id, meter_key, units, period_start_s, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ledger_params,
+    )?
+    if ins_ledger == 0i64 {
+        let fresh = fetch_usage_check_snapshot(mut db, project_id, account_id, meter_key, idempotency_key)?
+        return eval_idem_hit(fresh, account_id, meter_key, units)
+    }
+    let updated: i64 = 0i64
+    if snap.units_used > 0i64 {
+        updated = exec_conditional_period_update(mut db, snap, project_id, account_id, meter_key, units, now_s)?
+    } else {
+        let ins_params: Vec<bsqlite.OwnedVal> = [
+            sql_text(project_id),
+            sql_text(account_id),
+            sql_text(meter_key),
+            sql_int(snap.period_start_s),
+            sql_int(snap.period_end_s),
+            sql_int(units),
+            sql_int(now_s),
+        ]
+        updated = db.exec_params(
+            "INSERT OR IGNORE INTO pay_usage_periods (project_id, account_id, meter_key, period_start_s, period_end_s, units_used, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ins_params,
+        )?
+        if updated == 0i64 {
+            updated = exec_conditional_period_update(mut db, snap, project_id, account_id, meter_key, units, now_s)?
+        }
+    }
+    if updated == 0i64 {
+        return UsageRecordResult {
+            ok: false,
+            total_used: snap.units_used,
+            remaining: compute_remaining(snap.monthly_quota, snap.units_used),
+            plan_code: snap.plan_code.clone(),
+            reason: "quota_exceeded",
+        }
+    }
+    let next_used = snap.units_used + units
+    UsageRecordResult {
+        ok: true,
+        duplicate: false,
+        units_recorded: units,
+        total_used: next_used,
+        remaining: compute_remaining(snap.monthly_quota, next_used),
+        plan_code: snap.plan_code.clone(),
+        reason: "recorded",
+    }
+}
+
+priv fn precheck_usage_snapshot(
+    snap: UsageCheckSnapshot,
+    account_id: str,
+    meter_key: str,
+    units: i64,
+) -> Option<UsageRecordResult> {
+    if snap.has_idem {
+        return .Some(eval_idem_hit(snap, account_id, meter_key, units))
+    }
+    if !snap.has_plan {
+        return .Some(UsageRecordResult { ok: false, reason: "no_active_plan" })
+    }
+    let feat_snap = AccountFeatureSnapshot {
+        plan_code: snap.plan_code.clone(),
+        status: snap.status.clone(),
+        period_start_s: snap.period_start_s,
+        period_end_s: snap.period_end_s,
+        feature_defined: snap.feature_defined,
+        feature_enabled: snap.feature_enabled,
+        monthly_quota: snap.monthly_quota,
+        units_used: snap.units_used,
+    }
+    let check = evaluate_snapshot(feat_snap)
+    if !check.allowed {
+        return .Some(UsageRecordResult {
+            ok: false,
+            total_used: snap.units_used,
+            remaining: check.remaining,
+            plan_code: snap.plan_code.clone(),
+            reason: check.reason,
+        })
+    }
+    if snap.units_used > MAX_USAGE_UNITS - units {
+        return .Some(UsageRecordResult {
+            ok: false,
+            total_used: snap.units_used,
+            remaining: check.remaining,
+            plan_code: snap.plan_code.clone(),
+            reason: "usage_overflow",
+        })
+    }
+    if snap.monthly_quota >= 0i64 && snap.units_used + units > snap.monthly_quota {
+        return .Some(UsageRecordResult {
+            ok: false,
+            total_used: snap.units_used,
+            remaining: check.remaining,
+            plan_code: snap.plan_code.clone(),
+            reason: "quota_exceeded",
+        })
+    }
+    .None
+}
+
+pub fn record_usage(
+    mut db: bsqlite.Database,
+    project_id: str,
+    account_id: str,
+    meter_key: str,
+    units: i64,
+    idempotency_key: str,
+    now_s: i64,
+) -> UsageRecordResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    if validate_usage_inputs(project_id, account_id, meter_key, units, idempotency_key, now_s) is .Some(err) {
+        return UsageRecordResult { ok: false, reason: err }
+    }
+    let snap = fetch_usage_check_snapshot(mut db, project_id, account_id, meter_key, idempotency_key)?
+    if precheck_usage_snapshot(snap, account_id, meter_key, units) is .Some(early) {
+        return early
+    }
+    let began = begin_tx(mut db)
+    let res = try write_usage_atomic_in_tx(mut db, snap, project_id, account_id, meter_key, units, idempotency_key, now_s)
+    match res {
+        .Ok(outcome) => {
+            end_tx(mut db, began, outcome.ok && !outcome.duplicate)
+            outcome
+        }
+        .Err(e) => {
+            end_tx(mut db, began, false)
+            fail e
+        }
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageRecordInput {
+    pub project_id: str
+    pub account_id: str
+    pub meter_key: str
+    pub units: i64
+    pub idempotency_key: str
+    pub now_s: i64
+}
+
+pub fn record_usage_batch(
+    mut db: bsqlite.Database,
+    items: Vec<UsageRecordInput>,
+) -> Vec<UsageRecordResult> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if items.is_empty() {
+        return []
+    }
+    let began = begin_tx(mut db)
+    let res = try {
+        let out: Vec<UsageRecordResult> = []
+        for item in items {
+            out.push(record_usage(
+                mut db,
+                item.project_id,
+                item.account_id,
+                item.meter_key,
+                item.units,
+                item.idempotency_key,
+                item.now_s,
+            )?)
+        }
+        out
+    }
+    match res {
+        .Ok(out) => {
+            end_tx(mut db, began, true)
+            out
+        }
+        .Err(e) => {
+            end_tx(mut db, began, false)
+            fail e
+        }
+    }
+}

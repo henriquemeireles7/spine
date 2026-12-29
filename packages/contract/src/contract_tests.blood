@@ -1,0 +1,621 @@
+/// Exhaustive tests for `getzeny.contract`: AST validation, all 8 codegen targets,
+/// JSON validity, determinism, FNV-1a hashing, and drift detection.
+namespace getzeny.contract
+
+priv fn sample_saas_contract() -> ContractSpec {
+    ContractSpec {
+        app_name: "acme-billing",
+        r#namespace: "acme.billing",
+        version: "1.2.0",
+        profile: "saas",
+        base_url: "https://api.acme.example.com",
+        actions: [
+            ActionSpec {
+                name: "list_invoices",
+                summary: "List invoices for the active tenant",
+                kind: .Query,
+                method: "GET",
+                path: "/api/invoices",
+                auth_role: "member",
+                idempotent: true,
+                money_gated: false,
+                dry_run_default: false,
+                inputs: [
+                    FieldSpec { name: "tenant_id", ty: .TenantId, required: true, description: "Tenant scope" },
+                    FieldSpec { name: "limit", ty: .Int, required: false, description: "Max rows" },
+                ],
+                outputs: [
+                    FieldSpec { name: "items", ty: .Json, required: true, description: "Invoice list" },
+                ],
+                errors: ["NOT_FOUND", "RATE_LIMITED"],
+                domain_file: "src/domain/invoices.blood",
+                handler_file: "routes/invoices.blood",
+            },
+            ActionSpec {
+                name: "charge_invoice",
+                summary: "Charge an open invoice via Stripe",
+                kind: .Command,
+                method: "POST",
+                path: "/api/invoices",
+                auth_role: "admin",
+                idempotent: true,
+                money_gated: true,
+                dry_run_default: true,
+                inputs: [
+                    FieldSpec { name: "tenant_id", ty: .TenantId, required: true, description: "Tenant scope" },
+                    FieldSpec { name: "user_id", ty: .UserId, required: true, description: "Operator user" },
+                    FieldSpec { name: "amount_cents", ty: .Cents, required: true, description: "Charge amount in cents" },
+                    FieldSpec { name: "memo", ty: .Str, required: false, description: "Optional note" },
+                    FieldSpec { name: "send_receipt", ty: .Bool, required: false, description: "Email receipt flag" },
+                ],
+                outputs: [
+                    FieldSpec { name: "charge_id", ty: .Str, required: true, description: "Stripe charge id" },
+                    FieldSpec { name: "charged_cents", ty: .Cents, required: true, description: "Charged cents" },
+                ],
+                errors: ["CONFLICT", "MONEY_GATE_LOCKED"],
+                domain_file: "src/domain/charge.blood",
+                handler_file: "routes/charge.blood",
+            },
+            ActionSpec {
+                name: "health_ping",
+                summary: "Public liveness check",
+                kind: .Query,
+                method: "GET",
+                path: "/api/ping",
+                auth_role: "public",
+                idempotent: true,
+                money_gated: false,
+                dry_run_default: false,
+                inputs: [],
+                outputs: [
+                    FieldSpec { name: "ok", ty: .Bool, required: true, description: "Healthy flag" },
+                ],
+                errors: [],
+            },
+        ],
+        tables: [
+            TableSpec { name: "invoices", tenant_scoped: true, description: "Tenant invoices" },
+            TableSpec { name: "currencies", tenant_scoped: false, shared: true, description: "Global ISO currencies" },
+        ],
+        flows: ["subscription_lifecycle", "refund_approval"],
+        custom_routes: ["GET /healthz", "POST /webhooks/stripe"],
+    }
+}
+
+priv fn assert_valid_json(raw: str) {
+    let cur = std.json.Cursor.new(raw)
+    let ok = try {
+        let _ = cur.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    assert ok
+}
+
+priv fn find_artifact(files: [GeneratedFile], path: str) -> GeneratedFile {
+    for f in files {
+        if f.path == path {
+            return f.clone()
+        }
+    }
+    GeneratedFile { path: "", content: "", fnv64_hex: "" }
+}
+
+priv fn must_generate(spec: ContractSpec) -> Vec<GeneratedFile> {
+    match generate_all(spec) {
+        .Ok(fs) => fs
+        .Err(_) => {
+            assert false
+            let empty: Vec<GeneratedFile> = []
+            empty
+        }
+    }
+}
+
+test "validate_contract accepts valid saas contract" {
+    let res = validate_contract(sample_saas_contract())
+    assert match res { .Ok(()) => true, .Err(_) => false }
+}
+
+test "validate_contract rejects invalid app_name, namespace, version, profile, base_url" {
+    let bad = ContractSpec {
+        app_name: "Bad App!",
+        r#namespace: "123.Bad",
+        version: "1.0 bad",
+        profile: "unknown-profile",
+        base_url: "ftp://example.com",
+    }
+    match validate_contract(bad) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs.len() == 5u64
+    }
+}
+
+test "validate_contract rejects duplicate action names" {
+    let spec = sample_saas_contract()
+    spec.actions.push(ActionSpec {
+        name: "list_invoices",
+        method: "GET",
+        path: "/api/invoices/v2",
+    })
+    match validate_contract(spec) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs[0u64].contains("duplicate action name")
+    }
+}
+
+test "validate_contract rejects duplicate method + path (case-insensitive method)" {
+    let spec = sample_saas_contract()
+    spec.actions.push(ActionSpec {
+        name: "list_invoices_dup",
+        method: "get",
+        path: "/api/invoices",
+    })
+    match validate_contract(spec) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs[0u64].contains("duplicate route")
+    }
+}
+
+test "validate_contract rejects invalid HTTP method and invalid path" {
+    let spec = ContractSpec {
+        app_name: "demo",
+        r#namespace: "demo.app",
+        actions: [
+            ActionSpec { name: "bad_http", method: "TRACE", path: "no-leading-slash?x=1" },
+        ],
+    }
+    match validate_contract(spec) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs.len() >= 2u64
+    }
+}
+
+test "validate_contract rejects public money_gated action" {
+    let spec = ContractSpec {
+        app_name: "demo",
+        r#namespace: "demo.app",
+        actions: [
+            ActionSpec {
+                name: "public_payout",
+                kind: .Command,
+                method: "POST",
+                path: "/api/payout",
+                auth_role: "public",
+                money_gated: true,
+                dry_run_default: true,
+            },
+        ],
+    }
+    match validate_contract(spec) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs[0u64].contains("cannot use auth_role 'public'")
+    }
+}
+
+test "validate_contract rejects money_gated action with dry_run_default = false" {
+    let spec = ContractSpec {
+        app_name: "demo",
+        r#namespace: "demo.app",
+        actions: [
+            ActionSpec {
+                name: "live_charge",
+                kind: .Command,
+                method: "POST",
+                path: "/api/charge",
+                auth_role: "admin",
+                money_gated: true,
+                dry_run_default: false,
+            },
+        ],
+    }
+    match validate_contract(spec) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs[0u64].contains("dry_run_default = true")
+    }
+}
+
+test "validate_contract rejects non-tenant-scoped table in saas profile unless shared" {
+    let spec = ContractSpec {
+        app_name: "demo",
+        r#namespace: "demo.app",
+        profile: "saas",
+        tables: [
+            TableSpec { name: "global_orders", tenant_scoped: false, description: "Missing tenant_id" },
+        ],
+    }
+    match validate_contract(spec) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs[0u64].contains("tenant_scoped")
+    }
+}
+
+test "validate_contract allows non-tenant-scoped table in tool profile and shared in saas" {
+    let tool_spec = ContractSpec {
+        app_name: "local-cli",
+        r#namespace: "local.cli",
+        profile: "tool",
+        tables: [
+            TableSpec { name: "cache_items", tenant_scoped: false, description: "Local cache" },
+        ],
+    }
+    assert match validate_contract(tool_spec) { .Ok(()) => true, .Err(_) => false }
+}
+
+test "validate_contract rejects duplicate fields, invalid error codes, and path traversal files" {
+    let spec = ContractSpec {
+        app_name: "demo",
+        r#namespace: "demo.app",
+        actions: [
+            ActionSpec {
+                name: "bad_fields",
+                method: "POST",
+                path: "/api/bad",
+                inputs: [
+                    FieldSpec { name: "x", ty: .Str },
+                    FieldSpec { name: "x", ty: .Int },
+                    FieldSpec { name: "BadName", ty: .Bool },
+                ],
+                errors: ["BAD SPACE"],
+                domain_file: "../escape.blood",
+                handler_file: "/abs/path.blood",
+            },
+        ],
+    }
+    match validate_contract(spec) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs.len() == 5u64
+    }
+}
+
+test "validate_contract rejects duplicate flows and custom route collision" {
+    let spec = sample_saas_contract()
+    spec.flows.push("refund_approval")
+    spec.custom_routes.push("GET /api/invoices")
+    match validate_contract(spec) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs.len() == 2u64
+    }
+}
+
+test "generate_all fails closed on invalid contract" {
+    let bad = ContractSpec { app_name: "BAD", r#namespace: "x" }
+    assert match generate_all(bad) { .Ok(_) => false, .Err(_) => true }
+}
+
+test "generate_all emits all 8 artifacts with deterministic paths and 16-char FNV-1a hex" {
+    let files = must_generate(sample_saas_contract())
+    assert files.len() == 8u64
+    assert files[0u64].path == "generated/http_routes.blood"
+    assert files[1u64].path == "generated/cli_dispatch.blood"
+    assert files[2u64].path == "generated/mcp_tools.blood"
+    assert files[3u64].path == "generated/sdk_blood.blood"
+    assert files[4u64].path == "generated/sdk_ts.ts"
+    assert files[5u64].path == "generated/openapi.json"
+    assert files[6u64].path == "generated/contract_tests.blood"
+    assert files[7u64].path == "AGENT-MAP.json"
+    for f in files {
+        assert !f.content.is_empty()
+        assert f.fnv64_hex.len() == 16u64
+        assert f.fnv64_hex == fnv64_hex(f.content)
+    }
+}
+
+test "target 1: gen_http_routes emits auth, CSRF, MoneyGate, SSE, custom routes, and error status mapping" {
+    let code = gen_http_routes(sample_saas_contract())
+    assert code.contains("namespace acme.billing")
+    assert code.contains("pub fn dispatch_http_route")
+    assert code.contains("pub fn error_code_to_http_status")
+    assert code.contains("generated_role_allows(\"admin\"")
+    assert code.contains("has_csrf_or_bearer")
+    assert code.contains("MONEY_GATE_LOCKED")
+    assert code.contains("text/event-stream")
+    assert code.contains("dispatch_custom_route")
+    assert code.contains("/webhooks/stripe")
+    assert code.contains("CROSS_TENANT_DENIED")
+}
+
+test "target 2: gen_cli_dispatch emits --help, --dry-run, --apply, and violation/why/fix output" {
+    let code = gen_cli_dispatch(sample_saas_contract())
+    assert code.contains("pub fn cli_help_text")
+    assert code.contains("pub fn dispatch_cli_args")
+    assert code.contains("charge-invoice")
+    assert code.contains("[MONEY-GATED, --dry-run default]")
+    assert code.contains("--dry-run")
+    assert code.contains("--apply")
+    assert code.contains("--approval-token")
+    assert code.contains("violation: \"MONEY_GATE_LOCKED\"")
+    assert code.contains("UNKNOWN_SUBCOMMAND")
+}
+
+test "target 3: gen_mcp_tools emits tool schemas, money_gated, auto_heal_allowed=false, and JSON-RPC dispatcher" {
+    let code = gen_mcp_tools(sample_saas_contract())
+    assert code.contains("pub fn mcp_tool_descriptors")
+    assert code.contains("pub fn mcp_tools_list_json")
+    assert code.contains("pub fn dispatch_mcp_jsonrpc")
+    assert code.contains("acme-billing.charge_invoice")
+    assert code.contains("money_gated: true")
+    assert code.contains("auto_heal_allowed: false")
+    assert code.contains("\\\"auto_heal_allowed\\\":false")
+    assert code.contains("MONEY_GATE_LOCKED")
+}
+
+test "target 4: gen_sdk_blood emits typed Input/Output structs and request/response builders" {
+    let code = gen_sdk_blood(sample_saas_contract())
+    assert code.contains("pub struct ListInvoicesInput")
+    assert code.contains("pub struct ChargeInvoiceInput")
+    assert code.contains("pub amount_cents: i64")
+    assert code.contains("pub send_receipt: bool")
+    assert code.contains("pub struct ChargeInvoiceOutput")
+    assert code.contains("pub fn build_charge_invoice_request")
+    assert code.contains("pub fn parse_charge_invoice_response")
+    assert code.contains("money_gated: true")
+}
+
+test "target 5: gen_sdk_ts emits zero-dep Fetch SDK, SpineApiError, optional fields, and dryRun flag" {
+    let ts = gen_sdk_ts(sample_saas_contract())
+    assert ts.contains("export class SpineApiError extends Error")
+    assert ts.contains("export interface ChargeInvoiceInput")
+    assert ts.contains("amount_cents: number;")
+    assert ts.contains("memo?: string;")
+    assert ts.contains("export interface ChargeInvoiceOutput")
+    assert ts.contains("export class AcmeBillingClient")
+    assert ts.contains("async chargeInvoice(input: ChargeInvoiceInput, opts?: RequestOptions): Promise<ChargeInvoiceOutput>")
+    assert ts.contains("X-Spine-Dry-Run")
+    assert ts.contains("X-Spine-Approval-Token")
+    assert ts.contains("X-Spine-Tenant-Id")
+}
+
+test "target 6: gen_openapi emits valid JSON OpenAPI 3.1.0 with grouped paths and schemas" {
+    let spec_json = gen_openapi(sample_saas_contract())
+    assert_valid_json(spec_json)
+    assert spec_json.contains("\"openapi\":\"3.1.0\"")
+    assert spec_json.contains("\"/api/invoices\":{\"get\":")
+    assert spec_json.contains(",\"post\":{\"operationId\":\"charge_invoice\"")
+    assert spec_json.contains("\"x-spine-money-gated\":true")
+    assert spec_json.contains("\"x-spine-dry-run-default\":true")
+    assert spec_json.contains("\"ChargeInvoiceInput\"")
+    assert spec_json.contains("\"ChargeInvoiceOutput\"")
+    assert spec_json.contains("\"SpineErrorEnvelope\"")
+    assert spec_json.contains("\"403\"")
+    assert spec_json.contains("\"409\"")
+}
+
+test "target 7: gen_contract_tests emits negative tests for input, auth, cross-tenant, and money lock" {
+    let code = gen_contract_tests(sample_saas_contract())
+    assert code.contains("invalid input status maps to 400")
+    assert code.contains("cross-tenant request is rejected with 403")
+    assert code.contains("list_invoices rejects unauthenticated caller")
+    assert code.contains("charge_invoice rejects unauthenticated caller")
+    assert !code.contains("health_ping rejects unauthenticated caller")
+    assert code.contains("money_gated charge_invoice refuses live call without approval token")
+    assert code.contains("MONEY_GATE_LOCKED")
+}
+
+test "target 8: gen_agent_map emits valid JSON mapping routes, CLI, MCP, tables, flows, custom routes, and owners" {
+    let raw = gen_agent_map(sample_saas_contract())
+    assert_valid_json(raw)
+    assert raw.contains("\"schema_version\":\"spine.agent_map.v1\"")
+    assert raw.contains("\"domain_file\":\"src/domain/charge.blood\"")
+    assert raw.contains("\"handler_file\":\"routes/charge.blood\"")
+    assert raw.contains("\"verb\":\"charge-invoice\"")
+    assert raw.contains("\"tool_name\":\"acme-billing.charge_invoice\"")
+    assert raw.contains("\"auto_heal_allowed\":false")
+    assert raw.contains("\"name\":\"invoices\",\"tenant_scoped\":true")
+    assert raw.contains("\"name\":\"currencies\",\"tenant_scoped\":false,\"shared\":true")
+    assert raw.contains("\"name\":\"refund_approval\",\"owner_file\":\"flows/refund_approval.blood\"")
+    assert raw.contains("\"method\":\"POST\",\"path\":\"/webhooks/stripe\"")
+    assert raw.contains("\"AGENT-MAP.json\"")
+}
+
+test "json generators safely escape quotes, newlines, and angle brackets" {
+    let spec = ContractSpec {
+        app_name: "escape-app",
+        r#namespace: "escape.app",
+        actions: [
+            ActionSpec {
+                name: "echo_msg",
+                summary: "Handle \"quotes\" <script>\nline2",
+                method: "POST",
+                path: "/api/echo",
+                inputs: [
+                    FieldSpec { name: "text", ty: .Str, description: "Line \"A\"\t<tag>" },
+                ],
+            },
+        ],
+    }
+    let openapi = gen_openapi(spec)
+    let agent_map = gen_agent_map(spec)
+    assert_valid_json(openapi)
+    assert_valid_json(agent_map)
+    assert !openapi.contains("<script>")
+    assert openapi.contains("\\u003cscript\\u003e")
+}
+
+test "generate_all is byte-identical deterministic across repeated runs" {
+    let spec = sample_saas_contract()
+    let run1 = must_generate(spec)
+    let run2 = must_generate(spec)
+    assert run1.len() == run2.len()
+    let i: u64 = 0u64
+    while i < run1.len() {
+        assert run1[i].path == run2[i].path
+        assert run1[i].content == run2[i].content
+        assert run1[i].fnv64_hex == run2[i].fnv64_hex
+        i += 1u64
+    }
+}
+
+test "fnv64_hex matches standard FNV-1a 64-bit vectors and detects 1-byte edits" {
+    assert fnv64_hex("") == "cbf29ce484222325"
+    assert fnv64_hex("foobar") == "85944171f73967e8"
+    assert fnv64_hex("foobar") != fnv64_hex("foobas")
+}
+
+test "check_drift passes on clean generate_all output" {
+    let spec = sample_saas_contract()
+    let files = must_generate(spec)
+    let report = check_drift(spec, files)
+    assert report.ok
+    assert report.checked_count == 8u64
+    assert report.drift_count == 0u64
+    assert report.diagnostics.is_empty()
+}
+
+test "check_drift fails with HandEdited when 1 byte is altered in generated content" {
+    let spec = sample_saas_contract()
+    let files = must_generate(spec)
+    let tampered: Vec<GeneratedFile> = []
+    for f in files {
+        if f.path == "generated/sdk_ts.ts" {
+            tampered.push(GeneratedFile {
+                path: f.path.clone(),
+                content: "${f.content} ",
+                fnv64_hex: f.fnv64_hex.clone(),
+            })
+        } else {
+            tampered.push(f.clone())
+        }
+    }
+    let report = check_drift(spec, tampered)
+    assert !report.ok
+    assert report.drift_count == 1u64
+    assert report.diagnostics[0u64].path == "generated/sdk_ts.ts"
+    assert report.diagnostics[0u64].kind == .HandEdited
+    assert !report.diagnostics[0u64].violation.is_empty()
+    assert !report.diagnostics[0u64].why.is_empty()
+    assert !report.diagnostics[0u64].fix.is_empty()
+}
+
+test "check_drift fails with Stale when artifact has outdated content and recomputed hash" {
+    let spec = sample_saas_contract()
+    let files = must_generate(spec)
+    let stale: Vec<GeneratedFile> = []
+    for f in files {
+        if f.path == "AGENT-MAP.json" {
+            let old_json = "{\"schema_version\":\"spine.agent_map.v1\",\"stale\":true}"
+            stale.push(GeneratedFile {
+                path: f.path.clone(),
+                content: old_json,
+                fnv64_hex: fnv64_hex(old_json),
+            })
+        } else {
+            stale.push(f.clone())
+        }
+    }
+    let report = check_drift(spec, stale)
+    assert !report.ok
+    assert report.drift_count == 1u64
+    assert report.diagnostics[0u64].path == "AGENT-MAP.json"
+    assert report.diagnostics[0u64].kind == .Stale
+    assert report.diagnostics[0u64].expected_fnv64 != report.diagnostics[0u64].actual_fnv64
+}
+
+test "check_drift detects Missing and Unexpected artifacts" {
+    let spec = sample_saas_contract()
+    let files = must_generate(spec)
+    let subset: Vec<GeneratedFile> = []
+    for f in files {
+        if f.path != "generated/openapi.json" {
+            subset.push(f.clone())
+        }
+    }
+    subset.push(GeneratedFile {
+        path: "generated/orphan.blood",
+        content: "// orphan",
+        fnv64_hex: fnv64_hex("// orphan"),
+    })
+    let report = check_drift(spec, subset)
+    assert !report.ok
+    assert report.drift_count == 2u64
+    let saw_missing = false
+    let saw_unexpected = false
+    for d in report.diagnostics {
+        if d.kind == .Missing && d.path == "generated/openapi.json" { saw_missing = true }
+        if d.kind == .Unexpected && d.path == "generated/orphan.blood" { saw_unexpected = true }
+    }
+    assert saw_missing
+    assert saw_unexpected
+}
+
+test "check_drift fails with InvalidContract when contract spec is invalid" {
+    let bad = ContractSpec { app_name: "INVALID!", r#namespace: "ok.ns" }
+    let report = check_drift(bad, [])
+    assert !report.ok
+    assert report.drift_count >= 1u64
+    assert report.diagnostics[0u64].kind == .InvalidContract
+    assert !report.diagnostics[0u64].fix.is_empty()
+}
+
+test "find_artifact helper confirms generated/http_routes.blood contains default files when omitted" {
+    let files = must_generate(sample_saas_contract())
+    let agent_map = find_artifact(files, "AGENT-MAP.json")
+    assert agent_map.content.contains("src/domain/health_ping.blood")
+    assert agent_map.content.contains("routes/health_ping.blood")
+}
+
+test "generated cli and sdk code copies borrowed args, so it compiles in a fresh app" {
+    let cli = gen_cli_dispatch(sample_saas_contract())
+    assert cli.contains("let sub = args[0u64].clone()")
+    assert cli.contains("approval_token = args[i + 1u64].clone()")
+    assert !cli.contains("let sub = args[0u64]\n")
+    let sdk = gen_sdk_blood(sample_saas_contract())
+    assert sdk.contains("body_json: body_json.clone()")
+    assert !sdk.contains("body_json: body_json,")
+}
+
+// Bug-back (cl-2e83): generated money gates used to unlock live calls for any
+// non-empty approval_token. They must verify against a host-configured token
+// through bloodkit.mcp (constant-time match + strength), never presence alone.
+test "security: generated money gates verify the founder token via bloodkit.mcp, not presence" {
+    let spec = sample_saas_contract()
+    let http = gen_http_routes(spec)
+    let cli = gen_cli_dispatch(spec)
+    let mcp = gen_mcp_tools(spec)
+    for code in [http.clone(), cli.clone(), mcp.clone()] {
+        assert !code.contains("approval_token.trim().is_empty()")
+        assert code.contains("bloodkit.mcp.constant_time_eq(token, expected)")
+        assert code.contains("bloodkit.mcp.is_strong_approval_token(expected, bloodkit.mcp.MoneyGatePolicy {})")
+        assert code.contains("if expected.is_empty() || !bloodkit.mcp.constant_time_eq")
+    }
+    assert http.contains("pub expected_approval_token: str = \"\"")
+    assert cli.contains("dispatch_cli_args_with_expected(args, \"\")")
+    assert mcp.contains("approval_token: str, expected_approval_token: str) -> str")
+    let tests = gen_contract_tests(spec)
+    assert tests.contains("refuses a token the host did not configure or that does not match")
+}
+
+test "generated code without money_gated actions does not import bloodkit" {
+    let spec = ContractSpec {
+        app_name: "plain-app",
+        r#namespace: "plain.app",
+        actions: [ActionSpec { name: "list_items", method: "GET", path: "/api/items", auth_role: "public" }],
+    }
+    assert validate_contract(spec) is .Ok(())
+    assert !gen_http_routes(spec).contains("bloodkit.")
+    assert !gen_cli_dispatch(spec).contains("bloodkit.")
+    assert !gen_mcp_tools(spec).contains("bloodkit.")
+}
+
+test "mcp generator output parity (byte-identical fnv64 after single-pass escape)" {
+    let tricky = ContractSpec {
+        app_name: "tricky-app",
+        r#namespace: "tricky.app",
+        actions: [
+            ActionSpec {
+                name: "pay_out",
+                summary: "Pay \"vendor\" $${x} \\ back <b>",
+                kind: .Command,
+                method: "POST",
+                path: "/api/pay",
+                auth_role: "owner",
+                money_gated: true,
+                inputs: [FieldSpec { name: "amount", ty: .Int, description: "cents \"x\" $$y" }, FieldSpec { name: "note", ty: .Str, required: false }],
+            },
+            ActionSpec { name: "list_it", summary: "List", kind: .Query, method: "GET", path: "/api/list", auth_role: "public", idempotent: true },
+        ],
+    }
+    assert fnv64_hex(gen_mcp_tools(sample_saas_contract())) == "5ba3b3b762f43ac7"
+    assert fnv64_hex(gen_mcp_tools(tricky)) == "09acdad601663a66"
+}

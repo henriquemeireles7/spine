@@ -1,0 +1,146 @@
+namespace getzeny.web_core
+
+// Interleaved A/B speed rounds for cl-a44d pre-body parsing and allowed_hosts guard.
+
+priv fn bench_median_u64(mut samples: Vec<u64>) -> u64 {
+    let n = samples.len()
+    if n == 0u64 { return 0u64 }
+    let i = 1u64
+    while i < n {
+        let key = samples[i]
+        let j = i
+        while j > 0u64 && samples[j - 1u64] > key {
+            samples[j] = samples[j - 1u64]
+            j -= 1u64
+        }
+        samples[j] = key
+        i += 1u64
+    }
+    samples[n / 2u64]
+}
+
+priv fn baseline_parse_pre_body_request(buf: [u8], pos: u64, clen: u64) -> Result<HttpRequest, HttpResponse> {
+    let (req_end, cur) = find_crlf_line_end(buf, 0u64, pos)
+    let .Some((method, path, query, version)) = split_request_line_parts(buf, req_end) else {
+        return .Err(error_response(400u16, "Malformed HTTP request"))
+    }
+    let req = HttpRequest { method: method, path: path, query: query, version: version, content_length: clen }
+    let connection = ""
+    while cur < pos {
+        let (line_end, next_cur) = find_crlf_line_end(buf, cur, pos)
+        if line_end > cur {
+            let colon = cur
+            while colon < line_end && buf[colon] != 58u8 { colon += 1u64 }
+            if colon > cur && colon < line_end {
+                let name = ascii_lower_str(std.text.from_utf8_lossy(buf[cur..colon]))
+                let val = trim_hdr_val(buf, colon + 1u64, line_end)
+                if name == "host" { req.host = val.clone() }
+                else if name == "content-type" { req.content_type = val.clone() }
+                else if name == "authorization" { req.auth_header = val.clone() }
+                else if name == "cookie" { req.cookie_header = val.clone() }
+                else if name == "origin" { req.origin = val.clone() }
+                else if name == "connection" { connection = val.clone() }
+                req.headers.push(HttpHeader { name: name, value: val })
+            }
+        }
+        cur = next_cur
+    }
+    req.keep_alive = wants_keep_alive(req.version, connection)
+    .Ok(move req)
+}
+
+priv fn baseline_check_allowed_hosts(buf: [u8], pos: u64, allowed_hosts: [str]) -> Option<HttpResponse> {
+    if allowed_hosts.is_empty() { return .None }
+    let (_, cur) = find_crlf_line_end(buf, 0u64, pos)
+    let seen = false
+    let host_lo = 0u64
+    let host_hi = 0u64
+    while cur < pos {
+        let (line_end, next_cur) = find_crlf_line_end(buf, cur, pos)
+        if line_end > cur {
+            let colon = cur
+            while colon < line_end && buf[colon] != 58u8 { colon += 1u64 }
+            if colon > cur && colon < line_end && eq_ascii_ci_slice(buf, cur, colon, b"host") {
+                if seen { return .Some(error_response(400u16, "Duplicate Host header")) }
+                seen = true
+                let (lo, hi) = trim_ows_span(buf, colon + 1u64, line_end)
+                host_lo = lo
+                host_hi = hi
+            }
+        }
+        cur = next_cur
+    }
+    if !seen || host_lo >= host_hi { return .Some(error_response(403u16, "Forbidden: untrusted Host header")) }
+    let name_end_opt = host_without_port_end(buf, host_lo, host_hi)
+    for entry in allowed_hosts {
+        let et = entry.trim()
+        if et.is_empty() { continue }
+        let ebs: [u8] = et
+        if eq_ascii_ci_slice(buf, host_lo, host_hi, ebs) { return .None }
+        if !host_entry_has_port(et) {
+            if name_end_opt is .Some(name_end) {
+                if eq_ascii_ci_slice(buf, host_lo, name_end, ebs) { return .None }
+            }
+        }
+    }
+    .Some(error_response(403u16, "Forbidden: untrusted Host header"))
+}
+
+test "cl-a44d bench: interleaved A/B speed rounds for parse_pre_body_request and check_head_allowed_hosts" {
+    provide { std.sys.Host } {
+        let raw_hdr = "POST /api/decisions/feed?limit=50&sort=recent HTTP/1.1\r\nHost: 127.0.0.1:7740\r\nUser-Agent: DecidyCockpit/1.0\r\nAccept: application/json\r\nOrigin: http://127.0.0.1:7740\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\nAuthorization: Bearer top-secret-token-value\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1024\r\nConnection: keep-alive\r\n\r\n"
+        let bs: [u8] = raw_hdr
+        let pos = find_crlf_crlf_from(bs, 0u64) ?? 0u64
+        let hosts: Vec<str> = ["127.0.0.1:7740", "localhost", "[::1]", "cockpit.local"]
+        // Hardening checks: invalid port > 65535 rejected, HTTP/1.1 required, >256 headers rejected.
+        let bad_port = "GET / HTTP/1.1\r\nHost: 127.0.0.1:99999\r\n\r\n"
+        let bad_bs: [u8] = bad_port
+        let bad_pos = find_crlf_crlf_from(bad_bs, 0u64) ?? 0u64
+        assert check_head_allowed_hosts(bad_bs, bad_pos, ["127.0.0.1"]) is .Some(_)
+
+        // Parity check: baseline and optimized return identical HttpRequest.
+        let base_r = baseline_parse_pre_body_request(bs, pos, 1024u64)
+        let opt_r = parse_pre_body_request(bs, pos, 1024u64)
+        assert base_r == opt_r
+        assert baseline_check_allowed_hosts(bs, pos, hosts.view_of()) is .None
+        assert check_head_allowed_hosts(bs, pos, hosts.view_of()) is .None
+
+        let iters = 2_000u64
+        let r1_base: Vec<u64> = []
+        let r1_opt: Vec<u64> = []
+        let r2_base: Vec<u64> = []
+        let r2_opt: Vec<u64> = []
+        let sink = 0u64
+        for _ in 0u64..7u64 {
+            let t0 = std.sys.Clock.now()
+            for _ in 0u64..iters {
+                if baseline_parse_pre_body_request(bs, pos, 1024u64) is .Ok(r) { sink += r.headers.len() }
+            }
+            r1_base.push((std.sys.Clock.now() - t0) / iters)
+
+            let t1 = std.sys.Clock.now()
+            for _ in 0u64..iters {
+                if parse_pre_body_request(bs, pos, 1024u64) is .Ok(r) { sink += r.headers.len() }
+            }
+            r1_opt.push((std.sys.Clock.now() - t1) / iters)
+
+            let t2 = std.sys.Clock.now()
+            for _ in 0u64..iters {
+                if baseline_check_allowed_hosts(bs, pos, hosts.view_of()) is .None { sink += 1u64 }
+            }
+            r2_base.push((std.sys.Clock.now() - t2) / iters)
+
+            let t3 = std.sys.Clock.now()
+            for _ in 0u64..iters {
+                if check_head_allowed_hosts(bs, pos, hosts.view_of()) is .None { sink += 1u64 }
+            }
+            r2_opt.push((std.sys.Clock.now() - t3) / iters)
+        }
+        let b1 = bench_median_u64(mut r1_base)
+        let o1 = bench_median_u64(mut r1_opt)
+        let b2 = bench_median_u64(mut r2_base)
+        let o2 = bench_median_u64(mut r2_opt)
+        let _ = try std.sys.Stdio.write_out("BENCH cl-a44d R1_pre_body base=${b1}ns opt=${o1}ns R2_allowed_hosts base=${b2}ns opt=${o2}ns sink=${sink}\n")
+        assert sink > 0u64
+    }
+}

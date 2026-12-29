@@ -1,0 +1,334 @@
+namespace spine.cli
+
+pub fn text_contains_live_secret(text: str) -> Option<str> {
+    let p_sk = live_secret_prefix("sk")
+    if text.contains(p_sk) { return .Some(p_sk) }
+    let p_pk = live_secret_prefix("pk")
+    if text.contains(p_pk) { return .Some(p_pk) }
+    let p_re = live_secret_prefix("re")
+    if text.contains(p_re) { return .Some(p_re) }
+    let p_rk = live_secret_prefix("rk")
+    if text.contains(p_rk) { return .Some(p_rk) }
+    .None
+}
+
+priv fn push_check(
+    mut checks: Vec<CheckItem>,
+    mut errors: Vec<getzeny.mcp_kit.CliError>,
+    id: str,
+    ok: bool,
+    detail: str,
+    violation: str,
+    fix: str,
+) {
+    checks.push(CheckItem { id: id.clone(), ok: ok, detail: detail.clone() })
+    if !ok {
+        errors.push(make_cli_error(violation, detail, fix))
+    }
+}
+
+priv fn check_dag_layout(
+    dir: str,
+    profile: str,
+    mut checks: Vec<CheckItem>,
+    mut errors: Vec<getzeny.mcp_kit.CliError>,
+) needs { std.sys.Fs } {
+    let required_paths: Vec<str> = [
+        "contracts",
+        "generated",
+        "domain",
+        "data",
+        "surfaces",
+        "app/main.blood",
+        "tests",
+        "AGENT-MAP.json",
+        "FEATURES.md",
+        "clot.json",
+        "bandage.toml",
+    ]
+    let missing: Vec<str> = []
+    for rel in required_paths {
+        if !file_exists(std.path.join(dir, rel)) {
+            missing.push(rel.clone())
+        }
+    }
+    let layout_ok = missing.is_empty()
+    let detail = if layout_ok {
+        "5-Tier Strict One-Way DAG layout verified (contracts/generated/domain/data/surfaces/app/tests + AGENT-MAP.json + FEATURES.md + clot.json + bandage.toml)"
+    } else {
+        "missing required DAG paths: ${std.json.encode(missing)}"
+    }
+    push_check(
+        mut checks,
+        mut errors,
+        "five_tier_dag_layout",
+        layout_ok,
+        detail,
+        "incomplete_dag_layout",
+        "Restore missing 5-Tier DAG paths or re-scaffold with `spine new <slug> --profile <profile> --out PATH`",
+    )
+
+    if profile == "desktop" {
+        let has_mac = file_exists(std.path.join(dir, "surfaces/macos.blood"))
+        let m_detail = if has_mac { "surfaces/macos.blood present" } else { "desktop profile missing surfaces/macos.blood" }
+        push_check(
+            mut checks,
+            mut errors,
+            "desktop_macos_surface",
+            has_mac,
+            m_detail,
+            "missing_macos_surface",
+            "Run `spine add macos --dir PATH` to scaffold surfaces/macos.blood",
+        )
+    }
+}
+
+pub fn check_profile_consistency(
+    manifest: SpineManifest,
+    pkg_text: str,
+    mut checks: Vec<CheckItem>,
+    mut errors: Vec<getzeny.mcp_kit.CliError>,
+) {
+    if manifest.profile == "site" {
+        let bloated = pkg_text.contains("\"getzeny.payments\"")
+            || pkg_text.contains("\"getzeny.auth\"")
+            || pkg_text.contains("\"bsqlite\"")
+        let detail = if !bloated {
+            "site profile has zero SQLite/auth/payments bloat"
+        } else {
+            "site profile depends on stateful packages (bsqlite/auth/payments)"
+        }
+        push_check(
+            mut checks,
+            mut errors,
+            "profile_consistency",
+            !bloated,
+            detail,
+            "site_profile_stateful_bloat",
+            "Remove stateful deps from package.blood or switch profile to saas/tool",
+        )
+        return
+    }
+    if manifest.profile == "saas" || manifest.profile == "ai" {
+        let ok = manifest.money_gated
+        let detail = if ok {
+            "${manifest.profile} profile enforces money_gated=true test-mode guard"
+        } else {
+            "${manifest.profile} profile has money_gated=false"
+        }
+        push_check(
+            mut checks,
+            mut errors,
+            "profile_consistency",
+            ok,
+            detail,
+            "money_gate_disabled",
+            "Set `money_gated = true` in spine.toml to keep Four-Stops test lock active",
+        )
+        return
+    }
+    if manifest.profile == "desktop" {
+        let has_macos = vec_contains_str(manifest.modules.view_of(), "macos")
+        let valid_bid = getzeny.macos_shell.is_safe_bundle_id(manifest.bundle_id)
+        let ok = has_macos && valid_bid
+        let detail = if ok {
+            "desktop profile enables macos module with valid bundle_id"
+        } else {
+            "desktop profile missing macos module or valid bundle_id"
+        }
+        push_check(
+            mut checks,
+            mut errors,
+            "profile_consistency",
+            ok,
+            detail,
+            "desktop_macos_config_invalid",
+            "Enable 'macos' in spine.toml and set a reverse-DNS bundle_id (e.g. com.getzeny.app)",
+        )
+        return
+    }
+    push_check(
+        mut checks,
+        mut errors,
+        "profile_consistency",
+        true,
+        "profile '${manifest.profile}' modules verified",
+        "profile_consistency_failed",
+        "Align spine.toml modules with profile",
+    )
+}
+
+priv fn collect_hand_authored_blood_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = ["contracts", "domain", "data", "surfaces", "app", "tests", "src"]
+    let out: Vec<str> = []
+    for folder in folders {
+        collect_blood_files_under(dir, folder, 0u64, mut out)
+    }
+    out
+}
+
+priv fn load_hand_authored_blood_files(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let rels = collect_hand_authored_blood_files(dir)
+    let loaded = Vec.with_capacity<(str, str)>(rels.len())
+    for rel in rels {
+        let txt = read_text_quiet(std.path.join(dir, rel))
+        loaded.push((rel.clone(), txt))
+    }
+    loaded
+}
+
+priv fn scan_secrets_in_project(dir: str, loaded_sources: [(str, str)]) -> Option<str> needs { std.sys.Fs } {
+    let meta_files: Vec<str> = [
+        "spine.toml",
+        "spine.json",
+        "package.blood",
+        "AGENT-MAP.json",
+        "contracts/app.contract.json",
+    ]
+    for rel in meta_files {
+        let txt = read_text_quiet(std.path.join(dir, rel))
+        if txt.is_empty() { continue }
+        if text_contains_live_secret(txt) is .Some(prefix) {
+            return .Some("${rel} contains live secret pattern '${prefix}...'")
+        }
+    }
+    for entry in loaded_sources {
+        if entry.1.is_empty() { continue }
+        if text_contains_live_secret(entry.1) is .Some(prefix) {
+            return .Some("${entry.0} contains live secret pattern '${prefix}...'")
+        }
+    }
+    .None
+}
+
+priv fn check_anti_slop_sources(
+    loaded_sources: [(str, str)],
+    mut checks: Vec<CheckItem>,
+    mut errors: Vec<getzeny.mcp_kit.CliError>,
+) {
+    let limits = getzeny.guard.AntiSlopLimits {}
+    let error_count: u64 = 0u64
+    let warning_count: u64 = 0u64
+    for entry in loaded_sources {
+        if entry.1.is_empty() { continue }
+        let rep = getzeny.guard.audit_source(entry.0, entry.1, limits)
+        for f in rep.findings {
+            if f.severity == .Error {
+                error_count += 1u64
+                errors.push(make_cli_error(
+                    "anti_slop:${f.rule}",
+                    "${f.path}:${f.line} — ${f.violation} (${f.why})",
+                    f.fix.clone(),
+                ))
+            } else {
+                warning_count += 1u64
+            }
+        }
+    }
+    let ok = error_count == 0u64
+    let detail = if ok {
+        "getzeny.guard.audit_source passed (${loaded_sources.len()} .blood file(s), 0 errors, ${warning_count} warnings)"
+    } else {
+        "getzeny.guard.audit_source found ${error_count} error(s) across ${loaded_sources.len()} .blood file(s)"
+    }
+    checks.push(CheckItem { id: "anti_slop_guard", ok: ok, detail: detail })
+}
+
+pub fn run_doctor(dir: str) -> DoctorReport needs { std.sys.Fs } {
+    let checks: Vec<CheckItem> = []
+    let errors: Vec<getzeny.mcp_kit.CliError> = []
+    if !getzeny.macos_shell.is_safe_fs_path(dir) {
+        errors.push(make_cli_error(
+            "unsafe_dir_path",
+            "Directory '${dir}' failed path safety check",
+            "Pass a clean path without '..' segments",
+        ))
+        return DoctorReport {
+            ok: false,
+            dir: dir.clone(),
+            profile: "",
+            slug: "",
+            manifest_file: "",
+            checks: checks,
+            errors: errors,
+        }
+    }
+    let pkg_text = read_text_quiet(std.path.join(dir, "package.blood"))
+    let pkg_ok = !pkg_text.is_empty() && pkg_text.contains("Package {")
+    push_check(
+        mut checks,
+        mut errors,
+        "package_blood",
+        pkg_ok,
+        if pkg_ok { "package.blood present and valid" } else { "package.blood missing or invalid" },
+        "invalid_package_blood",
+        "Create or restore a valid package.blood manifest",
+    )
+
+    let no_gh_wf = !file_exists(std.path.join(dir, ".github/workflows"))
+    push_check(
+        mut checks,
+        mut errors,
+        "no_github_workflows",
+        no_gh_wf,
+        if no_gh_wf { "zero .github/workflows present" } else { ".github/workflows directory is forbidden" },
+        "forbidden_github_workflows",
+        "Remove .github/workflows/ and use clot.json async merge queue",
+    )
+
+    let loaded_sources = load_hand_authored_blood_files(dir)
+    let secret_hit = scan_secrets_in_project(dir, loaded_sources.view_of())
+    let sec_detail = match secret_hit {
+        .Some(msg) => msg
+        .None => "zero hardcoded live secret keys detected"
+    }
+    push_check(
+        mut checks,
+        mut errors,
+        "no_hardcoded_secrets",
+        secret_hit.is_none(),
+        sec_detail,
+        "hardcoded_live_secret",
+        "Remove live keys from source files and load secrets via runtime environment/vault",
+    )
+
+    check_anti_slop_sources(loaded_sources.view_of(), mut checks, mut errors)
+
+    let slug = ""
+    let profile = ""
+    let manifest_file = ""
+    match read_manifest_with_source(dir) {
+        .Ok((m, src)) => {
+            slug = m.slug.clone()
+            profile = m.profile.clone()
+            manifest_file = src.clone()
+            checks.push(CheckItem {
+                id: "spine_manifest",
+                ok: true,
+                detail: "${src} valid (${m.slug}, profile=${m.profile})",
+            })
+            check_dag_layout(dir, m.profile, mut checks, mut errors)
+            check_profile_consistency(m, pkg_text, mut checks, mut errors)
+        }
+        .Err(err) => {
+            checks.push(CheckItem { id: "spine_manifest", ok: false, detail: err.why.clone() })
+            errors.push(err)
+        }
+    }
+    DoctorReport {
+        ok: errors.is_empty(),
+        dir: dir.clone(),
+        profile: profile,
+        slug: slug,
+        manifest_file: manifest_file,
+        checks: checks,
+        errors: errors,
+    }
+}
+
+pub fn cmd_doctor(args: [str]) -> CliOutput needs { std.sys.Fs } {
+    let dir = resolve_target_dir(args)
+    let report = run_doctor(dir)
+    let code: u8 = if report.ok { 0u8 } else { 2u8 }
+    CliOutput { code: code, body: std.json.encode(report) }
+}

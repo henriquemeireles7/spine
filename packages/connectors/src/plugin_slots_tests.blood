@@ -1,0 +1,134 @@
+namespace getzeny.connectors
+
+test "openvein AI plugin slot enforces env-var keys, money gate, and deterministic mock mode" {
+    let p_sk = "sk_"
+    let bad_key = OpenVeinSlotConfig {
+        enabled: true,
+        provider: "openai",
+        model: "gpt-4o-mini",
+        api_key_env: "${p_sk}live_rawsecret",
+    }
+    assert build_ai_plugin_slot(bad_key) is .Err(_)
+
+    let bad_prov = OpenVeinSlotConfig {
+        enabled: true,
+        provider: "unknown_llm",
+        model: "m1",
+    }
+    assert build_ai_plugin_slot(bad_prov) is .Err(_)
+
+    let unbudgeted_live = OpenVeinSlotConfig {
+        enabled: true,
+        provider: "anthropic",
+        model: "claude-sonnet",
+        api_key_env: "ANTHROPIC_API_KEY",
+        dry_run: false,
+        mock_mode: false,
+        max_cost_cents_per_day: 0u64,
+    }
+    assert plan_openvein_invocation(unbudgeted_live, "Hello") is .Err(_)
+
+    let safe_mock = OpenVeinSlotConfig {
+        enabled: true,
+        provider: "openai",
+        model: "gpt-4o-mini",
+        api_key_env: "OPENAI_API_KEY",
+        dry_run: true,
+        mock_mode: true,
+    }
+    let .Ok(slot) = build_ai_plugin_slot(safe_mock) else {
+        assert false
+        return
+    }
+    assert slot.id == "ai.openvein"
+    assert slot.enabled
+    assert slot.dry_run
+    assert slot.money_gated
+
+    let .Ok(inv) = plan_openvein_invocation(safe_mock, "Summarize release notes") else {
+        assert false
+        return
+    }
+    assert inv.ok
+    assert inv.dry_run
+    assert inv.mock_mode
+    assert inv.mock_output.contains("\"mock\":true")
+    assert inv.argv.len() >= 8u64
+}
+
+test "hollyblood media plugin slot validates bounds and builds deterministic invocation" {
+    let bad_dim = HollybloodSlotConfig {
+        enabled: true,
+        preset: "liquid_splash_3d",
+        max_width: 1921u32,
+    }
+    assert build_media_plugin_slot(bad_dim) is .Err(_)
+
+    let bad_preset = HollybloodSlotConfig {
+        enabled: true,
+        preset: "evil;rm -rf",
+    }
+    assert build_media_plugin_slot(bad_preset) is .Err(_)
+
+    let ok_cfg = HollybloodSlotConfig {
+        enabled: true,
+        preset: "product_reveal_3d",
+        max_width: 1920u32,
+        max_height: 1080u32,
+        max_fps: 30u32,
+        max_duration_ms: 5000u64,
+        dry_run: true,
+    }
+    let .Ok(slot) = build_media_plugin_slot(ok_cfg) else {
+        assert false
+        return
+    }
+    assert slot.id == "media.hollyblood"
+    assert slot.preset == "product_reveal_3d"
+    assert slot.dry_run
+
+    let .Ok(inv) = plan_hollyblood_invocation(ok_cfg, "build/reveal.mp4") else {
+        assert false
+        return
+    }
+    assert inv.ok
+    assert inv.dry_run
+    assert inv.binary == "hollyblood"
+    assert inv.argv[0u64] == "film"
+    assert inv.argv[1u64] == "render"
+}
+
+test "PluginRegistry tracks opt-in slots and emits spine doctor report" {
+    let reg = PluginRegistry.new()
+    assert reg.enabled_slots().is_empty()
+    assert !reg.is_enabled(.Ai)
+    assert !reg.is_enabled(.Media)
+    assert !reg.is_enabled(.FreewillOtel)
+    assert !reg.is_enabled(.FreewillSupport)
+
+    let .Ok(ai) = build_ai_plugin_slot(OpenVeinSlotConfig { enabled: true }) else {
+        assert false
+        return
+    }
+    let .Ok(media) = build_media_plugin_slot(HollybloodSlotConfig { enabled: true }) else {
+        assert false
+        return
+    }
+    reg.register_ai(ai)
+    reg.register_media(media)
+    assert reg.register_freewill_otel("https://otel.example.com/v1/ingest", true) is .Ok(())
+    assert reg.register_freewill_support("https://support.example.com/mcp", true) is .Ok(())
+
+    // Rejects loopback SSRF endpoint
+    assert reg.register_freewill_otel("https://127.0.0.1/ingest", true) is .Err(_)
+
+    let enabled = reg.enabled_slots()
+    assert enabled.len() == 4u64
+    let report = reg.doctor_report()
+    assert report.len() == 4u64
+    let json = reg.doctor_json()
+    assert json.contains("openvein:")
+    assert json.contains("hollyblood:")
+    assert json.contains("freewill.otel.v1")
+    assert json.contains("freewill.support.mcp")
+}

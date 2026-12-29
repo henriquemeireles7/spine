@@ -1,0 +1,138 @@
+namespace getzeny.jobs
+
+priv fn decode_schedule_row(r: bsqlite.OutRow) -> ScheduleRecord {
+    ScheduleRecord {
+        project_id: getzeny.web_core.row_str(r, 0u64),
+        schedule_id: getzeny.web_core.row_str(r, 1u64),
+        queue: getzeny.web_core.row_str(r, 2u64),
+        kind: getzeny.web_core.row_str(r, 3u64),
+        payload_json: getzeny.web_core.row_str(r, 4u64),
+        interval_ms: getzeny.web_core.row_i64(r, 5u64),
+        next_run_ms: getzeny.web_core.row_i64(r, 6u64),
+        enabled: getzeny.web_core.row_bool(r, 7u64),
+        last_run_ms: getzeny.web_core.row_i64(r, 8u64),
+    }
+}
+
+pub fn upsert_schedule(
+    mut db: bsqlite.Database,
+    req: ScheduleRequest,
+) -> Result<ScheduleRecord, str> needs { std.sys.Fs } {
+    let tenant = match getzeny.web_core.require_tenant(req.project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let sid = req.schedule_id.trim()
+    let queue = req.queue.trim()
+    let kind = req.kind.trim()
+    if !is_safe_label(sid, 128u64) || !is_safe_label(queue, 64u64) || !is_safe_label(kind, 128u64) {
+        return .Err("Invalid schedule_id, queue, or kind")
+    }
+    if req.interval_ms <= 0i64 || req.next_run_ms < 0i64 {
+        return .Err("Schedule interval_ms must be positive and next_run_ms non-negative")
+    }
+    let payload = if req.payload_json.trim().is_empty() { "{}" } else { req.payload_json.clone() }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(sid),
+        getzeny.web_core.sql_text(queue),
+        getzeny.web_core.sql_text(kind),
+        getzeny.web_core.sql_text(payload),
+        getzeny.web_core.sql_int(req.interval_ms),
+        getzeny.web_core.sql_int(req.next_run_ms),
+        getzeny.web_core.sql_bool(req.enabled),
+    ]
+    let sql = "INSERT INTO spine_schedules (project_id, schedule_id, queue, kind, payload_json, interval_ms, next_run_ms, enabled, last_run_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT(project_id, schedule_id) DO UPDATE SET queue = excluded.queue, kind = excluded.kind, payload_json = excluded.payload_json, interval_ms = excluded.interval_ms, next_run_ms = excluded.next_run_ms, enabled = excluded.enabled"
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(_) {
+        return .Err("Failed to upsert schedule")
+    }
+    .Ok(ScheduleRecord {
+        project_id: tenant,
+        schedule_id: sid,
+        queue: queue,
+        kind: kind,
+        payload_json: payload,
+        interval_ms: req.interval_ms,
+        next_run_ms: req.next_run_ms,
+        enabled: req.enabled,
+        last_run_ms: 0i64,
+    })
+}
+
+priv fn compute_next_schedule_ms(next_run_ms: i64, interval_ms: i64, now_ms: i64) -> i64 {
+    let max_i64 = 9_223_372_036_854_775_807i64
+    if interval_ms <= 0i64 { return next_run_ms }
+    let base = if next_run_ms < 0i64 { 0i64 } else { next_run_ms }
+    if now_ms < base {
+        return if base > max_i64 - interval_ms { max_i64 } else { base + interval_ms }
+    }
+    let gap = now_ms - base
+    let div = gap / interval_ms
+    let max_steps = (max_i64 - base) / interval_ms
+    if div >= max_steps { return max_i64 }
+    base + ((div + 1i64) * interval_ms)
+}
+
+priv fn advance_schedule_row(
+    mut db: bsqlite.Database,
+    sched: ScheduleRecord,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    if sched.interval_ms <= 0i64 { return }
+    let new_next = compute_next_schedule_ms(sched.next_run_ms, sched.interval_ms, now_ms)
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_int(new_next),
+        getzeny.web_core.sql_int(now_ms),
+        getzeny.web_core.sql_text(sched.project_id),
+        getzeny.web_core.sql_text(sched.schedule_id),
+    ]
+    let _ = try db.exec_params("UPDATE spine_schedules SET next_run_ms = ?, last_run_ms = ? WHERE project_id = ? AND schedule_id = ?", params)
+}
+
+pub fn tick_schedules(
+    mut db: bsqlite.Database,
+    project_id: str,
+    now_ms: i64,
+) -> Vec<JobRecord> needs { std.sys.Fs } {
+    let spawned: Vec<JobRecord> = []
+    let tenant = match getzeny.web_core.require_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return spawned
+    }
+    let began = jobs_tx_enter(mut db)
+    let qp: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_int(now_ms),
+    ]
+    let sql = "SELECT project_id, schedule_id, queue, kind, payload_json, interval_ms, next_run_ms, enabled, last_run_ms FROM spine_schedules WHERE project_id = ? AND enabled = 1 AND next_run_ms <= ? ORDER BY next_run_ms ASC, schedule_id ASC"
+    let qres = try db.query_params(sql, qp)
+    if qres is .Ok(rs) {
+        for row in rs.rows {
+            let sched = decode_schedule_row(row)
+            if sched.interval_ms <= 0i64 { continue }
+            let slot = sched.next_run_ms / sched.interval_ms
+            let idem = "sched:${sched.schedule_id}:${slot}"
+            let req = EnqueueRequest {
+                project_id: tenant.clone(),
+                queue: sched.queue.clone(),
+                kind: sched.kind.clone(),
+                payload_json: sched.payload_json.clone(),
+                idempotency_key: idem,
+                run_after_ms: now_ms,
+            }
+            if enqueue_job_ex(mut db, req, now_ms) is .Ok((job, inserted)) {
+                if inserted {
+                    spawned.push(job)
+                }
+                advance_schedule_row(mut db, sched, now_ms)
+            }
+        }
+    }
+    jobs_tx_leave(mut db, began, true)
+    spawned
+}

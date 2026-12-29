@@ -1,0 +1,291 @@
+namespace getzeny.web_core
+
+// Path router. Patterns are literal segments, `{name}` captures one segment, and a trailing `*`
+// captures the rest. The most specific route wins (more literal segments first), so route order
+// never changes behavior. HEAD matches GET routes. A path that matches with the wrong method
+// reports the allowed methods so callers can answer 405 with an `Allow` header.
+
+@derive(Eq, Show)
+pub struct Route {
+    pub method: str
+    pub pattern: str
+    pub id: str
+}
+
+@derive(Eq, Show)
+pub struct RouteMatch {
+    pub id: str = ""
+    pub params: Vec<HttpHeader> = []
+    pub allow: str = ""
+}
+
+/// Pre-indexed route table with an O(1) static exact-match map and zero-allocation dynamic fallback.
+@derive(Eq, Show)
+pub struct CompiledRouter {
+    routes: Vec<Route> = []
+    static_map: Map<str, u64> = Map.new()
+    static_groups: Vec<Vec<Route>> = []
+    dynamic: Vec<Route> = []
+}
+
+pub fn route(method: str, pattern: str, id: str) -> Route {
+    Route { method: method.clone(), pattern: pattern.clone(), id: id.clone() }
+}
+
+priv fn next_segment(s: str, from: u64) -> (u64, u64) {
+    let n = s.len()
+    let start = from
+    while start < n && s.byte(start) == 47u8 { start += 1u64 }
+    let end = start
+    while end < n && s.byte(end) != 47u8 { end += 1u64 }
+    (start, end)
+}
+
+priv fn has_more_segments(s: str, from: u64) -> bool {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if s.byte(i) != 47u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn seg_eq(a: str, a_start: u64, a_end: u64, b: str, b_start: u64, b_end: u64) -> bool {
+    let len = a_end - a_start
+    if len != b_end - b_start { return false }
+    let i = 0u64
+    while i < len {
+        if a.byte(a_start + i) != b.byte(b_start + i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_param_seg(pattern: str, ps: u64, pe: u64) -> bool {
+    pe - ps >= 2u64 && pattern.byte(ps) == 123u8 && pattern.byte(pe - 1u64) == 125u8
+}
+
+priv fn is_trailing_star(pattern: str, ps: u64, pe: u64) -> bool {
+    pe - ps == 1u64 && pattern.byte(ps) == 42u8 && !has_more_segments(pattern, pe)
+}
+
+// Score: -1 = no match; otherwise literal segments * 2 + captures, so literals outrank captures.
+// Scans byte spans directly with zero heap allocations.
+priv fn score_pattern(pattern: str, path: str) -> i64 {
+    let pi = 0u64
+    let qi = 0u64
+    let score = 0i64
+    loop {
+        let (ps, pe) = next_segment(pattern, pi)
+        if ps == pe {
+            return if has_more_segments(path, qi) { -1i64 } else { score }
+        }
+        pi = pe
+        if is_trailing_star(pattern, ps, pe) { return score }
+        let (qs, qe) = next_segment(path, qi)
+        if qs == qe { return -1i64 }
+        qi = qe
+        if is_param_seg(pattern, ps, pe) {
+            score += 1i64
+        } else if seg_eq(pattern, ps, pe, path, qs, qe) {
+            score += 2i64
+        } else {
+            return -1i64
+        }
+    }
+}
+
+priv fn collect_star_capture(path: str, from: u64) -> str {
+    let rest: Vec<str> = []
+    let qi = from
+    loop {
+        let (qs, qe) = next_segment(path, qi)
+        if qs == qe { break }
+        rest.push(url_decode(path[qs..qe].clone()))
+        qi = qe
+    }
+    std.text.join(rest, "/")
+}
+
+// Decodes captures only once the winning route has been selected.
+priv fn extract_params(pattern: str, path: str) -> Vec<HttpHeader> {
+    let params: Vec<HttpHeader> = []
+    let pi = 0u64
+    let qi = 0u64
+    loop {
+        let (ps, pe) = next_segment(pattern, pi)
+        if ps == pe { break }
+        pi = pe
+        if is_trailing_star(pattern, ps, pe) {
+            params.push(HttpHeader { name: "*", value: collect_star_capture(path, qi) })
+            break
+        }
+        let (qs, qe) = next_segment(path, qi)
+        if qs == qe { break }
+        qi = qe
+        if is_param_seg(pattern, ps, pe) {
+            params.push(HttpHeader {
+                name: pattern[(ps + 1u64)..(pe - 1u64)].clone(),
+                value: url_decode(path[qs..qe].clone()),
+            })
+        }
+    }
+    params
+}
+
+priv fn method_fits(route_method: str, method: str) -> bool {
+    route_method == method || route_method == "*" || (method == "HEAD" && route_method == "GET")
+}
+
+priv fn is_static_pattern(pattern: str) -> bool {
+    let pi = 0u64
+    loop {
+        let (ps, pe) = next_segment(pattern, pi)
+        if ps == pe { return true }
+        pi = pe
+        if is_trailing_star(pattern, ps, pe) || is_param_seg(pattern, ps, pe) { return false }
+    }
+}
+
+priv fn is_canonical_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0u64 || path.byte(0u64) != 47u8 { return false }
+    if n == 1u64 { return true }
+    if path.byte(n - 1u64) == 47u8 { return false }
+    let i = 1u64
+    while i < n {
+        if path.byte(i) == 47u8 && path.byte(i - 1u64) == 47u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn canonicalize_path(path: str) -> str {
+    if is_canonical_path(path) { return path.clone() }
+    let out = std.bytes.Bytes.with_capacity(path.len() + 1u64)
+    let qi = 0u64
+    loop {
+        let (qs, qe) = next_segment(path, qi)
+        if qs == qe { break }
+        out.push_byte(47u8)
+        let i = qs
+        while i < qe {
+            out.push_byte(path.byte(i))
+            i += 1u64
+        }
+        qi = qe
+    }
+    if out.is_empty() { return "/" }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn earlier_dynamic_ties(routes: [Route], idx: u64, pattern: str) -> bool {
+    let target_score = score_pattern(pattern, pattern)
+    let j = 0u64
+    while j < idx {
+        let prev = routes[j].pattern
+        if !is_static_pattern(prev) && score_pattern(prev, pattern) == target_score {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn clone_route(r: Route) -> Route {
+    Route { method: r.method.clone(), pattern: r.pattern.clone(), id: r.id.clone() }
+}
+
+/// Builds a compiled router with O(1) static exact-match lookup and zero-alloc dynamic fallback.
+pub fn CompiledRouter.from_routes(routes: [Route]) -> CompiledRouter {
+    let all = Vec.with_capacity<Route>(routes.len())
+    let smap: Map<str, u64> = Map.new()
+    let sgroups: Vec<Vec<Route>> = []
+    let dyn_routes: Vec<Route> = []
+    let i = 0u64
+    while i < routes.len() {
+        let r = routes[i]
+        all.push(clone_route(r))
+        if is_static_pattern(r.pattern) && !earlier_dynamic_ties(routes, i, r.pattern) {
+            let key = canonicalize_path(r.pattern)
+            if smap.lookup(key) is .Some(gidx) {
+                sgroups[gidx].push(clone_route(r))
+            } else {
+                let gidx = sgroups.len()
+                let group: Vec<Route> = [clone_route(r)]
+                sgroups.push(group)
+                smap.insert(key, gidx)
+            }
+        } else {
+            dyn_routes.push(clone_route(r))
+        }
+        i += 1u64
+    }
+    CompiledRouter {
+        routes: all,
+        static_map: smap,
+        static_groups: sgroups,
+        dynamic: dyn_routes,
+    }
+}
+
+/// Matches `(method, path)` using the compiled static map first, then dynamic fallback.
+/// Produces 100% identical results (specificity, captures, `HEAD->GET`, and 405 `Allow`) to `match_route`.
+pub fn CompiledRouter.match_route(router: CompiledRouter, method: str, path: str) -> RouteMatch {
+    let lookup_opt = if is_canonical_path(path) {
+        router.static_map.lookup(path)
+    } else {
+        router.static_map.lookup(canonicalize_path(path))
+    }
+    if lookup_opt is .Some(gidx) {
+        for r in router.static_groups[gidx] {
+            if method_fits(r.method, method) {
+                return RouteMatch { id: r.id.clone() }
+            }
+        }
+        return match_route(router.routes.view_of(), method, path)
+    }
+    match_route(router.dynamic.view_of(), method, path)
+}
+
+/// Best route for `method` and `path` (query string excluded). `id` is empty when none matched;
+/// `allow` lists methods that would have matched the path.
+pub fn match_route(routes: [Route], method: str, path: str) -> RouteMatch {
+    let best_idx: Option<u64> = .None
+    let best_score = -1i64
+    let allow: Vec<str> = []
+    let i = 0u64
+    while i < routes.len() {
+        let r = routes[i]
+        let s = score_pattern(r.pattern, path)
+        if s >= 0i64 {
+            if !method_fits(r.method, method) {
+                if !allow.contains(r.method) { allow.push(r.method.clone()) }
+            } else if s > best_score {
+                best_score = s
+                best_idx = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    match best_idx {
+        .Some(idx) => RouteMatch { id: routes[idx].id.clone(), params: extract_params(routes[idx].pattern, path) }
+        .None => RouteMatch { allow: std.text.join(allow, ", ") }
+    }
+}
+
+pub fn route_param(m: RouteMatch, name: str) -> str {
+    for p in m.params {
+        if p.name == name { return p.value.clone() }
+    }
+    ""
+}
+
+/// 404 when nothing matched the path, 405 with `Allow` when only the method was wrong.
+pub fn route_miss_response(m: RouteMatch) -> HttpResponse {
+    if m.allow.is_empty() { return error_response(404u16, "Not found") }
+    let res = error_response(405u16, "Method not allowed")
+    res.extra_headers = "Allow: ${clean_header_value(m.allow)}\r\n"
+    res
+}

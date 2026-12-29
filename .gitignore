@@ -1,0 +1,7 @@
+build/
+.blood/
+.cache/
+.clot/
+*.db
+*.db-wal
+*.db-shm

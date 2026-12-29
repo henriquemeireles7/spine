@@ -1,0 +1,11 @@
+Package {
+    name: "getzeny.flows"
+    version: "0.2.0"
+    caps: [.Fs, .Clock, .Random, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "bloodflows.core", source: .Git { url: "https://github.com/henriquemeireles7/bloodflows.git", rev: "ded58ef98ce58a8ac43439b176836dcbabf2a67c", path: "packages/core" }, caps: [] }
+        Dep { name: "bloodflows.blueprints", source: .Git { url: "https://github.com/henriquemeireles7/bloodflows.git", rev: "ded58ef98ce58a8ac43439b176836dcbabf2a67c", path: "packages/blueprints" }, caps: [] }
+        Dep { name: "bloodflows.adapters", source: .Git { url: "https://github.com/henriquemeireles7/bloodflows.git", rev: "ded58ef98ce58a8ac43439b176836dcbabf2a67c", path: "packages/adapters" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+    ]
+}

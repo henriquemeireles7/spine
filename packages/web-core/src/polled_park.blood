@@ -1,0 +1,522 @@
+namespace getzeny.web_core
+
+// Async request parking, extra app-managed pollable descriptors, and PolledContext handle
+// for the single-threaded polled HTTP server. Keeps the hot loop bounded and leak-free.
+
+pub const DEFAULT_PARK_TIMEOUT_MS: i64 = 30_000i64
+pub const DEFAULT_MAX_PARKED: u64 = 256u64
+pub const DEFAULT_MAX_EXTRA_FDS: u64 = 256u64
+pub const DEFAULT_MAX_TICK_EVENTS: u64 = 64u64
+priv const EXTRA_TOKEN_BASE: u64 = 1_152_921_504_606_846_976u64
+priv const MAX_PARKED_LEFTOVER_BYTES: u64 = MAX_HTTP_HEADER_BYTES
+
+/// Outcome returned by an async-capable polled HTTP request handler.
+/// - `Reply(res)`: send the HTTP response immediately (including file or SSE streaming).
+/// - `Park(token)`: park the client connection under `token`; finish it later via
+///   `ctx.complete_parked(token, res)` from `on_tick` or another handler.
+@derive(Eq, Show)
+pub enum HandlerOutcome {
+    Reply(HttpResponse)
+    Park(u64)
+}
+
+pub fn outcome_reply(move res: HttpResponse) -> HandlerOutcome {
+    .Reply(move res)
+}
+
+pub fn outcome_park(token: u64) -> HandlerOutcome {
+    .Park(token)
+}
+
+/// Poll readiness interest for an app-registered extra file descriptor.
+@derive(Eq, Show, Copy)
+pub enum ExtraFdInterest {
+    Read
+    Write
+    ReadWrite
+}
+
+/// Ready event delivered to `on_tick` for an app-registered extra file descriptor.
+@derive(Eq, Show, Copy)
+pub struct ExtraFdEvent {
+    pub raw_fd: i32
+    pub tag: u64
+    pub readable: bool
+    pub writable: bool
+    pub hangup: bool
+    pub error: bool
+}
+
+priv struct ParkedReq {
+    raw: i32
+    poll_token: u64
+    park_token: u64
+    armed: Armed
+    deadline_ms: i64
+    served: u64
+    head_only: bool
+    keep_req: bool
+    is_write: bool
+    leftover: std.bytes.Bytes
+}
+
+@derive(Copy)
+priv struct ExtraFdReg {
+    raw_fd: i32
+    tag: u64
+    poll_token: u64
+    interest: ExtraFdInterest
+}
+
+/// Live poll-loop handle passed to async handlers and `on_tick`.
+/// Allows completing parked requests, registering/modifying/unregistering extra pollable fds
+/// in the same `Poller`, waking SSE streams, inspecting disconnects, and requesting clean stop.
+pub struct PolledContext {
+    priv poller: std.sys.Poller
+    priv st: LoopState
+    priv cfg: PolledServerConfig
+    priv stop_requested: bool = false
+    priv next_park_timeout_ms: i64 = 0i64
+}
+
+priv fn effective_park_timeout_ms(cfg: PolledServerConfig) -> i64 {
+    if cfg.park_timeout_ms <= 0i64 { DEFAULT_PARK_TIMEOUT_MS } else { cfg.park_timeout_ms }
+}
+
+priv fn effective_max_parked(cfg: PolledServerConfig) -> u64 {
+    if cfg.max_parked == 0u64 { DEFAULT_MAX_PARKED } else { cfg.max_parked }
+}
+
+priv fn effective_max_extra_fds(cfg: PolledServerConfig) -> u64 {
+    if cfg.max_extra_fds == 0u64 { DEFAULT_MAX_EXTRA_FDS } else { cfg.max_extra_fds }
+}
+
+priv fn effective_max_tick_events(cfg: PolledServerConfig) -> u64 {
+    if cfg.max_tick_events == 0u64 { DEFAULT_MAX_TICK_EVENTS } else { cfg.max_tick_events }
+}
+
+priv fn to_sys_interest(interest: ExtraFdInterest) -> std.sys.Interest {
+    match interest {
+        .Read => std.sys.Interest.of(.Readable)
+        .Write => std.sys.Interest.of(.Writable)
+        .ReadWrite => std.sys.Interest.of(.Readable).with(.Writable)
+    }
+}
+
+priv fn alloc_extra_token(mut st: LoopState) -> u64 {
+    let tries = 0u64
+    let lim = st.extras.len() + 2u64
+    while tries < lim {
+        let tok = st.next_extra_token
+        st.next_extra_token = if tok == 18_446_744_073_709_551_615u64 { EXTRA_TOKEN_BASE } else { tok + 1u64 }
+        if extra_index_by_poll_token(st, tok).is_none() { return tok }
+        tries += 1u64
+    }
+    let fallback = st.next_extra_token
+    st.next_extra_token = if fallback == 18_446_744_073_709_551_615u64 { EXTRA_TOKEN_BASE } else { fallback + 1u64 }
+    fallback
+}
+
+priv fn fd_in_active_tables(st: LoopState, raw_fd: i32) -> bool {
+    for c in st.idle { if c.raw == raw_fd { return true } }
+    for rc in st.reading { if rc.raw == raw_fd { return true } }
+    for pc in st.pipelined { if pc.raw == raw_fd { return true } }
+    false
+}
+
+priv fn fd_in_async_tables(st: LoopState, raw_fd: i32) -> bool {
+    for pk in st.parked { if pk.raw == raw_fd { return true } }
+    for po in st.pending { if po.raw == raw_fd { return true } }
+    for s in st.streams { if s.raw == raw_fd { return true } }
+    false
+}
+
+priv fn is_server_managed_fd(st: LoopState, raw_fd: i32) -> bool {
+    raw_fd == st.listener_raw
+        || raw_fd == st.active_handler_raw
+        || fd_in_active_tables(st, raw_fd)
+        || fd_in_async_tables(st, raw_fd)
+}
+
+priv fn parked_index_by_park_token(st: LoopState, park_token: u64) -> Option<u64> {
+    if st.parked.is_empty() { return .None }
+    st.parked_by_token.lookup(park_token)
+}
+
+priv fn parked_index_by_poll_token(st: LoopState, poll_token: u64) -> Option<u64> {
+    if st.parked.is_empty() { return .None }
+    st.parked_by_poll.lookup(poll_token)
+}
+
+priv fn extra_index_by_raw(st: LoopState, raw_fd: i32) -> Option<u64> {
+    if st.extras.is_empty() { return .None }
+    st.extra_by_raw.lookup(raw_fd)
+}
+
+priv fn extra_index_by_poll_token(st: LoopState, poll_token: u64) -> Option<u64> {
+    if st.extras.is_empty() { return .None }
+    st.extra_by_poll.lookup(poll_token)
+}
+
+priv fn push_parked(mut st: LoopState, move pk: ParkedReq) {
+    let idx = st.parked.len()
+    let pt = pk.park_token
+    let plt = pk.poll_token
+    st.parked.push(move pk)
+    st.parked_by_token.insert(pt, idx)
+    st.parked_by_poll.insert(plt, idx)
+}
+
+priv fn take_parked_at(mut st: LoopState, i: u64) -> Option<ParkedReq> {
+    let gone: Option<ParkedReq> = try { .Some(st.parked.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+    match move gone {
+        .Some(pk) => {
+            let _ = st.parked_by_token.remove(pk.park_token)
+            let _ = st.parked_by_poll.remove(pk.poll_token)
+            if i < st.parked.len() {
+                st.parked_by_token.insert(st.parked[i].park_token, i)
+                st.parked_by_poll.insert(st.parked[i].poll_token, i)
+            }
+            .Some(move pk)
+        }
+        .None => .None
+    }
+}
+
+priv fn push_extra(mut st: LoopState, reg: ExtraFdReg) {
+    let idx = st.extras.len()
+    st.extras.push(reg)
+    st.extra_by_raw.insert(reg.raw_fd, idx)
+    st.extra_by_poll.insert(reg.poll_token, idx)
+}
+
+priv fn remove_extra_at(mut st: LoopState, i: u64) {
+    let gone: Option<ExtraFdReg> = try { .Some(st.extras.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+    if gone is .Some(reg) {
+        let _ = st.extra_by_raw.remove(reg.raw_fd)
+        let _ = st.extra_by_poll.remove(reg.poll_token)
+        if i < st.extras.len() {
+            st.extra_by_raw.insert(st.extras[i].raw_fd, i)
+            st.extra_by_poll.insert(st.extras[i].poll_token, i)
+        }
+    }
+}
+
+priv fn record_disconnected_parked(mut st: LoopState, park_token: u64) {
+    if st.disconnected_parked.len() < 1024u64 {
+        st.disconnected_parked.push(park_token)
+    }
+}
+
+priv fn drop_parked_at(mut p: std.sys.Poller, mut st: LoopState, i: u64, notify: bool) needs { std.sys.Poll, std.sys.Net } {
+    match move take_parked_at(mut st, i) {
+        .Some(pk) => {
+            if notify { record_disconnected_parked(mut st, pk.park_token) }
+            disarm_close(mut p, pk.raw, pk.armed)
+        }
+        .None => ()
+    }
+}
+
+priv fn deregister_all_extras(mut p: std.sys.Poller, mut st: LoopState) needs { std.sys.Poll } {
+    for i in 0u64..st.extras.len() {
+        disarm(mut p, st.extras[i].raw_fd)
+    }
+    st.extras.clear()
+    st.extra_by_raw.clear()
+    st.extra_by_poll.clear()
+}
+
+priv fn park_client_request(
+    mut ctx: PolledContext,
+    raw: i32,
+    poll_token: u64,
+    armed: Armed,
+    prior: u64,
+    head_only: bool,
+    keep_req: bool,
+    is_write: bool,
+    move leftover: std.bytes.Bytes,
+    park_token: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let override_ms = ctx.next_park_timeout_ms
+    ctx.next_park_timeout_ms = 0i64
+    let max_pk = effective_max_parked(ctx.cfg)
+    if ctx.st.parked.len() >= max_pk {
+        send_error_response(mut ctx.poller, mut ctx.st, raw, poll_token, armed, prior, error_response(503u16, "Too many parked requests"), ctx.cfg)
+        return
+    }
+    if parked_index_by_park_token(ctx.st, park_token) is .Some(_) {
+        send_error_response(mut ctx.poller, mut ctx.st, raw, poll_token, armed, prior, error_response(500u16, "Duplicate parked request token"), ctx.cfg)
+        return
+    }
+    if !want_armed(mut ctx.poller, raw, poll_token, armed, .Read) {
+        disarm_close(mut ctx.poller, raw, armed)
+        return
+    }
+    let timeout_ms = if override_ms > 0i64 { override_ms } else { effective_park_timeout_ms(ctx.cfg) }
+    push_parked(mut ctx.st, ParkedReq {
+        raw: raw,
+        poll_token: poll_token,
+        park_token: park_token,
+        armed: .Read,
+        deadline_ms: sat_add_i64(loop_now_ms(ctx.st), timeout_ms),
+        served: prior,
+        head_only: head_only,
+        keep_req: keep_req,
+        is_write: is_write,
+        leftover: move leftover,
+    })
+}
+
+priv fn probe_parked_conn(mut p: std.sys.Poller, mut st: LoopState, i: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    if ev.hangup || ev.error {
+        drop_parked_at(mut p, mut st, i, true)
+        return
+    }
+    let fd = std.os.from_raw(st.parked[i].raw)
+    let closed = false
+    if st.parked[i].keep_req {
+        let have = st.parked[i].leftover.len()
+        if have >= MAX_PARKED_LEFTOVER_BYTES {
+            closed = true
+        } else {
+            let room = std.num.min(4096u64, MAX_PARKED_LEFTOVER_BYTES - have)
+            let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut st.parked[i].leftover, room)?) } catch { e => .Err(e) }
+            closed = match got {
+                .Ok(0u64) => true
+                .Ok(_) => false
+                .Err(std.sys.IoError { kind, .. }) => !(kind is .WouldBlock)
+            }
+        }
+    } else {
+        let scratch = std.bytes.Bytes.with_capacity(512u64)
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut scratch, 512u64)?) } catch { e => .Err(e) }
+        closed = match got {
+            .Ok(0u64) => true
+            .Ok(_) => false
+            .Err(std.sys.IoError { kind, .. }) => !(kind is .WouldBlock)
+        }
+    }
+    let _r = std.os.into_raw(move fd)
+    if closed { drop_parked_at(mut p, mut st, i, true) }
+}
+
+priv fn expire_parked(mut p: std.sys.Poller, mut st: LoopState, cfg: PolledServerConfig, now: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if st.parked.is_empty() { return }
+    let i = 0u64
+    while i < st.parked.len() {
+        if limit_hit(st, cfg) { break }
+        if st.parked[i].deadline_ms <= now {
+            if move take_parked_at(mut st, i) is .Some(pk) {
+                record_disconnected_parked(mut st, pk.park_token)
+                send_error_response(mut p, mut st, pk.raw, pk.poll_token, pk.armed, pk.served, error_response(504u16, "Gateway Timeout"), cfg)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn collect_extra_event(
+    st: LoopState,
+    ev: std.sys.PollEvent,
+    mut ready: Vec<ExtraFdEvent>,
+    max_events: u64,
+) {
+    if ready.len() >= max_events { return }
+    if extra_index_by_poll_token(st, ev.token.raw) is .Some(idx) {
+        let reg = st.extras[idx]
+        ready.push(ExtraFdEvent {
+            raw_fd: reg.raw_fd,
+            tag: reg.tag,
+            readable: ev.readable,
+            writable: ev.writable,
+            hangup: ev.hangup,
+            error: ev.error,
+        })
+    }
+}
+
+priv fn earliest_parked_wait_ns(parked: [ParkedReq], now: i64) -> u64 {
+    let min_ms = 250i64
+    for pk in parked {
+        let rem = sat_rem_ms(pk.deadline_ms, now)
+        if rem < min_ms { min_ms = rem }
+    }
+    std.num.clamp(min_ms, 1i64, 250i64).to_u64() * 1_000_000u64
+}
+
+priv fn earliest_pending_wait_ns(pending: [PendingOut], now: i64) -> u64 {
+    let min_ms = 250i64
+    for item in pending {
+        let rem = sat_rem_ms(item.deadline_ms, now)
+        if rem < min_ms { min_ms = rem }
+    }
+    std.num.clamp(min_ms, 1i64, 250i64).to_u64() * 1_000_000u64
+}
+
+/// Allocates a unique non-zero token for `HandlerOutcome.Park(token)`.
+pub fn PolledContext.alloc_park_token(mut ctx: PolledContext) -> u64 {
+    let tries = 0u64
+    let lim = ctx.st.parked.len() + 2u64
+    while tries < lim {
+        let tok = ctx.st.next_park_token
+        ctx.st.next_park_token = if tok == 18_446_744_073_709_551_615u64 { 1u64 } else { tok + 1u64 }
+        if parked_index_by_park_token(ctx.st, tok).is_none() { return tok }
+        tries += 1u64
+    }
+    let fallback = ctx.st.next_park_token
+    ctx.st.next_park_token = if fallback == 18_446_744_073_709_551_615u64 { 1u64 } else { fallback + 1u64 }
+    fallback
+}
+
+/// Overrides `cfg.park_timeout_ms` for the `HandlerOutcome.Park(...)` returned by the current handler.
+pub fn PolledContext.set_next_park_timeout_ms(mut ctx: PolledContext, timeout_ms: i64) {
+    ctx.next_park_timeout_ms = if timeout_ms > 0i64 { timeout_ms } else { 0i64 }
+}
+
+/// Updates the timeout of an already-parked request. Returns `false` if `token` is not parked.
+pub fn PolledContext.set_park_timeout_ms(mut ctx: PolledContext, token: u64, timeout_ms: i64) -> bool needs { std.sys.Clock } {
+    if timeout_ms <= 0i64 { return false }
+    let .Some(i) = parked_index_by_park_token(ctx.st, token) else { return false }
+    ctx.st.parked[i].deadline_ms = sat_add_i64(loop_now_ms(ctx.st), timeout_ms)
+    true
+}
+
+/// Completes a previously parked request by queuing `res` on its client connection.
+/// Transitions the connection to writing (or straight back to keep-alive idle on fast-path flush).
+/// Returns `false` safely if the client disconnected, timed out, or `token` is unknown.
+pub fn PolledContext.complete_parked(
+    mut ctx: PolledContext,
+    token: u64,
+    move res: HttpResponse,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let .Some(i) = parked_index_by_park_token(ctx.st, token) else { return false }
+    let .Some(pk) = move take_parked_at(mut ctx.st, i) else { return false }
+    if ctx.cfg.sse_wake_on_write && pk.is_write && res.status >= 200u16 && res.status < 400u16 {
+        wake_streams(mut ctx.st)
+    }
+    send_built_response(
+        mut ctx.poller,
+        mut ctx.st,
+        pk.raw,
+        pk.poll_token,
+        pk.armed,
+        pk.served,
+        pk.head_only,
+        pk.keep_req,
+        move pk.leftover,
+        move res,
+        ctx.cfg,
+    )
+    true
+}
+
+/// Convenience free-function form of `ctx.complete_parked(token, res)`.
+pub fn complete_parked(
+    mut ctx: PolledContext,
+    token: u64,
+    move res: HttpResponse,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    ctx.complete_parked(token, move res)
+}
+
+/// Registers an app-owned file descriptor into the server's `Poller` (bounded by `max_extra_fds`).
+/// `web-core` never closes extra fds; the app remains owner and calls `unregister_extra_fd` before close.
+pub fn PolledContext.register_extra_fd(
+    mut ctx: PolledContext,
+    raw_fd: i32,
+    tag: u64,
+    interest: ExtraFdInterest,
+) -> bool needs { std.sys.Poll } {
+    if raw_fd < 0i32 || is_server_managed_fd(ctx.st, raw_fd) { return false }
+    if ctx.st.extras.len() >= effective_max_extra_fds(ctx.cfg) { return false }
+    if extra_index_by_raw(ctx.st, raw_fd) is .Some(_) { return false }
+    let poll_tok = alloc_extra_token(mut ctx.st)
+    let armed = try {
+        std.sys.Poll.register(mut ctx.poller, raw_fd, std.sys.Token { raw: poll_tok }, to_sys_interest(interest))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !armed { return false }
+    push_extra(mut ctx.st, ExtraFdReg { raw_fd: raw_fd, tag: tag, poll_token: poll_tok, interest: interest })
+    true
+}
+
+/// Updates the poll interest of an already-registered extra file descriptor.
+pub fn PolledContext.modify_extra_fd(
+    mut ctx: PolledContext,
+    raw_fd: i32,
+    interest: ExtraFdInterest,
+) -> bool needs { std.sys.Poll } {
+    let .Some(i) = extra_index_by_raw(ctx.st, raw_fd) else { return false }
+    if ctx.st.extras[i].interest == interest { return true }
+    let poll_tok = ctx.st.extras[i].poll_token
+    let ok = try {
+        std.sys.Poll.modify(mut ctx.poller, raw_fd, std.sys.Token { raw: poll_tok }, to_sys_interest(interest))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { ctx.st.extras[i].interest = interest }
+    ok
+}
+
+/// Deregisters an extra file descriptor from the `Poller` immediately (does NOT close `raw_fd`).
+pub fn PolledContext.unregister_extra_fd(mut ctx: PolledContext, raw_fd: i32) -> bool needs { std.sys.Poll } {
+    let .Some(i) = extra_index_by_raw(ctx.st, raw_fd) else { return false }
+    disarm(mut ctx.poller, raw_fd)
+    remove_extra_at(mut ctx.st, i)
+    true
+}
+
+pub fn PolledContext.is_parked(ctx: PolledContext, token: u64) -> bool {
+    parked_index_by_park_token(ctx.st, token) is .Some(_)
+}
+
+pub fn PolledContext.parked_count(ctx: PolledContext) -> u64 {
+    ctx.st.parked.len()
+}
+
+pub fn PolledContext.extra_fd_count(ctx: PolledContext) -> u64 {
+    ctx.st.extras.len()
+}
+
+pub fn PolledContext.active_conn_count(ctx: PolledContext) -> u64 {
+    total_conns(ctx.st)
+}
+
+/// Drains tokens of parked requests whose client disconnected or timed out since the last call.
+pub fn PolledContext.take_disconnected_parked(mut ctx: PolledContext) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(ctx.st.disconnected_parked.len())
+    for tok in ctx.st.disconnected_parked { out.push(tok) }
+    ctx.st.disconnected_parked.clear()
+    out
+}
+
+/// Drains remaining unsent byte counts of stalled response writers dropped on `write_timeout_ms`
+/// since the last call. Useful for emitting `http.write_timeout` OTel spans or metrics in `on_tick`.
+pub fn PolledContext.take_write_timeouts(mut ctx: PolledContext) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(ctx.st.write_timeouts.len())
+    for rem in ctx.st.write_timeouts { out.push(rem) }
+    ctx.st.write_timeouts.clear()
+    out
+}
+
+/// Overrides the poll sleep budget (in milliseconds) for the next poll cycle only.
+/// Pass `<= 0` to clear the override and fall back to `cfg.tick_interval_ms` and active deadlines.
+pub fn PolledContext.set_next_tick_ms(mut ctx: PolledContext, ms: i64) {
+    ctx.st.next_tick_ms = if ms > 0i64 { ms } else { 0i64 }
+}
+
+/// Wakes all live SSE streams to pull on the current poll pass.
+pub fn PolledContext.wake_sse(mut ctx: PolledContext) {
+    wake_streams(mut ctx.st)
+}
+
+/// Signals the poll loop to exit cleanly after the current tick and flush pending responses.
+pub fn PolledContext.request_stop(mut ctx: PolledContext) {
+    ctx.stop_requested = true
+}

@@ -1,0 +1,380 @@
+namespace getzeny.otel
+
+pub const ATTR_COOKIE_NAME: str = "gz_attr"
+pub const ATTR_MAX_VALUE_LEN: u64 = 128u64
+pub const ATTR_MAX_INPUT_LEN: u64 = 4096u64
+pub const ATTR_DEFAULT_MAX_AGE_S: i64 = 2_592_000i64
+
+/// Captured marketing and ad-click attribution fields (sanitized & length-capped).
+@derive(std.Json, Eq, Show)
+pub struct Attribution {
+    pub utm_source: str = ""
+    pub utm_medium: str = ""
+    pub utm_campaign: str = ""
+    pub utm_content: str = ""
+    pub utm_term: str = ""
+    pub fbclid: str = ""
+    pub gclid: str = ""
+    pub ref: str = ""
+}
+
+pub fn empty_attribution() -> Attribution {
+    Attribution {}
+}
+
+pub fn attribution_is_empty(a: Attribution) -> bool {
+    a.utm_source.is_empty()
+        && a.utm_medium.is_empty()
+        && a.utm_campaign.is_empty()
+        && a.utm_content.is_empty()
+        && a.utm_term.is_empty()
+        && a.fbclid.is_empty()
+        && a.gclid.is_empty()
+        && a.ref.is_empty()
+}
+
+@inline(always)
+priv fn is_unsafe_attr_byte(b: u8) -> bool {
+    if b < 32u8 || b == 127u8 { return true }
+    b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 || b == 96u8 || b == 92u8 || b == 59u8
+}
+
+@inline(always)
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
+    -1i32
+}
+
+@inline(always)
+priv fn find_byte_at(raw: [u8], start: u64, end: u64, needle: u8) -> u64 {
+    let i = start
+    while i < end && raw[i] != needle { i += 1u64 }
+    i
+}
+
+@inline(always)
+priv fn trim_ows(raw: [u8], start: u64, end: u64) -> (u64, u64) {
+    let lo = start
+    let hi = end
+    while lo < hi && (raw[lo] == 32u8 || raw[lo] == 9u8) { lo += 1u64 }
+    while hi > lo && (raw[hi - 1u64] == 32u8 || raw[hi - 1u64] == 9u8) { hi -= 1u64 }
+    (lo, hi)
+}
+
+priv fn span_needs_decode_or_strip(raw: [u8], lo: u64, hi: u64, decode_plus: bool) -> bool {
+    let i = lo
+    while i < hi {
+        let b = raw[i]
+        if b == 37u8 || (decode_plus && b == 43u8) || is_unsafe_attr_byte(b) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn utf8_valid_prefix_len(raw: [u8], end: u64) -> u64 {
+    if end == 0u64 { return 0u64 }
+    let last = raw[end - 1u64]
+    if last < 0x80u8 { return end }
+    let pos = end - 1u64
+    let cont: u64 = 0u64
+    while pos > 0u64 && (raw[pos] & 0xC0u8) == 0x80u8 && cont < 3u64 {
+        pos -= 1u64
+        cont += 1u64
+    }
+    let lead = raw[pos]
+    let expected: u64 = if (lead & 0xE0u8) == 0xC0u8 {
+        2u64
+    } else if (lead & 0xF0u8) == 0xE0u8 {
+        3u64
+    } else if (lead & 0xF8u8) == 0xF0u8 {
+        4u64
+    } else {
+        return pos
+    }
+    if pos + expected <= end { end } else { pos }
+}
+
+priv fn finalize_utf8_attr_bytes(move out: std.bytes.Bytes) -> str {
+    let valid_n = utf8_valid_prefix_len(out.view_of(), out.len())
+    let s = if valid_n < out.len() {
+        let trimmed_buf = std.bytes.Bytes.with_capacity(valid_n)
+        trimmed_buf.push_bytes(out.view_of()[0u64..valid_n])
+        try { std.bytes.Bytes.into_str(move trimmed_buf)? } catch { _ => "" }
+    } else {
+        try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+    }
+    let sb: [u8] = s
+    if sb.len() > 0u64 && sb[0u64] > 32u8 && sb[sb.len() - 1u64] > 32u8 {
+        return s
+    }
+    s.trim()
+}
+
+priv fn decode_and_sanitize_span(src: str, raw: [u8], start: u64, end: u64, decode_plus: bool) -> str {
+    let (lo, hi) = trim_ows(raw, start, end)
+    if lo >= hi { return "" }
+
+    // Fast path: clean ASCII slice within cap requires zero scratch buffer or UTF-8 re-check.
+    let span_len = hi - lo
+    if span_len <= ATTR_MAX_VALUE_LEN && !span_needs_decode_or_strip(raw, lo, hi, decode_plus) {
+        return src[lo..hi].clone()
+    }
+
+    let cap = if span_len < ATTR_MAX_VALUE_LEN { span_len } else { ATTR_MAX_VALUE_LEN }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let i = lo
+    while i < hi && out.len() < ATTR_MAX_VALUE_LEN {
+        let b = raw[i]
+        let decoded = b
+        if decode_plus && b == 43u8 {
+            decoded = 32u8
+            i += 1u64
+        } else if b == 37u8 && i + 2u64 < hi {
+            let h1 = hex_val(raw[i + 1u64])
+            let h2 = hex_val(raw[i + 2u64])
+            if h1 >= 0i32 && h2 >= 0i32 {
+                decoded = ((h1 * 16i32) + h2).to_u8()
+                i += 3u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+        if !is_unsafe_attr_byte(decoded) {
+            out.push_byte(decoded)
+        }
+    }
+    finalize_utf8_attr_bytes(move out)
+}
+
+@inline(always)
+priv fn key_matches_ci(raw: [u8], start: u64, end: u64, target: str) -> bool {
+    let len = end - start
+    if len != target.len() { return false }
+    let tb: [u8] = target
+    let i: u64 = 0u64
+    while i < len {
+        if std.text.ascii_lower(raw[start + i]) != tb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn assign_attr_field(mut attr: Attribution, src: str, raw: [u8], ks: u64, ke: u64, vs: u64, ve: u64, decode_plus: bool) {
+    let klen = ke - ks
+    if klen == 3u64 {
+        if key_matches_ci(raw, ks, ke, "ref") {
+            attr.ref = decode_and_sanitize_span(src, raw, vs, ve, decode_plus)
+        }
+    } else if klen == 5u64 {
+        if key_matches_ci(raw, ks, ke, "gclid") {
+            attr.gclid = decode_and_sanitize_span(src, raw, vs, ve, decode_plus)
+        }
+    } else if klen == 6u64 {
+        if key_matches_ci(raw, ks, ke, "fbclid") {
+            attr.fbclid = decode_and_sanitize_span(src, raw, vs, ve, decode_plus)
+        }
+    } else if klen == 8u64 {
+        if key_matches_ci(raw, ks, ke, "utm_term") {
+            attr.utm_term = decode_and_sanitize_span(src, raw, vs, ve, decode_plus)
+        }
+    } else if klen == 10u64 {
+        if key_matches_ci(raw, ks, ke, "utm_source") {
+            attr.utm_source = decode_and_sanitize_span(src, raw, vs, ve, decode_plus)
+        } else if key_matches_ci(raw, ks, ke, "utm_medium") {
+            attr.utm_medium = decode_and_sanitize_span(src, raw, vs, ve, decode_plus)
+        }
+    } else if klen == 11u64 {
+        if key_matches_ci(raw, ks, ke, "utm_content") {
+            attr.utm_content = decode_and_sanitize_span(src, raw, vs, ve, decode_plus)
+        }
+    } else if klen == 12u64 {
+        if key_matches_ci(raw, ks, ke, "utm_campaign") {
+            attr.utm_campaign = decode_and_sanitize_span(src, raw, vs, ve, decode_plus)
+        }
+    }
+}
+
+priv fn parse_kv_pairs(src: str, raw: [u8], start: u64, end: u64, sep: u8, decode_plus: bool) -> Attribution {
+    let attr = Attribution {}
+    let pos = start
+    while pos < end {
+        let seg_end = find_byte_at(raw, pos, end, sep)
+        let eq = find_byte_at(raw, pos, seg_end, 61u8)
+        if eq > pos && eq < seg_end {
+            assign_attr_field(mut attr, src, raw, pos, eq, eq + 1u64, seg_end, decode_plus)
+        }
+        pos = if seg_end < end { seg_end + 1u64 } else { end }
+    }
+    attr
+}
+
+/// Safely parses UTM parameters, click IDs (`fbclid`, `gclid`), and `ref` from a URL or query string.
+/// Enforces length caps, strips control characters and XSS metacharacters after percent-decoding.
+pub fn parse_attribution_query(query: str) -> Attribution {
+    let raw: [u8] = query
+    let n = raw.len()
+    if n == 0u64 { return Attribution {} }
+    let limit = if n > ATTR_MAX_INPUT_LEN { ATTR_MAX_INPUT_LEN } else { n }
+    let qm = find_byte_at(raw, 0u64, limit, 63u8)
+    let start = if qm < limit { qm + 1u64 } else { 0u64 }
+    let end = find_byte_at(raw, start, limit, 35u8)
+    parse_kv_pairs(query, raw, start, end, 38u8, true)
+}
+
+priv fn find_cookie_value_bounds(raw: [u8], limit: u64, cookie_name: str) -> Option<(u64, u64)> {
+    let pos: u64 = 0u64
+    while pos < limit {
+        let semi = find_byte_at(raw, pos, limit, 59u8)
+        let eq = find_byte_at(raw, pos, semi, 61u8)
+        if eq < semi {
+            let (ks, ke) = trim_ows(raw, pos, eq)
+            if key_matches_ci(raw, ks, ke, cookie_name) {
+                return .Some(trim_ows(raw, eq + 1u64, semi))
+            }
+        }
+        pos = if semi < limit { semi + 1u64 } else { limit }
+    }
+    .None
+}
+
+/// Safely parses attribution fields from an HTTP `Cookie` header containing `gz_attr=...`.
+pub fn parse_attribution_cookie(cookie_header: str) -> Attribution {
+    let raw: [u8] = cookie_header
+    let n = raw.len()
+    if n == 0u64 { return Attribution {} }
+    let limit = if n > ATTR_MAX_INPUT_LEN { ATTR_MAX_INPUT_LEN } else { n }
+    match find_cookie_value_bounds(raw, limit, ATTR_COOKIE_NAME) {
+        .Some((vs, ve)) => parse_kv_pairs(cookie_header, raw, vs, ve, 38u8, true)
+        .None => Attribution {}
+    }
+}
+
+priv fn pick_str(primary: str, fallback: str) -> str {
+    if !primary.is_empty() { primary.clone() } else { fallback.clone() }
+}
+
+/// Merges attribution values: non-empty fields from `primary` override `fallback`.
+pub fn merge_attribution(primary: Attribution, fallback: Attribution) -> Attribution {
+    Attribution {
+        utm_source: pick_str(primary.utm_source, fallback.utm_source),
+        utm_medium: pick_str(primary.utm_medium, fallback.utm_medium),
+        utm_campaign: pick_str(primary.utm_campaign, fallback.utm_campaign),
+        utm_content: pick_str(primary.utm_content, fallback.utm_content),
+        utm_term: pick_str(primary.utm_term, fallback.utm_term),
+        fbclid: pick_str(primary.fbclid, fallback.fbclid),
+        gclid: pick_str(primary.gclid, fallback.gclid),
+        ref: pick_str(primary.ref, fallback.ref),
+    }
+}
+
+/// Extracts attribution from query string with fallback to existing `gz_attr` cookie.
+pub fn parse_attribution(query: str, cookie_header: str) -> Attribution {
+    let q = parse_attribution_query(query)
+    if cookie_header.is_empty() { return q }
+    let c = parse_attribution_cookie(cookie_header)
+    merge_attribution(q, c)
+}
+
+@inline(always)
+priv fn is_cookie_unreserved(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+        || b == 95u8
+        || b == 46u8
+        || b == 126u8
+}
+
+priv fn push_url_encoded_safe(mut out: std.bytes.Bytes, raw: [u8], lo: u64, hi: u64) {
+    let raw_lim = if hi - lo > ATTR_MAX_VALUE_LEN { lo + ATTR_MAX_VALUE_LEN } else { hi }
+    let lim = if raw_lim < hi {
+        lo + utf8_valid_prefix_len(raw[lo..raw_lim], raw_lim - lo)
+    } else {
+        raw_lim
+    }
+    let i = lo
+    while i < lim && is_cookie_unreserved(raw[i]) {
+        i += 1u64
+    }
+    if i == lim {
+        out.push_bytes(raw[lo..lim])
+        return
+    }
+    if i > lo {
+        out.push_bytes(raw[lo..i])
+    }
+    while i < lim {
+        let b = raw[i]
+        if !is_unsafe_attr_byte(b) {
+            if is_cookie_unreserved(b) {
+                out.push_byte(b)
+            } else {
+                out.push_byte(37u8)
+                out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+                out.push_byte(std.enc.hex_digit_upper((b & 0x0Fu8).to_u64()))
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_cookie_kv(mut out: std.bytes.Bytes, key: str, val: str, has_any: bool) -> bool {
+    let raw: [u8] = val
+    let (lo, hi) = trim_ows(raw, 0u64, raw.len())
+    if lo >= hi { return has_any }
+    if has_any { out.push_byte(38u8) }
+    out.push_str(key)
+    out.push_byte(61u8)
+    push_url_encoded_safe(mut out, raw, lo, hi)
+    true
+}
+
+/// Builds a hardened `Set-Cookie` header value (`SameSite=Lax; HttpOnly; Secure`) for `Attribution`.
+/// Returns an empty string when `attr` has no populated attribution fields.
+pub fn build_attribution_set_cookie(attr: Attribution, max_age_s: i64) -> str {
+    if attribution_is_empty(attr) { return "" }
+    let age = if max_age_s <= 0i64 { ATTR_DEFAULT_MAX_AGE_S } else { max_age_s }
+    let out = std.bytes.Bytes.with_capacity(288u64)
+    out.push_str("gz_attr=")
+    let any = false
+    any = push_cookie_kv(mut out, "utm_source", attr.utm_source, any)
+    any = push_cookie_kv(mut out, "utm_medium", attr.utm_medium, any)
+    any = push_cookie_kv(mut out, "utm_campaign", attr.utm_campaign, any)
+    any = push_cookie_kv(mut out, "utm_content", attr.utm_content, any)
+    any = push_cookie_kv(mut out, "utm_term", attr.utm_term, any)
+    any = push_cookie_kv(mut out, "fbclid", attr.fbclid, any)
+    any = push_cookie_kv(mut out, "gclid", attr.gclid, any)
+    any = push_cookie_kv(mut out, "ref", attr.ref, any)
+    if !any { return "" }
+    out.push_str("; Path=/; Max-Age=")
+    out.push_u64(age.to_u64())
+    out.push_str("; SameSite=Lax; HttpOnly; Secure")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Formats an `Attribution` capture as a single-line redacted JSON record for `freewill` OTel ingestion.
+pub fn to_freewill_attribution_json(project_id: str, attr: Attribution, timestamp_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(bloodkit.otel_sink.OTEL_SCHEMA_VERSION)
+    out.push_str("\",\"kind\":\"attribution\"")
+    push_redacted_json_field(mut out, "project_id", project_id, true)
+    push_u64_json_field(mut out, "timestamp_ms", timestamp_ms, true)
+    push_redacted_json_field(mut out, "utm_source", attr.utm_source, true)
+    push_redacted_json_field(mut out, "utm_medium", attr.utm_medium, true)
+    push_redacted_json_field(mut out, "utm_campaign", attr.utm_campaign, true)
+    push_redacted_json_field(mut out, "utm_content", attr.utm_content, true)
+    push_redacted_json_field(mut out, "utm_term", attr.utm_term, true)
+    push_redacted_json_field(mut out, "fbclid", attr.fbclid, true)
+    push_redacted_json_field(mut out, "gclid", attr.gclid, true)
+    push_redacted_json_field(mut out, "ref", attr.ref, true)
+    out.push_byte(125u8)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}

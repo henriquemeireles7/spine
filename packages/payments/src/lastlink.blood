@@ -1,0 +1,392 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Payments v3: Brazilian Lastlink / Pix Payment Adapter (Fail-Closed BRL)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct LastlinkConfig {
+    pub test_mode: bool = true
+    pub webhook_secret: str = ""
+    pub founder_approval_token: str = ""
+    pub expected_founder_approval_token: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LastlinkRawEvent {
+    pub project_id: str
+    pub event_id: str
+    pub event_type: str
+    pub occurred_at_s: i64
+    pub subscription_id: str = ""
+    pub order_id: str = ""
+    pub customer_ref: str = ""
+    pub plan_code: str = ""
+    pub amount_centavos: i64
+    pub currency: str = "BRL"
+    pub payment_method: str = "pix"
+    pub pix_code: str = ""
+    pub pix_expires_at_s: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NormalizedPaymentEvent {
+    pub provider: str
+    pub project_id: str
+    pub event_id: str
+    pub raw_event_type: str
+    pub canonical_event_type: str
+    pub event_created: i64
+    pub subscription_id: str
+    pub charge_id: str
+    pub customer_ref: str
+    pub plan_code: str
+    pub amount_cents: i64
+    pub currency: str
+    pub payment_method: str
+    pub canonical_state: str
+    pub grants_access: bool
+    pub payload_hash: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LastlinkRefundRequest {
+    pub project_id: str
+    pub refund_id: str
+    pub order_id: str
+    pub gross_centavos: i64
+    pub refund_centavos: i64
+    pub reason: str = ""
+    pub created_at_s: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LastlinkPayoutRequest {
+    pub project_id: str
+    pub payout_id: str
+    pub recipient_ref: str
+    pub pix_key: str
+    pub amount_centavos: i64
+    pub created_at_s: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LastlinkGatedAction {
+    pub ok: bool
+    pub mode: str
+    pub provider: str = "lastlink"
+    pub action_kind: str
+    pub project_id: str
+    pub action_id: str
+    pub amount_centavos: i64
+    pub currency: str = "BRL"
+    pub approval_hash: str
+    pub live_network_blocked: bool = true
+    pub payload_json: str
+}
+
+pub fn default_lastlink_config() -> LastlinkConfig {
+    LastlinkConfig {
+        test_mode: true,
+        webhook_secret: "",
+        founder_approval_token: "",
+    }
+}
+
+pub fn assert_lastlink_mode_allowed(cfg: LastlinkConfig) -> Result<str, str> {
+    if has_ctl_bytes(cfg.webhook_secret) || has_ctl_bytes(cfg.founder_approval_token) {
+        return .Err("INVALID_HEADER_CHARS: Lastlink secrets cannot contain control bytes")
+    }
+    if cfg.test_mode {
+        return .Ok("test")
+    }
+    if !getzeny.mcp_kit.verify_founder_approval(cfg.founder_approval_token, cfg.expected_founder_approval_token) {
+        return .Err("LIVE_MODE_BLOCKED: Lastlink live mode requires a founder_approval_token matching expected_founder_approval_token")
+    }
+    if is_blank_str(cfg.webhook_secret) {
+        return .Err("MISSING_WEBHOOK_SECRET: Lastlink live mode requires non-empty webhook_secret")
+    }
+    .Ok("live")
+}
+
+pub fn sign_lastlink_webhook(payload: str, secret: str) -> str {
+    let mac = hmac_sha256_hex(secret, payload)
+    "sha256=${mac}"
+}
+
+priv fn ct_eq_sha256_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let da = std.crypto.sha256(ab)
+    let db = std.crypto.sha256(bb)
+    clot.lib.authcrypto.ct_eq_bytes(da, db)
+}
+
+priv fn scan_secret_valid(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    let non_space = false
+    while i < n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b > 32u8 { non_space = true }
+        i += 1u64
+    }
+    non_space
+}
+
+pub fn verify_lastlink_webhook(
+    payload: str,
+    signature_header: str,
+    cfg: LastlinkConfig,
+) -> SigVerifyResult {
+    if !cfg.test_mode && !scan_secret_valid(cfg.founder_approval_token) {
+        return SigVerifyResult { ok: false, reason: "live_mode_blocked" }
+    }
+    if !scan_secret_valid(cfg.webhook_secret) || signature_header.is_empty() {
+        return SigVerifyResult { ok: false, reason: "missing_secret_or_signature" }
+    }
+    if cfg.webhook_secret.len() < MIN_WEBHOOK_SECRET_LEN {
+        return SigVerifyResult { ok: false, reason: "secret_too_short" }
+    }
+    if signature_header.len() > MAX_SIG_HEADER_BYTES {
+        return SigVerifyResult { ok: false, reason: "header_too_large" }
+    }
+    if payload.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return SigVerifyResult { ok: false, reason: "payload_too_large" }
+    }
+    let sig_len = signature_header.len()
+    if sig_len == 71u64 && signature_header.starts_with("sha256=") {
+        if bloodflows.core.verify_hmac_sha256_header(payload, signature_header, cfg.webhook_secret, MIN_WEBHOOK_SECRET_LEN) {
+            return SigVerifyResult { ok: true, reason: "verified_hmac" }
+        }
+        let reason = if std.enc.is_lower_hex(signature_header[7u64..71u64]) { "signature_mismatch" } else { "malformed_hmac_signature" }
+        return SigVerifyResult { ok: false, reason: reason }
+    }
+    let (lo, hi) = trim_span(signature_header, 0u64, sig_len)
+    if lo >= hi {
+        return SigVerifyResult { ok: false, reason: "missing_secret_or_signature" }
+    }
+    let span_len = hi - lo
+    if span_len >= 7u64 && starts_with_ci(signature_header, lo, "sha256=") {
+        let hex_span = signature_header[lo + 7u64..hi]
+        if bloodflows.core.verify_hmac_sha256_header(payload, hex_span, cfg.webhook_secret, MIN_WEBHOOK_SECRET_LEN) {
+            return SigVerifyResult { ok: true, reason: "verified_hmac" }
+        }
+        let reason = if hex_span.len() == 64u64 && std.enc.is_lower_hex(hex_span) { "signature_mismatch" } else { "malformed_hmac_signature" }
+        return SigVerifyResult { ok: false, reason: reason }
+    }
+    if span_len == 64u64 && bloodflows.core.verify_hmac_sha256_header(payload, signature_header[lo..hi], cfg.webhook_secret, MIN_WEBHOOK_SECRET_LEN) {
+        return SigVerifyResult { ok: true, reason: "verified_hmac" }
+    }
+    if has_ctl_bytes(signature_header) {
+        return SigVerifyResult { ok: false, reason: "malformed_signature" }
+    }
+    let token_slice = signature_header.trim()
+    if ct_eq_sha256_str(token_slice, cfg.webhook_secret.trim()) {
+        return SigVerifyResult { ok: true, reason: "verified_token" }
+    }
+    SigVerifyResult { ok: false, reason: "signature_mismatch" }
+}
+
+priv fn normalize_lastlink_payment_method(raw: str) -> Result<str, str> {
+    let clean = raw.trim().lower()
+    if clean == "pix" { return .Ok("pix") }
+    if clean == "card" || clean == "credit_card" || clean == "debit_card" { return .Ok("card") }
+    if clean == "boleto" || clean == "bank_slip" { return .Ok("boleto") }
+    .Err("INVALID_PAYMENT_METHOD: Lastlink payment_method must be pix, card, or boleto")
+}
+
+priv fn map_lastlink_event_type(event_type: str) -> Result<(str, str, bool), str> {
+    if event_type == "Purchase_Order_Confirmed" {
+        return .Ok(("checkout.session.completed", "active", true))
+    }
+    if event_type == "Payment_Refund" {
+        return .Ok(("charge.refunded", "refunded", false))
+    }
+    if event_type == "Subscription_Canceled" {
+        return .Ok(("customer.subscription.deleted", "canceled", false))
+    }
+    if event_type == "Recurrent_Payment_Failed" {
+        return .Ok(("invoice.payment_failed", "past_due", true))
+    }
+    if event_type == "Pix_Generated" {
+        return .Ok(("payment_intent.created", "pending_pix", false))
+    }
+    .Err("UNSUPPORTED_LASTLINK_EVENT: unsupported Lastlink event type")
+}
+
+pub fn normalize_lastlink_event(raw: LastlinkRawEvent) -> Result<NormalizedPaymentEvent, str> {
+    if !is_valid_project_id(raw.project_id) {
+        return .Err("INVALID_PROJECT_ID: project_id is invalid")
+    }
+    if !is_safe_key(raw.event_id, 128u64) {
+        return .Err("INVALID_EVENT_ID: event_id is required")
+    }
+    if raw.occurred_at_s <= 0i64 || raw.occurred_at_s >= FIRST_MILLIS_TIMESTAMP {
+        return .Err("INVALID_TIMESTAMP: occurred_at_s must be valid epoch seconds")
+    }
+    if !is_safe_money_cents(raw.amount_centavos) {
+        return .Err("INVALID_AMOUNT: amount_centavos must be > 0 within safe integer bounds")
+    }
+    let cur = if raw.currency.trim().is_empty() { "BRL" } else { raw.currency.trim().upper() }
+    if cur != "BRL" {
+        return .Err("INVALID_CURRENCY: Lastlink adapter only accepts BRL centavos")
+    }
+    let method = normalize_lastlink_payment_method(raw.payment_method)?
+    let (canon_type, canon_state, grants) = map_lastlink_event_type(raw.event_type)?
+    let order_clean = raw.order_id.trim()
+    let sub_clean = raw.subscription_id.trim()
+    if order_clean.is_empty() && sub_clean.is_empty() {
+        return .Err("MISSING_REFERENCE: order_id or subscription_id is required")
+    }
+    if has_ctl_bytes(order_clean) || has_ctl_bytes(sub_clean) || has_ctl_bytes(raw.customer_ref) || has_ctl_bytes(raw.plan_code) {
+        return .Err("INVALID_FIELD_CHARS: Lastlink event fields cannot contain control bytes")
+    }
+    let eff_sub = if !sub_clean.is_empty() { sub_clean.clone() } else { "ll_ord_${order_clean}" }
+    let eff_charge = if !order_clean.is_empty() { order_clean.clone() } else { sub_clean.clone() }
+    let hash_buf = std.bytes.Bytes.with_capacity(128u64)
+    hash_buf.push_str("lastlink|")
+    hash_buf.push_str(raw.project_id)
+    hash_buf.push_byte(124u8)
+    hash_buf.push_str(raw.event_id)
+    hash_buf.push_byte(124u8)
+    hash_buf.push_str(raw.event_type)
+    hash_buf.push_byte(124u8)
+    push_i64_ascii(mut hash_buf, raw.amount_centavos)
+    let digest = std.crypto.sha256(hash_buf.view_of())
+    let payload_hash = format_prefixed_digest("ll_", digest, 16u64)
+    .Ok(NormalizedPaymentEvent {
+        provider: "lastlink",
+        project_id: raw.project_id.clone(),
+        event_id: raw.event_id.clone(),
+        raw_event_type: raw.event_type.clone(),
+        canonical_event_type: canon_type,
+        event_created: raw.occurred_at_s,
+        subscription_id: eff_sub,
+        charge_id: eff_charge,
+        customer_ref: raw.customer_ref.trim(),
+        plan_code: raw.plan_code.trim(),
+        amount_cents: raw.amount_centavos,
+        currency: "BRL",
+        payment_method: method,
+        canonical_state: canon_state,
+        grants_access: grants,
+        payload_hash: payload_hash,
+    })
+}
+
+pub fn normalized_to_webhook_event(ev: NormalizedPaymentEvent) -> WebhookEvent {
+    WebhookEvent {
+        project_id: ev.project_id.clone(),
+        event_id: ev.event_id.clone(),
+        event_type: ev.canonical_event_type.clone(),
+        event_created: ev.event_created,
+        subscription_id: ev.subscription_id.clone(),
+        charge_id: ev.charge_id.clone(),
+        customer_ref: ev.customer_ref.clone(),
+        plan_code: ev.plan_code.clone(),
+        payload_hash: ev.payload_hash.clone(),
+    }
+}
+
+priv fn require_lastlink_founder_approval(cfg: LastlinkConfig) -> Result<(str, str), str> {
+    let mode = assert_lastlink_mode_allowed(cfg)?
+    if mode != "live" && !getzeny.mcp_kit.verify_founder_approval(cfg.founder_approval_token, cfg.expected_founder_approval_token) {
+        return .Err("FOUNDER_APPROVAL_REQUIRED: Lastlink refunds and payouts require a founder_approval_token matching expected_founder_approval_token")
+    }
+    let approval_hash = sha256_hex_str(cfg.founder_approval_token.trim())
+    .Ok((mode, approval_hash))
+}
+
+pub fn build_lastlink_refund_manifest(
+    cfg: LastlinkConfig,
+    req: LastlinkRefundRequest,
+) -> Result<LastlinkGatedAction, str> {
+    let (mode, approval_hash) = require_lastlink_founder_approval(cfg)?
+    if !is_valid_project_id(req.project_id) {
+        return .Err("INVALID_PROJECT_ID: project_id is invalid")
+    }
+    if !is_safe_key(req.refund_id, 128u64) || !is_safe_key(req.order_id, 128u64) {
+        return .Err("EMPTY_REQUIRED_FIELD: refund_id and order_id are required")
+    }
+    if !is_safe_money_cents(req.gross_centavos) || !is_safe_money_cents(req.refund_centavos) {
+        return .Err("INVALID_AMOUNT: gross_centavos and refund_centavos must be > 0 within safe bounds")
+    }
+    if req.refund_centavos > req.gross_centavos {
+        return .Err("REFUND_EXCEEDS_GROSS: refund_centavos cannot exceed gross_centavos")
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("provider", "lastlink")
+    w.field_str("mode", mode)
+    w.field_str("action", "refund")
+    w.field_str("project_id", req.project_id)
+    w.field_str("refund_id", req.refund_id)
+    w.field_str("order_id", req.order_id)
+    w.field_i64("gross_centavos", req.gross_centavos)
+    w.field_i64("refund_centavos", req.refund_centavos)
+    w.field_str("currency", "BRL")
+    w.field_str("reason", req.reason)
+    w.field_str("approval_hash", approval_hash)
+    w.field_bool("live_network_blocked", true)
+    w.end_object()
+    .Ok(LastlinkGatedAction {
+        ok: true,
+        mode: mode,
+        provider: "lastlink",
+        action_kind: "refund",
+        project_id: req.project_id.clone(),
+        action_id: req.refund_id.clone(),
+        amount_centavos: req.refund_centavos,
+        currency: "BRL",
+        approval_hash: approval_hash,
+        live_network_blocked: true,
+        payload_json: w.finish(),
+    })
+}
+
+pub fn build_lastlink_payout_manifest(
+    cfg: LastlinkConfig,
+    req: LastlinkPayoutRequest,
+) -> Result<LastlinkGatedAction, str> {
+    let (mode, approval_hash) = require_lastlink_founder_approval(cfg)?
+    if !is_valid_project_id(req.project_id) {
+        return .Err("INVALID_PROJECT_ID: project_id is invalid")
+    }
+    if !is_safe_key(req.payout_id, 128u64) || !is_safe_key(req.recipient_ref, 128u64) || !is_safe_key(req.pix_key, 128u64) {
+        return .Err("EMPTY_REQUIRED_FIELD: payout_id, recipient_ref, and pix_key are required")
+    }
+    if !is_safe_money_cents(req.amount_centavos) {
+        return .Err("INVALID_AMOUNT: payout amount_centavos must be > 0 within safe bounds")
+    }
+    let pix_hash = sha256_hex_str(req.pix_key.trim())
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("provider", "lastlink")
+    w.field_str("mode", mode)
+    w.field_str("action", "payout_pix")
+    w.field_str("project_id", req.project_id)
+    w.field_str("payout_id", req.payout_id)
+    w.field_str("recipient_ref", req.recipient_ref)
+    w.field_str("pix_key_hash", pix_hash)
+    w.field_i64("amount_centavos", req.amount_centavos)
+    w.field_str("currency", "BRL")
+    w.field_str("approval_hash", approval_hash)
+    w.field_bool("live_network_blocked", true)
+    w.end_object()
+    .Ok(LastlinkGatedAction {
+        ok: true,
+        mode: mode,
+        provider: "lastlink",
+        action_kind: "payout_pix",
+        project_id: req.project_id.clone(),
+        action_id: req.payout_id.clone(),
+        amount_centavos: req.amount_centavos,
+        currency: "BRL",
+        approval_hash: approval_hash,
+        live_network_blocked: true,
+        payload_json: w.finish(),
+    })
+}

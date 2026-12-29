@@ -1,0 +1,142 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Webhook Signature Parity & Edge-Case Tests (bloodflows.core + Spine guards)
+// ---------------------------------------------------------------------------
+
+test "parity: verify_stripe_sig_header rotation, >8 v1, tolerance, millis, 64KiB, uppercase, short secret, exact reasons" {
+    let secret = "whsec_parity_test_secret_99"
+    let payload = "{\"id\":\"evt_parity\",\"type\":\"invoice.paid\"}"
+    let now: i64 = 1_750_000_000i64
+    let good_mac = hmac_sha256_hex(secret, "${now}.${payload}")
+    let dummy = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    // 1. Key rotation: 2nd and 3rd v1= values match; 8th accepted; 9th refused
+    let r2 = verify_stripe_sig_header(payload, "t=${now},v1=${dummy},v1=${good_mac}", secret, now + 5i64, DEFAULT_WEBHOOK_TOLERANCE_SECS)
+    assert r2.ok && r2.timestamp == now && r2.reason == "verified"
+
+    let r3 = verify_stripe_sig_header(payload, "t=${now},v1=${dummy},v1=${dummy},v1=${good_mac}", secret, now + 5i64, DEFAULT_WEBHOOK_TOLERANCE_SECS)
+    assert r3.ok && r3.timestamp == now && r3.reason == "verified"
+
+    let r8 = verify_stripe_sig_header(
+        payload,
+        "t=${now},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${good_mac}",
+        secret,
+        now + 5i64,
+        DEFAULT_WEBHOOK_TOLERANCE_SECS,
+    )
+    assert r8.ok && r8.timestamp == now && r8.reason == "verified"
+
+    let r9 = verify_stripe_sig_header(
+        payload,
+        "t=${now},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${good_mac}",
+        secret,
+        now + 5i64,
+        DEFAULT_WEBHOOK_TOLERANCE_SECS,
+    )
+    assert !r9.ok && r9.timestamp == now && r9.reason == "signature_mismatch"
+
+    // 2. Replay outside tolerance (past and future)
+    let r_past = verify_stripe_sig_header(payload, "t=${now},v1=${good_mac}", secret, now + 301i64, 300i64)
+    assert !r_past.ok && r_past.timestamp == now && r_past.reason == "timestamp_out_of_tolerance"
+    let r_fut = verify_stripe_sig_header(payload, "t=${now},v1=${good_mac}", secret, now - 301i64, 300i64)
+    assert !r_fut.ok && r_fut.timestamp == now && r_fut.reason == "timestamp_out_of_tolerance"
+
+    // 3. Millisecond timestamp (t >= 1e11) and zero timestamp (t == 0) refused
+    let ms_ts = 100_000_000_000i64
+    let ms_hdr = sign_stripe_sig_header(payload, secret, ms_ts)
+    let r_ms_same = verify_stripe_sig_header(payload, ms_hdr, secret, ms_ts, 300i64)
+    assert !r_ms_same.ok && r_ms_same.timestamp == ms_ts && r_ms_same.reason == "invalid_timestamp"
+    let r_ms_sec = verify_stripe_sig_header(payload, ms_hdr, secret, now, 300i64)
+    assert !r_ms_sec.ok && r_ms_sec.timestamp == ms_ts && r_ms_sec.reason == "invalid_timestamp"
+    let zero_hdr = sign_stripe_sig_header(payload, secret, 0i64)
+    let r_zero = verify_stripe_sig_header(payload, zero_hdr, secret, 100i64, 300i64)
+    assert !r_zero.ok && r_zero.timestamp == 0i64 && r_zero.reason == "invalid_timestamp"
+
+    // 4. Payload exact 64 KiB accepted; 64 KiB + 1 byte refused
+    let exact_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let i: u64 = 0u64
+    while i < 65_536u64 { exact_buf.push_byte('x'); i += 1u64 }
+    let exact_body = std.text.from_utf8_lossy(exact_buf.view_of())
+    let exact_hdr = sign_stripe_sig_header(exact_body, secret, now)
+    let r_exact = verify_stripe_sig_header(exact_body, exact_hdr, secret, now, 300i64)
+    assert r_exact.ok && r_exact.timestamp == now && r_exact.reason == "verified"
+
+    let over_body = "${exact_body}y"
+    let over_hdr = sign_stripe_sig_header(over_body, secret, now)
+    let r_over = verify_stripe_sig_header(over_body, over_hdr, secret, now, 300i64)
+    assert !r_over.ok && r_over.reason == "payload_too_large"
+
+    // 5. Uppercase hex refused
+    let r_upper = verify_stripe_sig_header(payload, "t=${now},v1=${good_mac.upper()}", secret, now, 300i64)
+    assert !r_upper.ok && r_upper.timestamp == now && r_upper.reason == "signature_mismatch"
+
+    // 6. Short secret (< 8 bytes) refused
+    let short_sec = "short5"
+    let short_hdr = sign_stripe_sig_header(payload, short_sec, now)
+    let r_short = verify_stripe_sig_header(payload, short_hdr, short_sec, now, 300i64)
+    assert !r_short.ok && r_short.reason == "secret_too_short"
+
+    // 7. Exact reason mapping for remaining error states
+    assert verify_stripe_sig_header(payload, "", secret, now, 300i64).reason == "missing_secret_or_header"
+    assert verify_stripe_sig_header(payload, "v1=${good_mac}", secret, now, 300i64).reason == "missing_timestamp"
+    assert verify_stripe_sig_header(payload, "t=notanumber,v1=${good_mac}", secret, now, 300i64).reason == "invalid_timestamp"
+    let r_no_v1 = verify_stripe_sig_header(payload, "t=${now}", secret, now, 300i64)
+    assert !r_no_v1.ok && r_no_v1.timestamp == now && r_no_v1.reason == "missing_v1_signature"
+    assert verify_stripe_sig_header(payload, "t=${now},v1=${good_mac}", secret, 0i64, 300i64).reason == "invalid_clock_or_tolerance"
+    assert verify_stripe_sig_header(payload, "t=${now},v1=${good_mac}", secret, now, -1i64).reason == "invalid_clock_or_tolerance"
+
+    let big_hdr_buf = std.bytes.Bytes.with_capacity(4_200u64)
+    let j: u64 = 0u64
+    while j < 4_200u64 { big_hdr_buf.push_byte('a'); j += 1u64 }
+    let big_hdr = std.text.from_utf8_lossy(big_hdr_buf.view_of())
+    assert verify_stripe_sig_header(payload, big_hdr, secret, now, 300i64).reason == "header_too_large"
+}
+
+test "parity: verify_lastlink_webhook sha256=, bare hex, uppercase refusal, short secret, 64KiB, mismatch" {
+    let secret = "ll_whsec_parity_secret_99"
+    let payload = "{\"event\":\"Purchase_Order_Confirmed\",\"amount_centavos\":9990}"
+    let cfg = LastlinkConfig { test_mode: true, webhook_secret: secret.clone(), founder_approval_token: "" }
+    let raw_hex = hmac_sha256_hex(secret, payload)
+
+    // sha256= lowercase, padded sha256=, uppercase SHA256= prefix, and bare lowercase hex all verify
+    let r_std = verify_lastlink_webhook(payload, "sha256=${raw_hex}", cfg)
+    assert r_std.ok && r_std.reason == "verified_hmac"
+    let r_pad = verify_lastlink_webhook(payload, "  sha256=${raw_hex}  ", cfg)
+    assert r_pad.ok && r_pad.reason == "verified_hmac"
+    let r_ci = verify_lastlink_webhook(payload, "SHA256=${raw_hex}", cfg)
+    assert r_ci.ok && r_ci.reason == "verified_hmac"
+    let r_bare = verify_lastlink_webhook(payload, raw_hex, cfg)
+    assert r_bare.ok && r_bare.reason == "verified_hmac"
+
+    // Uppercase hex refused (both prefixed and bare)
+    let r_up_pref = verify_lastlink_webhook(payload, "sha256=${raw_hex.upper()}", cfg)
+    assert !r_up_pref.ok && r_up_pref.reason == "malformed_hmac_signature"
+    let r_up_bare = verify_lastlink_webhook(payload, raw_hex.upper(), cfg)
+    assert !r_up_bare.ok && r_up_bare.reason == "signature_mismatch"
+
+    // Malformed sha256= vs valid-hex mismatch
+    let r_mal = verify_lastlink_webhook(payload, "sha256=deadbeef", cfg)
+    assert !r_mal.ok && r_mal.reason == "malformed_hmac_signature"
+    let r_mis = verify_lastlink_webhook(payload, "sha256=0000000000000000000000000000000000000000000000000000000000000000", cfg)
+    assert !r_mis.ok && r_mis.reason == "signature_mismatch"
+
+    // Direct token fallback still works
+    let r_tok = verify_lastlink_webhook(payload, secret, cfg)
+    assert r_tok.ok && r_tok.reason == "verified_token"
+
+    // Short secret (< 8 bytes) refused
+    let short_cfg = LastlinkConfig { test_mode: true, webhook_secret: "short5", founder_approval_token: "" }
+    let short_sig = sign_lastlink_webhook(payload, "short5")
+    let r_short = verify_lastlink_webhook(payload, short_sig, short_cfg)
+    assert !r_short.ok && r_short.reason == "secret_too_short"
+
+    // Oversized payload (> 64 KiB) refused
+    let over_buf = std.bytes.Bytes.with_capacity(65_537u64)
+    let i: u64 = 0u64
+    while i < 65_537u64 { over_buf.push_byte('z'); i += 1u64 }
+    let over_body = std.text.from_utf8_lossy(over_buf.view_of())
+    let over_sig = sign_lastlink_webhook(over_body, secret)
+    let r_over = verify_lastlink_webhook(over_body, over_sig, cfg)
+    assert !r_over.ok && r_over.reason == "payload_too_large"
+}

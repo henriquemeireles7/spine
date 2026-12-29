@@ -1,0 +1,473 @@
+namespace getzeny.otel
+
+test "otel package name" {
+    assert package_name() == "getzeny.otel"
+}
+
+test "redact_sensitive strips API keys, bearer tokens, emails, and cards" {
+    let p_sk = "sk_"
+    let p_gh = "ghp_"
+    let p_b = "Bearer "
+    let sample = "key=${p_sk}test_alpha12345678 tok=${p_gh}demo9876543210 auth=${p_b}eyJabc.def.ghi"
+    let out = redact_sensitive(sample)
+    assert !out.contains("alpha12345678")
+    assert !out.contains("demo9876543210")
+    assert !out.contains("eyJabc")
+    assert out.contains("key=[REDACTED]")
+    assert out.contains("tok=[REDACTED]")
+    assert out.contains("auth=Bearer [REDACTED]")
+
+    let pii = "Contact alice.smith+ops@example.org about card 4111-2222-3333-4444 or 5500 1111 2222 3333."
+    let pii_out = redact_sensitive(pii)
+    assert !pii_out.contains("alice.smith")
+    assert !pii_out.contains("example.org")
+    assert !pii_out.contains("4111")
+    assert !pii_out.contains("5500")
+    assert pii_out.contains("[REDACTED_EMAIL]")
+    assert pii_out.contains("[REDACTED_CARD]")
+}
+
+test "redact_sensitive preserves clean text, timestamps, and short numbers" {
+    let clean = "project=scaly latency=42ms order_id=1234567890 start_ms=1700000000000"
+    assert redact_sensitive(clean) == clean
+
+    let p_wh = "whsec_"
+    let p_rk = "rk_"
+    let p_b = "Bearer   "
+    let extra = "w=${p_wh}demo123456 r=${p_rk}live_abcdef12 a=${p_b}tok_xyz99 card=4242424242424242"
+    let out = redact_sensitive(extra)
+    assert out.contains("w=[REDACTED]")
+    assert out.contains("r=[REDACTED]")
+    assert out.contains("a=Bearer   [REDACTED]")
+    assert out.contains("card=[REDACTED_CARD]")
+    assert !out.contains("demo123456")
+    assert !out.contains("4242")
+}
+
+test "emitted OTel JSONL parses with std.json.Cursor" {
+    let s = format_span_jsonl(OtelSpan {
+        trace_id: "tr_parse",
+        span_id: "sp_parse",
+        project_id: "eddy",
+        name: "export",
+        start_ms: 1700000000000u64,
+        duration_ms: 95u64,
+        status: "ok",
+        attrs: "codec=h264",
+    })
+    let c = std.json.Cursor.new(std.bytes.of_str(s).view_of())
+    assert c.field("start_ms")?.as_u64()? == 1700000000000u64
+    assert c.field("duration_ms")?.as_u64()? == 95u64
+}
+
+test "format_span_jsonl redacts secrets and produces single-line JSON" {
+    let p_sk = "sk_"
+    let span = OtelSpan {
+        trace_id: "tr_001",
+        span_id: "sp_002",
+        project_id: "eddy",
+        name: "render \"timeline\"\nstep",
+        start_ms: 1700000000000u64,
+        duration_ms: 48u64,
+        status: "ok",
+        attrs: "email=dev@getzeny.io key=${p_sk}live_secret998877",
+    }
+    let line = format_span_jsonl(span)
+    assert line.contains("\"schema\":\"freewill.otel.v1\"")
+    assert line.contains("\"kind\":\"span\"")
+    assert line.contains("\"duration_ms\":48")
+    assert line.contains("\\\"timeline\\\"\\nstep")
+    assert line.contains("[REDACTED_EMAIL]")
+    assert line.contains("[REDACTED]")
+    assert !line.contains("secret998877")
+    assert !line.contains("dev@getzeny.io")
+    assert !line.contains("\n")
+}
+
+test "format_metric_jsonl handles finite and non-finite values" {
+    let m1 = OtelMetric {
+        project_id: "scaly",
+        name: "roas.ratio",
+        value: 3.5,
+        unit: "ratio",
+        timestamp_ms: 1700000001000u64,
+        tags: "env=prod",
+    }
+    let j1 = format_metric_jsonl(m1)
+    assert j1.contains("\"kind\":\"metric\"")
+    assert j1.contains("\"value\":3.5")
+
+    let m_nan = OtelMetric {
+        project_id: "scaly",
+        name: "bad.val",
+        value: std.f64.NAN,
+        unit: "count",
+        timestamp_ms: 1700000002000u64,
+        tags: "",
+    }
+    let j_nan = format_metric_jsonl(m_nan)
+    assert j_nan.contains("\"value\":0")
+    assert !j_nan.contains("NaN")
+}
+
+test "format_error_jsonl redacts stack and message" {
+    let p_gh = "ghp_"
+    let err = OtelError {
+        trace_id: "tr_err",
+        project_id: "yaptocash",
+        kind: "HttpTimeout",
+        message: "Failed with token ${p_gh}abc1234567890",
+        stack: "at fetch (client.blood:42)\nfor user@domain.com",
+        timestamp_ms: 1700000003000u64,
+    }
+    let line = format_error_jsonl(err)
+    assert line.contains("\"kind\":\"error\"")
+    assert line.contains("[REDACTED]")
+    assert line.contains("[REDACTED_EMAIL]")
+    assert !line.contains("abc1234567890")
+    assert !line.contains("user@domain.com")
+    assert !line.contains("\n")
+}
+
+test "format_span_jsonl and format_error_jsonl redact JWTs and KV secrets" {
+    let p_jwt = "eyJ"
+    let jwt = "${p_jwt}hbGciOiJIUzI1NiJ9.${p_jwt}zdWIiOiJ1c2VyXzEifQ.sig_otel_999"
+    let span = OtelSpan {
+        trace_id: "tr_jwt",
+        span_id: "sp_jwt",
+        project_id: "eddy",
+        name: "auth.check",
+        start_ms: 1700000000000u64,
+        duration_ms: 12u64,
+        status: "ok",
+        attrs: "jwt=${jwt} db_password=otel_db_pw {\"api_key\":\"otel_json_key\"} Authorization: CustomScheme otel_auth_sec",
+    }
+    let span_line = format_span_jsonl(span)
+    assert !span_line.contains("sig_otel_999")
+    assert !span_line.contains("otel_db_pw")
+    assert !span_line.contains("otel_json_key")
+    assert !span_line.contains("otel_auth_sec")
+    assert span_line.contains("[REDACTED]")
+
+    let err = OtelError {
+        trace_id: "tr_err_kv",
+        project_id: "eddy",
+        kind: "AuthFail",
+        message: "password=err_pw_123 jwt=${jwt}",
+        stack: "cookie=err_sid_456 x-api-key: err_xak_789",
+        timestamp_ms: 1700000004000u64,
+    }
+    let err_line = format_error_jsonl(err)
+    assert !err_line.contains("err_pw_123")
+    assert !err_line.contains("sig_otel_999")
+    assert !err_line.contains("err_sid_456")
+    assert !err_line.contains("err_xak_789")
+    assert err_line.contains("[REDACTED]")
+}
+
+test "emit_jsonl_file appends redacted JSONL lines safely" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gz-otel-")?
+        defer {
+            let _ = try std.r#test.TempDir.close(move dir)
+        }
+        let log_path = dir.join("telemetry.jsonl")?
+        let p_sk = "sk_"
+        let s1 = format_span_jsonl(OtelSpan {
+            trace_id: "t1",
+            span_id: "s1",
+            project_id: "stucky",
+            name: "sync",
+            start_ms: 1700000000123u64,
+            duration_ms: 12u64,
+            status: "ok",
+            attrs: "ok",
+        })
+        emit_jsonl_file(log_path, s1)?
+        emit_jsonl_file(log_path, "{\"raw\":\"${p_sk}test_leak99999\"}")?
+        let content = std.sys.Fs.read_text(log_path)?
+        let lines = content.lines()
+        assert lines.len() == 2u64
+        assert lines[0u64].contains("\"project_id\":\"stucky\"")
+        assert lines[0u64].contains("\"start_ms\":1700000000123")
+        assert lines[1u64].contains("[REDACTED]")
+        assert !content.contains("leak99999")
+
+        let empty_err = try emit_jsonl_file("", "{}")
+        assert empty_err.is_err()
+
+        let trav_err = try emit_jsonl_file("${dir.path()}/../escape.jsonl", "{}")
+        assert trav_err.is_err()
+
+        // PEM private keys are redacted via clot.lib.redact
+        let pem_head = "-----BEGIN RSA"
+        let pem = "${pem_head} PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----"
+        let red_pem = redact_sensitive(pem)
+        assert !red_pem.contains("MIIEowIBAAKCAQEAtest")
+        assert red_pem.contains("[REDACTED")
+    }
+}
+
+test "attack: redact_sensitive strips bloodspine gza_ API keys and sh1. share tokens" {
+    let p_gza = "gza_"
+    let p_sh = "sh1."
+    let api_key = "${p_gza}1a2b3c4d_0123456789abcdef0123456789abcdef0123456789abcdef"
+    let share_tok = "${p_sh}eddy.sh_abc123.1800000000.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let line = "auth failed key=${api_key} share=${share_tok} ok"
+    let out = redact_sensitive(line)
+    assert !out.contains("1a2b3c4d")
+    assert !out.contains("sh_abc123")
+    assert out.contains("key=[REDACTED]")
+    assert out.contains("share=[REDACTED]")
+
+    // Grouped card starting with 1 is still redacted while 13-digit epoch ms is preserved
+    let card_and_ts = "ts=1700000000000 grouped=1234-5678-9012-3456"
+    let card_out = redact_sensitive(card_and_ts)
+    assert card_out.contains("ts=1700000000000")
+    assert card_out.contains("grouped=[REDACTED_CARD]")
+    assert !card_out.contains("1234-5678")
+
+    // Mixed token + PEM block in one string redacts both
+    let p_sk = "sk_"
+    let pem_head = "-----BEGIN RSA"
+    let mixed_pem = "k=${p_sk}test_mixed12345 ${pem_head} PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----"
+    let mixed_out = redact_sensitive(mixed_pem)
+    assert !mixed_out.contains("mixed12345")
+    assert !mixed_out.contains("MIIEowIBAAKCAQEAtest")
+    assert mixed_out.contains("[REDACTED]")
+}
+
+test "redact_sensitive try_match_card early exit preserves exact boundary, overlap, and long-run parity" {
+    // Normal cards (Luhn valid and invalid) and exact 12/13/16/19/20 digit boundaries.
+    assert redact_sensitive("v=4111-2222-3333-4444") == "v=[REDACTED_CARD]"
+    assert redact_sensitive("inv=4111-1111-1111-1112") == "inv=[REDACTED_CARD]"
+    assert redact_sensitive("sp=5500 1111 2222 3333") == "sp=[REDACTED_CARD]"
+    assert redact_sensitive("d12=411122223333") == "d12=411122223333"
+    assert redact_sensitive("d13=4111222233334") == "d13=[REDACTED_CARD]"
+    assert redact_sensitive("ts13=1700000000000") == "ts13=1700000000000"
+    assert redact_sensitive("d16=4111222233334444") == "d16=[REDACTED_CARD]"
+    assert redact_sensitive("d19=4111222233334444555") == "d19=[REDACTED_CARD]"
+    assert redact_sensitive("d20=41112222333344445556") == "d20=41112222333344445556"
+    assert redact_sensitive("g19=1234-5678-9012-3456-789") == "g19=[REDACTED_CARD]"
+    assert redact_sensitive("a4111-2222-3333-4444") == "a4111-2222-3333-4444"
+    assert redact_sensitive("4111-2222-3333-4444z") == "4111-2222-3333-4444z"
+
+    // Overlapping 20-digit grouped run: rejected at start (>19 digits), then 16-digit tail matches.
+    assert redact_sensitive("overlap=1234-5678-9012-3456-7890") == "overlap=1234-[REDACTED_CARD]"
+
+    // 10k-digit space-separated and dash-separated runs complete linearly with exact tail parity.
+    let buf_sp = std.bytes.Bytes.with_capacity(20_050u64)
+    let buf_ds = std.bytes.Bytes.with_capacity(20_050u64)
+    let i: u64 = 0u64
+    while i < 10_000u64 {
+        let d = 48u8 + (i % 10u64).to_u8()
+        buf_sp.push_byte(d)
+        buf_ds.push_byte(d)
+        if i + 1u64 < 10_000u64 {
+            buf_sp.push_byte(32u8)
+            buf_ds.push_byte(45u8)
+        }
+        i += 1u64
+    }
+    let run_sp = try { std.bytes.Bytes.into_str(move buf_sp)? } catch { _ => "" }
+    let run_ds = try { std.bytes.Bytes.into_str(move buf_ds)? } catch { _ => "" }
+    let out_sp = redact_sensitive(run_sp)
+    let out_ds = redact_sensitive(run_ds)
+    // 10000 digits + 9999 seps = 19999 bytes; last 19 digits (37 bytes) become "[REDACTED_CARD]" (15 bytes).
+    assert out_sp.len() == 19_977u64
+    assert out_ds.len() == 19_977u64
+    assert out_sp.ends_with("[REDACTED_CARD]")
+    assert out_ds.ends_with("[REDACTED_CARD]")
+    assert out_sp.starts_with("0 1 2 3 4 5 6 7 8 9 ")
+    assert out_ds.starts_with("0-1-2-3-4-5-6-7-8-9-")
+    // Trailing card after a non-digit separator following a 10k-digit run is also redacted.
+    let out_tail = redact_sensitive("${run_sp}, card=4111-2222-3333-4444")
+    assert out_tail.ends_with(", card=[REDACTED_CARD]")
+}
+
+test "emit_jsonl_batch_file writes redacted batches and rotates cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gz-otel-batch-")?
+        defer {
+            let _ = try std.r#test.TempDir.close(move dir)
+        }
+        let log_path = dir.join("batch.jsonl")?
+        let p_sk = "sk_"
+        let p_gh = "ghp_"
+        let p_b = "Bearer "
+        let batch: Vec<str> = [
+            format_span_jsonl(OtelSpan {
+                trace_id: "t_b1",
+                span_id: "s_b1",
+                project_id: "eddy",
+                name: "batch.clean",
+                start_ms: 1700000000100u64,
+                duration_ms: 9u64,
+                status: "ok",
+                attrs: "route=/api/jobs status=200",
+            }),
+            "{\"raw\":\"${p_sk}live_batchsecret111\",\"auth\":\"${p_b}tok_batch999\"}",
+            "{\"gh\":\"${p_gh}batchtoken222\",\"email\":\"founder@example.org\"}",
+        ]
+        let n = emit_jsonl_batch_file(log_path, batch)?
+        assert n == 3u64
+        let content = std.sys.Fs.read_text(log_path)?
+        let lines = content.lines()
+        assert lines.len() == 3u64
+        assert lines[0u64].contains("\"name\":\"batch.clean\"")
+        assert lines[1u64].contains("[REDACTED]")
+        assert lines[2u64].contains("[REDACTED_EMAIL]")
+        assert !content.contains("batchsecret111")
+        assert !content.contains("tok_batch999")
+        assert !content.contains("batchtoken222")
+        assert !content.contains("founder@example.org")
+
+        // All-clean batch takes zero-clone fast path and persists identically
+        let clean_path = dir.join("clean_batch.jsonl")?
+        let clean_lines: Vec<str> = [
+            "{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"duration_ms\":5}",
+            "{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"duration_ms\":7}",
+        ]
+        assert emit_jsonl_batch_file(clean_path, clean_lines)? == 2u64
+        assert std.sys.Fs.read_text(clean_path)?.lines().len() == 2u64
+
+        // Empty batch validates path (fails closed on invalid/traversal) and writes 0
+        assert emit_jsonl_batch_file(clean_path, [])? == 0u64
+        assert (try emit_jsonl_batch_file("", [])).is_err()
+        assert (try emit_jsonl_batch_file("${dir.path()}/../escape.jsonl", [])).is_err()
+
+        // Rotation threshold test: 20 lines with 256-byte limit rotates into .1 and .2
+        let rot_path = dir.join("rot.jsonl")?
+        let rot_lines: Vec<str> = []
+        let idx = 0u64
+        while idx < 20u64 {
+            rot_lines.push("{\"seq\":${idx},\"tok\":\"${p_sk}live_rotsecret${idx}9999\",\"pad\":\"0123456789abcdef0123456789abcdef\"}")
+            idx += 1u64
+        }
+        assert emit_jsonl_batch_file_rotating(rot_path, rot_lines, 256u64, 3u64)? == 20u64
+        assert std.sys.Fs.exists(rot_path)?
+        assert std.sys.Fs.exists("${rot_path}.1")?
+        let active_txt = std.sys.Fs.read_text(rot_path)?
+        let rot1_txt = std.sys.Fs.read_text("${rot_path}.1")?
+        assert !active_txt.contains("rotsecret")
+        assert !rot1_txt.contains("rotsecret")
+        assert active_txt.contains("[REDACTED]")
+        assert rot1_txt.contains("[REDACTED]")
+    }
+}
+
+pub fn bench_redact_sensitive(mut b: std.perf.Bencher) -> u64 {
+    let p_sk = "sk_"
+    let p_b = "Bearer "
+    let clean = "project=scaly route=/api/campaigns/metrics status=200 latency_ms=14 region=us-west-2"
+    let mixed = "user=alice@example.org auth=${p_b}tok_99887766 key=${p_sk}test_abcdef123456 card=4111-2222-3333-4444 ok"
+    let acc: u64 = 0u64
+    while b.step() {
+        let r1 = redact_sensitive(clean)
+        let r2 = redact_sensitive(mixed)
+        acc = acc.wrapping_add(r1.len()).wrapping_add(r2.len())
+    }
+    acc
+}
+
+test "attribution query parsing extracts all UTM click IDs and strips XSS/control chars" {
+    let q = "https://eddy.getzeny.app/start?utm_source=meta&UTM_MEDIUM=paid_social&utm_campaign=q4+launch&utm_content=hook%20v2&utm_term=video+editor&fbclid=IwAR123abc&gclid=CjwK999&ref=REF-ABCD#pricing"
+    let a = parse_attribution_query(q)
+    assert a.utm_source == "meta"
+    assert a.utm_medium == "paid_social"
+    assert a.utm_campaign == "q4 launch"
+    assert a.utm_content == "hook v2"
+    assert a.utm_term == "video editor"
+    assert a.fbclid == "IwAR123abc"
+    assert a.gclid == "CjwK999"
+    assert a.ref == "REF-ABCD"
+    assert !attribution_is_empty(a)
+
+    // XSS, CRLF header injection, semicolons, and overlong strings are neutralized.
+    let long_val = std.text.repeat("x", 300u64)
+    let hostile = "utm_source=%3Cscript%3Ealert(1)%3C/script%3E&utm_campaign=ok%0D%0ASet-Cookie:evil=1;x&ref=${long_val}"
+    let safe = parse_attribution_query(hostile)
+    assert !safe.utm_source.contains("<")
+    assert !safe.utm_source.contains(">")
+    assert !safe.utm_campaign.contains("\r")
+    assert !safe.utm_campaign.contains("\n")
+    assert !safe.utm_campaign.contains(";")
+    assert safe.ref.len() == ATTR_MAX_VALUE_LEN
+
+    // Multi-byte UTF-8 truncation at ATTR_MAX_VALUE_LEN backs off cleanly to a char boundary (never drops to "").
+    let prefix_127 = std.text.repeat("a", 127u64)
+    let utf8_2b = parse_attribution_query("utm_campaign=${prefix_127}\u{00e9}tail")
+    assert utf8_2b.utm_campaign == prefix_127
+
+    let prefix_125 = std.text.repeat("b", 125u64)
+    let utf8_4b = parse_attribution_query("utm_term=${prefix_125}\u{1f680}more")
+    assert utf8_4b.utm_term == prefix_125
+
+    let pct_utf8 = parse_attribution_query("utm_content=${prefix_127}%C3%A9")
+    assert pct_utf8.utm_content == prefix_127
+
+    let ck_utf8 = build_attribution_set_cookie(Attribution { utm_campaign: "${prefix_127}\u{00e9}" }, 3600i64)
+    assert ck_utf8.contains("utm_campaign=${prefix_127};")
+}
+
+test "attribution Set-Cookie roundtrip merge and freewill JSON serialization" {
+    let orig = parse_attribution_query("utm_source=google&utm_medium=cpc&gclid=EAIaIQob&ref=REF-1122")
+    let set_ck = build_attribution_set_cookie(orig, 86400i64)
+    assert set_ck.starts_with("gz_attr=")
+    assert set_ck.contains("Path=/; Max-Age=86400; SameSite=Lax; HttpOnly; Secure")
+
+    let cookie_hdr = "gz_session=abc; ${set_ck}; theme=dark"
+    let parsed_ck = parse_attribution_cookie(cookie_hdr)
+    assert parsed_ck.utm_source == "google"
+    assert parsed_ck.utm_medium == "cpc"
+    assert parsed_ck.gclid == "EAIaIQob"
+    assert parsed_ck.ref == "REF-1122"
+
+    // Query overrides cookie while preserving untouched cookie fields.
+    let merged = parse_attribution("utm_campaign=retarget_v3", cookie_hdr)
+    assert merged.utm_source == "google"
+    assert merged.utm_campaign == "retarget_v3"
+    assert merged.gclid == "EAIaIQob"
+
+    // Empty attribution emits empty Set-Cookie.
+    assert build_attribution_set_cookie(empty_attribution(), 3600i64).is_empty()
+
+    // Manually crafted hostile Attribution cannot inject CRLF or extra Set-Cookie attributes.
+    let hostile_attr = Attribution { utm_source: "meta; Domain=evil.com\r\nSet-Cookie: pwn=1" }
+    let safe_ck = build_attribution_set_cookie(hostile_attr, 3600i64)
+    assert !safe_ck.contains("\r")
+    assert !safe_ck.contains("\n")
+    assert !safe_ck.contains("; Domain=")
+    assert !safe_ck.contains("pwn=1")
+
+    // Freewill JSON parses cleanly and redacts accidental PII/secrets.
+    let leaky = parse_attribution_query("utm_source=email&utm_content=user@example.org")
+    let json = to_freewill_attribution_json("eddy", leaky, 1700000009000u64)
+    assert !json.contains("user@example.org")
+    assert json.contains("[REDACTED_EMAIL]")
+    let cur = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    assert cur.field("schema")?.as_str()? == "freewill.otel.v1"
+    assert cur.field("kind")?.as_str()? == "attribution"
+    assert cur.field("project_id")?.as_str()? == "eddy"
+    assert cur.field("timestamp_ms")?.as_u64()? == 1700000009000u64
+}
+
+pub fn bench_parse_attribution_query(mut b: std.perf.Bencher) -> u64 {
+    let q = "https://eddy.getzeny.app/start?utm_source=meta&utm_medium=paid_social&utm_campaign=q4_launch_2026&utm_content=creator_hook_03&utm_term=fast+video+editor&fbclid=IwAR0987654321abcdef&ref=REF-9A8B#cta"
+    let acc: u64 = 0u64
+    while b.step() {
+        let a = parse_attribution_query(q)
+        let ck = build_attribution_set_cookie(a, 2_592_000i64)
+        acc = acc.wrapping_add(ck.len())
+    }
+    acc
+}
+
+test "redacting masked fields twice preserves marker and enclosing brackets" {
+    let line = "[token=sample cookie=sample password=sample]"
+    let masked = "[token=[REDACTED] cookie=[REDACTED] password=[REDACTED]]"
+    assert redact_sensitive(line) == masked
+    assert redact_sensitive(masked) == masked
+    assert redact_sensitive("Authorization: [REDACTED] status=ok") == "Authorization: [REDACTED] status=ok"
+    assert redact_sensitive("secret=[REDACTED]suffix") == "secret=[REDACTED]"
+}

@@ -1,0 +1,279 @@
+namespace getzeny.web_core
+
+@derive(std.Json, Eq, Show)
+pub struct SessionClaims {
+    pub subject: str
+    pub project_id: str
+    pub expires_epoch_s: i64
+}
+
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    clot.lib.authcrypto.ct_eq_bytes(ab, bb)
+}
+
+priv fn is_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_tenant_byte(b: u8) -> bool {
+    is_alnum_byte(b) || b == '-' || b == '_'
+}
+
+pub fn require_tenant(project_id: str) -> Result<str, str> {
+    let clean = project_id.trim()
+    if clean.is_empty() {
+        return .Err("Missing tenant project_id")
+    }
+    if clean.len() > 64u64 {
+        return .Err("Tenant project_id exceeds 64 characters")
+    }
+    if !is_alnum_byte(clean.byte(0u64)) {
+        return .Err("Tenant project_id must start with an ASCII letter or digit")
+    }
+    for i in 0u64..clean.len() {
+        if !is_tenant_byte(clean.byte(i)) {
+            return .Err("Tenant project_id contains illegal character")
+        }
+    }
+    .Ok(clean)
+}
+
+pub fn is_safe_path(path: str) -> bool {
+    bloodkit.http.is_safe_request_path(path) && !range_has_ctl(path, 0u64, path.len())
+}
+
+priv fn is_safe_token_field(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = is_alnum_byte(b) || b == '-' || b == '_' || b == ':' || b == '@'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn decode_hex32_span(s: str, start: u64, end: u64) -> Option<[u8; 32]> {
+    if end - start != 64u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let hi_b = s.byte(start + i * 2u64)
+        let lo_b = s.byte(start + i * 2u64 + 1u64)
+        if (hi_b >= 'A' && hi_b <= 'F') || (lo_b >= 'A' && lo_b <= 'F') { return .None }
+        let hi = match std.enc.hex_nibble(hi_b) { .Some(v) => v, .None => return .None }
+        let lo = match std.enc.hex_nibble(lo_b) { .Some(v) => v, .None => return .None }
+        out[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn parse_i64_range(s: str, start: u64, end: u64) -> Option<i64> {
+    if start >= end || (end - start) > 19u64 { return .None }
+    let neg = s.byte(start) == '-'
+    let i = if neg { start + 1u64 } else { start }
+    if i >= end { return .None }
+    let acc: i64 = 0i64
+    while i < end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_i64()
+        if acc > (9_223_372_036_854_775_807i64 - d) / 10i64 { return .None }
+        acc = acc * 10i64 + d
+        i += 1u64
+    }
+    .Some(if neg { 0i64 - acc } else { acc })
+}
+
+priv fn is_valid_tenant_range(s: str, start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 0u64 || len > 64u64 { return false }
+    if !is_alnum_byte(s.byte(start)) { return false }
+    let i = start
+    while i < end {
+        if !is_tenant_byte(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_token_range(s: str, start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 0u64 || len > 128u64 { return false }
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        let ok = is_alnum_byte(b) || b == '-' || b == '_' || b == ':' || b == '@'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_hex32_lower(mut out: std.bytes.Bytes, tag: [u8; 32]) {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = tag[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0Fu8).to_u64()))
+        i += 1u64
+    }
+}
+
+priv fn is_blank_ascii(s: str) -> bool {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if s.byte(i) > 32u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn trim_fast(s: str) -> str {
+    let n = s.len()
+    if n > 0u64 && s.byte(0u64) > 32u8 && s.byte(n - 1u64) > 32u8 {
+        return s.clone()
+    }
+    s.trim()
+}
+
+pub fn sign_session_token(
+    secret: str,
+    subject: str,
+    project_id: str,
+    expires_epoch_s: i64,
+) -> Result<str, str> {
+    if is_blank_ascii(secret) {
+        return .Err("Session signing secret must not be empty")
+    }
+    let tenant = match require_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let subj = trim_fast(subject)
+    if !is_safe_token_field(subj) {
+        return .Err("Invalid session subject")
+    }
+    if expires_epoch_s <= 0i64 {
+        return .Err("Session expiry must be positive")
+    }
+    let out = std.bytes.Bytes.with_capacity(tenant.len() + subj.len() + 92u64)
+    out.push_str("v1.")
+    out.push_str(tenant)
+    out.push_byte(46u8)
+    out.push_str(subj)
+    out.push_byte(46u8)
+    out.push_u64(expires_epoch_s.to_u64())
+    let sb: [u8] = secret
+    let tag = clot.lib.authcrypto.hmac_sha256_bytes(sb, out.view_of())
+    out.push_byte(46u8)
+    push_hex32_lower(mut out, tag)
+    let tok = try { std.bytes.Bytes.into_str(move out)? } catch { _ => return .Err("Failed to assemble session token") }
+    .Ok(tok)
+}
+
+pub fn verify_session_token(
+    secret: str,
+    token: str,
+    now_epoch_s: i64,
+) -> Option<SessionClaims> {
+    if is_blank_ascii(secret) { return .None }
+    let clean = trim_fast(token)
+    let n = clean.len()
+    if n < 72u64 || clean.byte(0u64) != 'v' || clean.byte(1u64) != '1' || clean.byte(2u64) != '.' {
+        return .None
+    }
+    let d2 = find_byte_in_range(clean, 3u64, n, '.')
+    if d2 >= n || !is_valid_tenant_range(clean, 3u64, d2) { return .None }
+    let d3 = find_byte_in_range(clean, d2 + 1u64, n, '.')
+    if d3 >= n || !is_safe_token_range(clean, d2 + 1u64, d3) { return .None }
+    let d4 = find_byte_in_range(clean, d3 + 1u64, n, '.')
+    if d4 >= n || find_byte_in_range(clean, d4 + 1u64, n, '.') < n { return .None }
+    let exp = match parse_i64_range(clean, d3 + 1u64, d4) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if exp <= now_epoch_s { return .None }
+    let tag = match decode_hex32_span(clean, d4 + 1u64, n) {
+        .Some(t) => t
+        .None => return .None
+    }
+    let sb: [u8] = secret
+    let pb: [u8] = clean[0u64..d4]
+    if !std.crypto.hmac_sha256_verify(sb, pb, tag) { return .None }
+    .Some(SessionClaims {
+        subject: clean[(d2 + 1u64)..d3].clone(),
+        project_id: clean[3u64..d2].clone(),
+        expires_epoch_s: exp,
+    })
+}
+
+priv fn is_cookie_safe(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == ';' || b == '=' || b == ',' {
+            return false
+        }
+    }
+    true
+}
+
+/// Bind a cookie to the configured callback, never to client-supplied forwarding headers.
+/// An absent URL means a local-only deployment. Only explicit loopback HTTP
+/// callbacks opt out of Secure when a URL is configured.
+pub fn secure_callback_cookie(callback_url: str) -> bool {
+    let url = callback_url.trim()
+    if url.is_empty() { return false }
+    let .Some(parsed) = clot.lib.netguard.parse_url(url) else { return true }
+    parsed.scheme != "http" || !(parsed.host == "127.0.0.1" || parsed.host == "localhost" || parsed.host == "::1")
+}
+
+priv fn scoped_cookie(name: str, token: str, path: str, age: i64, secure: bool, clear: bool) -> Result<str, str> {
+    let cname = name.trim()
+    let cval = token.trim()
+    if !is_cookie_safe(cname) { return .Err("Invalid cookie name") }
+    if !clear && !is_cookie_safe(cval) { return .Err("Invalid cookie value") }
+    if !path.starts_with("/") || path.len() > 256u64 { return .Err("Invalid cookie path") }
+    for i in 1u64..path.len() {
+        let b = path.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == ';' || b == ',' || b == '"' || b == '\\' {
+            return .Err("Invalid cookie path")
+        }
+    }
+    let sec_attr = if secure { "; Secure" } else { "" }
+    let attributes = if path == "/" { "HttpOnly; SameSite=Lax; Path=/" } else { "Path=$path; HttpOnly; SameSite=Lax" }
+    .Ok("${cname}=${cval}; $attributes; Max-Age=${age}${sec_attr}")
+}
+
+pub fn build_session_cookie_scoped(name: str, token: str, path: str, max_age_s: i64, secure: bool) -> Result<str, str> {
+    let age = if max_age_s < 0i64 { 0i64 } else { max_age_s }
+    scoped_cookie(name, token, path, age, secure, false)
+}
+
+pub fn build_session_cookie(name: str, token: str, max_age_s: i64, secure: bool) -> Result<str, str> {
+    build_session_cookie_scoped(name, token, "/", max_age_s, secure)
+}
+
+pub fn clear_cookie(name: str, path: str, secure: bool) -> Result<str, str> {
+    scoped_cookie(name, "", path, 0i64, secure, true)
+}
+
+pub fn extract_cookie(cookie_header: str, name: str) -> Option<str> {
+    let target = name.trim()
+    if cookie_header.is_empty() || target.is_empty() { return .None }
+    for pair in cookie_header.split(";") {
+        let trimmed = pair.trim()
+        if trimmed.is_empty() { continue }
+        let eq_opt: Option<u64> = try { .Some(trimmed.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_opt is .Some(eq) {
+            if trimmed[0u64..eq].trim() == target {
+                return .Some(trimmed[(eq + 1u64)..trimmed.len()].trim())
+            }
+        }
+    }
+    .None
+}

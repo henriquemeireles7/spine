@@ -1,0 +1,195 @@
+/// Secret redaction wrapper (`Redacted`) and zero-I/O log secret scrubber (`scrub_secrets`).
+namespace getzeny.guard
+
+/// Wraps a secret value; intentionally omits Show/Json derives and keeps inner secret private.
+pub struct Redacted {
+    raw_secret: str
+}
+
+pub fn Redacted.new(secret: str) -> Redacted {
+    Redacted { raw_secret: secret.clone() }
+}
+
+pub fn Redacted.to_log_str(_r: Redacted) -> str {
+    "[REDACTED]"
+}
+
+pub fn Redacted.to_json_safe(_r: Redacted) -> str {
+    "\"[REDACTED]\""
+}
+
+pub fn Redacted.is_empty(r: Redacted) -> bool {
+    r.raw_secret.is_empty()
+}
+
+pub fn Redacted.len(r: Redacted) -> u64 {
+    r.raw_secret.len()
+}
+
+/// Explicit escape hatch ONLY for wire authentication headers; never pass to logs or errors.
+pub fn Redacted.expose_for_auth(r: Redacted) -> str {
+    r.raw_secret.clone()
+}
+
+priv fn guard_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn guard_match_ci_at(s: str, pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > s.len() { return false }
+    for i in 0u64..nlen {
+        if guard_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn guard_match_exact_at(s: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > s.len() { return false }
+    for i in 0u64..nlen {
+        if s.byte(pos + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn guard_is_token_char(b: u8) -> bool {
+    guard_is_alnum(b) || b == '_' || b == '-' || b == '.' || b == '+' || b == '/' || b == '='
+}
+
+priv fn guard_is_kv_value_char(b: u8) -> bool {
+    b > 32u8 && b != ',' && b != ';' && b != '&' && b != '"' && b != '\'' && b != '}' && b != ')' && b != ']'
+}
+
+priv fn guard_scan_token_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && guard_is_token_char(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn guard_scan_kv_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && guard_is_kv_value_char(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn guard_try_scrub_prefix_token(s: str, pos: u64) -> Option<u64> {
+    let is_stripe = guard_match_exact_at(s, pos, "sk_live_") || guard_match_exact_at(s, pos, "sk_test_")
+    let is_ghp = guard_match_exact_at(s, pos, "ghp_")
+    if is_stripe || is_ghp {
+        let end = guard_scan_token_end(s, pos)
+        if end > pos + 4u64 { return .Some(end) }
+    }
+    if guard_match_exact_at(s, pos, "eyJ") {
+        let end = guard_scan_token_end(s, pos)
+        if end > pos + 8u64 && s[pos..end].contains(".") {
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+priv fn guard_skip_hws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1u64
+    }
+    i
+}
+
+priv fn guard_scan_quoted_end(s: str, start: u64, quote: u8) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == quote || b == '\n' || b == '\r' {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn guard_try_scrub_bearer(s: str, pos: u64) -> Option<(u64, u64)> {
+    if !guard_match_ci_at(s, pos, "bearer") { return .None }
+    if pos > 0u64 && guard_is_alnum(s.byte(pos - 1u64)) { return .None }
+    let after = pos + 6u64
+    if after >= s.len() || (s.byte(after) != ' ' && s.byte(after) != '\t') { return .None }
+    let val_start = guard_skip_hws(s, after)
+    let val_end = guard_scan_token_end(s, val_start)
+    if val_end > val_start { .Some((val_start, val_end)) } else { .None }
+}
+
+priv fn guard_match_kv_name(s: str, pos: u64) -> u64 {
+    let keys: [str] = ["password", "api_key", "apikey", "secret", "token"]
+    if pos > 0u64 && guard_is_alnum(s.byte(pos - 1u64)) { return 0u64 }
+    for k in keys {
+        if guard_match_ci_at(s, pos, k) {
+            return k.len()
+        }
+    }
+    0u64
+}
+
+priv fn guard_try_scrub_kv(s: str, pos: u64) -> Option<(u64, u64)> {
+    let klen = guard_match_kv_name(s, pos)
+    if klen == 0u64 { return .None }
+    let n = s.len()
+    let p = pos + klen
+    if p < n && (s.byte(p) == '"' || s.byte(p) == '\'') {
+        p += 1u64
+    }
+    p = guard_skip_hws(s, p)
+    if p >= n || (s.byte(p) != '=' && s.byte(p) != ':') {
+        return .None
+    }
+    p = guard_skip_hws(s, p + 1u64)
+    if p >= n { return .None }
+    let qb = s.byte(p)
+    if qb == '"' || qb == '\'' {
+        let inner_start = p + 1u64
+        let inner_end = guard_scan_quoted_end(s, inner_start, qb)
+        return if inner_end > inner_start { .Some((inner_start, inner_end)) } else { .None }
+    }
+    let val_end = guard_scan_kv_end(s, p)
+    if val_end > p { .Some((p, val_end)) } else { .None }
+}
+
+/// Scrubs Bearer tokens, Stripe keys, GitHub PATs, JWTs, and password/token/api_key/secret values
+/// across unquoted, quoted, JSON, and underscore-prefixed key-value forms.
+pub fn scrub_secrets(s: str) -> str {
+    if s.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        if guard_try_scrub_bearer(s, i) is .Some((val_start, val_end)) {
+            out.push_bytes(s[i..val_start])
+            out.push_bytes("[REDACTED]")
+            i = val_end
+            continue
+        }
+        if guard_try_scrub_prefix_token(s, i) is .Some(end_pos) {
+            out.push_bytes("[REDACTED]")
+            i = end_pos
+            continue
+        }
+        if guard_try_scrub_kv(s, i) is .Some((val_start, val_end)) {
+            out.push_bytes(s[i..val_start])
+            out.push_bytes("[REDACTED]")
+            i = val_end
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

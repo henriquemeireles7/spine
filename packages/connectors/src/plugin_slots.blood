@@ -1,0 +1,417 @@
+/// Clean, zero-duplication opt-in plugin slots for Layer 2 bricks (`openvein` AI/LLM router,
+/// `hollyblood` headless media/3D studio) and optional `freewill` telemetry/support adapters.
+namespace getzeny.connectors
+
+priv const OPENVEIN_MAX_TOKENS_CAP: u64 = 128_000u64
+priv const HOLLYBLOOD_SLOT_MIN_DIM: u32 = 64u32
+priv const HOLLYBLOOD_SLOT_MAX_W: u32 = 3840u32
+priv const HOLLYBLOOD_SLOT_MAX_H: u32 = 2160u32
+priv const HOLLYBLOOD_SLOT_MAX_FPS: u32 = 60u32
+priv const HOLLYBLOOD_SLOT_MAX_DUR_MS: u64 = 120_000u64
+
+/// Opt-in configuration for the `openvein` AI/LLM plugin slot.
+/// Never carries raw API keys: `api_key_env` must name an environment variable.
+@derive(Eq, Show)
+pub struct OpenVeinSlotConfig {
+    pub enabled: bool = false
+    pub provider: str = "openai"
+    pub model: str = "gpt-4o-mini"
+    pub api_key_env: str = "OPENVEIN_API_KEY"
+    pub max_tokens: u64 = 2048u64
+    pub max_cost_cents_per_day: u64 = 0u64
+    pub dry_run: bool = true
+    pub mock_mode: bool = true
+    pub openvein_bin: str = "openvein"
+}
+
+/// Validated `openvein` AI plugin slot descriptor registered inside a Spine app.
+@derive(std.Json, Eq, Show)
+pub struct AiPluginSlot {
+    pub id: str = "ai.openvein"
+    pub enabled: bool = false
+    pub provider: str = ""
+    pub model: str = ""
+    pub api_key_env: str = ""
+    pub max_tokens: u64 = 2048u64
+    pub max_cost_cents_per_day: u64 = 0u64
+    pub dry_run: bool = true
+    pub mock_mode: bool = true
+    pub money_gated: bool = true
+}
+
+/// Deterministic `openvein` CLI/bridge invocation descriptor (or local mock response).
+@derive(std.Json, Eq, Show)
+pub struct OpenVeinInvocation {
+    pub ok: bool
+    pub dry_run: bool
+    pub mock_mode: bool
+    pub binary: str
+    pub argv: Vec<str>
+    pub env_key_name: str
+    pub mock_output: str = ""
+    pub error: str = ""
+}
+
+/// Opt-in configuration for the `hollyblood` headless media/3D plugin slot.
+@derive(Eq, Show)
+pub struct HollybloodSlotConfig {
+    pub enabled: bool = false
+    pub preset: str = "liquid_splash_3d"
+    pub max_width: u32 = 1920u32
+    pub max_height: u32 = 1080u32
+    pub max_fps: u32 = 30u32
+    pub max_duration_ms: u64 = 30_000u64
+    pub dry_run: bool = true
+    pub hollyblood_bin: str = "hollyblood"
+}
+
+/// Validated `hollyblood` media plugin slot descriptor registered inside a Spine app.
+@derive(std.Json, Eq, Show)
+pub struct MediaPluginSlot {
+    pub id: str = "media.hollyblood"
+    pub enabled: bool = false
+    pub preset: str = ""
+    pub max_width: u32 = 1920u32
+    pub max_height: u32 = 1080u32
+    pub max_fps: u32 = 30u32
+    pub max_duration_ms: u64 = 30_000u64
+    pub dry_run: bool = true
+}
+
+/// Deterministic `hollyblood` CLI invocation descriptor.
+@derive(std.Json, Eq, Show)
+pub struct HollybloodInvocation {
+    pub ok: bool
+    pub dry_run: bool
+    pub binary: str
+    pub argv: Vec<str>
+    pub error: str = ""
+}
+
+/// Opt-in Spine plugin slot kinds tracked by `PluginRegistry`.
+@derive(Copy, Eq, Show)
+pub enum PluginSlotKind {
+    Ai,
+    Media,
+    FreewillOtel,
+    FreewillSupport,
+}
+
+/// One diagnostic row emitted by `PluginRegistry.doctor_report()` for `spine doctor`.
+@derive(std.Json, Eq, Show)
+pub struct PluginSlotStatus {
+    pub slot: str
+    pub provider: str
+    pub enabled: bool
+    pub dry_run: bool
+    pub summary: str
+}
+
+/// App-level registry of opt-in Spine plugin slots (`ai`, `media`, `freewill_otel`, `freewill_support`).
+pub struct PluginRegistry {
+    pub ai: Option<AiPluginSlot> = .None
+    pub media: Option<MediaPluginSlot> = .None
+    pub freewill_otel_endpoint: str = ""
+    pub freewill_otel_dry_run: bool = true
+    pub freewill_support_endpoint: str = ""
+    pub freewill_support_dry_run: bool = true
+}
+
+priv fn is_slot_slug_byte(b: u8) -> bool {
+    let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+    alnum || b == 45u8 || b == 95u8 || b == 46u8 || b == 58u8 || b == 47u8
+}
+
+priv fn is_safe_model_or_bin(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() || t.len() > 128u64 || t != s || t.byte(0u64) == 45u8 || t.contains("..") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < t.len() {
+        if !is_slot_slug_byte(t.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_supported_ai_provider(p: str) -> bool {
+    p == "openai" || p == "anthropic" || p == "google" || p == "openrouter" || p == "ollama" || p == "local"
+}
+
+priv fn is_local_ai_provider(p: str) -> bool {
+    p == "ollama" || p == "local"
+}
+
+priv fn is_supported_hollyblood_preset(p: str) -> bool {
+    p == "liquid_splash_3d"
+        || p == "product_reveal_3d"
+        || p == "kinetic_type_3d"
+        || p == "agx_trailer_3d"
+        || p == "motion_2d"
+}
+
+/// Validates an `OpenVeinSlotConfig` fail-closed (allowlisted provider, env-var name only, bounded tokens).
+pub fn validate_openvein_slot(cfg: OpenVeinSlotConfig) -> Result<(), str> {
+    let prov = cfg.provider.trim().lower()
+    if !is_supported_ai_provider(prov) {
+        return .Err("unsupported openvein provider: ${cfg.provider}")
+    }
+    if !is_safe_model_or_bin(cfg.model) {
+        return .Err("unsafe or empty openvein model identifier")
+    }
+    if !is_local_ai_provider(prov) && !getzeny.otel.is_safe_env_var_name(cfg.api_key_env) {
+        return .Err("api_key_env must be an uppercase env var name (never a raw API key)")
+    }
+    if cfg.max_tokens == 0u64 || cfg.max_tokens > OPENVEIN_MAX_TOKENS_CAP {
+        return .Err("max_tokens must be in 1..=${OPENVEIN_MAX_TOKENS_CAP}")
+    }
+    if !is_safe_model_or_bin(cfg.openvein_bin) {
+        return .Err("unsafe openvein_bin path")
+    }
+    .Ok(())
+}
+
+/// Builds a validated `AiPluginSlot` descriptor from `OpenVeinSlotConfig`.
+pub fn build_ai_plugin_slot(cfg: OpenVeinSlotConfig) -> Result<AiPluginSlot, str> {
+    let _ = validate_openvein_slot(cfg)?
+    let prov = cfg.provider.trim().lower()
+    let money_gated = !is_local_ai_provider(prov) && cfg.max_cost_cents_per_day == 0u64
+    .Ok(AiPluginSlot {
+        id: "ai.openvein",
+        enabled: cfg.enabled,
+        provider: prov,
+        model: cfg.model.clone(),
+        api_key_env: cfg.api_key_env.clone(),
+        max_tokens: cfg.max_tokens,
+        max_cost_cents_per_day: cfg.max_cost_cents_per_day,
+        dry_run: cfg.dry_run,
+        mock_mode: cfg.mock_mode,
+        money_gated: money_gated,
+    })
+}
+
+/// Produces a deterministic local mock result or validated `openvein` CLI invocation descriptor.
+/// Redacts any accidental secrets/PII from the prompt and blocks live unbudgeted paid calls.
+pub fn plan_openvein_invocation(cfg: OpenVeinSlotConfig, prompt: str) -> Result<OpenVeinInvocation, str> {
+    let _ = validate_openvein_slot(cfg)?
+    let clean_prompt = getzeny.otel.redact_sensitive(prompt.trim())
+    if clean_prompt.is_empty() {
+        return .Err("prompt must be non-empty")
+    }
+    let prov = cfg.provider.trim().lower()
+    if !cfg.dry_run && !cfg.mock_mode && !is_local_ai_provider(prov) && cfg.max_cost_cents_per_day == 0u64 {
+        return .Err("live paid openvein call blocked: set max_cost_cents_per_day > 0 with founder approval or keep dry_run/mock_mode enabled")
+    }
+    let argv: Vec<str> = [
+        "run",
+        "--provider", prov.clone(),
+        "--model", cfg.model.clone(),
+        "--max-tokens", "${cfg.max_tokens}",
+    ]
+    if !is_local_ai_provider(prov) {
+        argv.push("--api-key-env")
+        argv.push(cfg.api_key_env.clone())
+    }
+    if cfg.dry_run {
+        argv.push("--dry-run")
+    }
+    let mock_out = if cfg.mock_mode {
+        "{\"mock\":true,\"provider\":\"${prov}\",\"model\":\"${cfg.model}\",\"prompt_chars\":${clean_prompt.len()}}"
+    } else {
+        ""
+    }
+    .Ok(OpenVeinInvocation {
+        ok: true,
+        dry_run: cfg.dry_run,
+        mock_mode: cfg.mock_mode,
+        binary: cfg.openvein_bin.clone(),
+        argv: argv,
+        env_key_name: cfg.api_key_env.clone(),
+        mock_output: mock_out,
+    })
+}
+
+/// Validates a `HollybloodSlotConfig` fail-closed against dimension, fps, duration, and preset bounds.
+pub fn validate_hollyblood_slot(cfg: HollybloodSlotConfig) -> Result<(), str> {
+    if !is_supported_hollyblood_preset(cfg.preset.trim()) {
+        return .Err("unsupported hollyblood preset: ${cfg.preset}")
+    }
+    if cfg.max_width < HOLLYBLOOD_SLOT_MIN_DIM || cfg.max_width > HOLLYBLOOD_SLOT_MAX_W || (cfg.max_width % 2u32) != 0u32 {
+        return .Err("max_width must be even in 64..=3840")
+    }
+    if cfg.max_height < HOLLYBLOOD_SLOT_MIN_DIM || cfg.max_height > HOLLYBLOOD_SLOT_MAX_H || (cfg.max_height % 2u32) != 0u32 {
+        return .Err("max_height must be even in 64..=2160")
+    }
+    if cfg.max_fps == 0u32 || cfg.max_fps > HOLLYBLOOD_SLOT_MAX_FPS {
+        return .Err("max_fps must be in 1..=60")
+    }
+    if cfg.max_duration_ms < 100u64 || cfg.max_duration_ms > HOLLYBLOOD_SLOT_MAX_DUR_MS {
+        return .Err("max_duration_ms must be in 100..=120000")
+    }
+    if !is_safe_model_or_bin(cfg.hollyblood_bin) {
+        return .Err("unsafe hollyblood_bin path")
+    }
+    .Ok(())
+}
+
+/// Builds a validated `MediaPluginSlot` descriptor from `HollybloodSlotConfig`.
+pub fn build_media_plugin_slot(cfg: HollybloodSlotConfig) -> Result<MediaPluginSlot, str> {
+    let _ = validate_hollyblood_slot(cfg)?
+    .Ok(MediaPluginSlot {
+        id: "media.hollyblood",
+        enabled: cfg.enabled,
+        preset: cfg.preset.trim(),
+        max_width: cfg.max_width,
+        max_height: cfg.max_height,
+        max_fps: cfg.max_fps,
+        max_duration_ms: cfg.max_duration_ms,
+        dry_run: cfg.dry_run,
+    })
+}
+
+/// Plans a deterministic `hollyblood` CLI invocation descriptor bounded by `HollybloodSlotConfig`.
+pub fn plan_hollyblood_invocation(cfg: HollybloodSlotConfig, out_path: str) -> Result<HollybloodInvocation, str> {
+    let _ = validate_hollyblood_slot(cfg)?
+    if !is_safe_model_or_bin(out_path) {
+        return .Err("unsafe or empty out_path")
+    }
+    let preset = cfg.preset.trim()
+    let argv: Vec<str> = if preset == "motion_2d" {
+        ["motion", "render", "--out", out_path.clone()]
+    } else {
+        [
+            "film", "render",
+            "--template", preset,
+            "--width", "${cfg.max_width}",
+            "--height", "${cfg.max_height}",
+            "--fps", "${cfg.max_fps}",
+            "--duration-ms", "${cfg.max_duration_ms}",
+            "--out", out_path.clone(),
+        ]
+    }
+    .Ok(HollybloodInvocation {
+        ok: true,
+        dry_run: cfg.dry_run,
+        binary: cfg.hollyblood_bin.clone(),
+        argv: argv,
+    })
+}
+
+/// Creates an empty `PluginRegistry` (all opt-in slots disabled by default).
+pub fn PluginRegistry.new() -> PluginRegistry {
+    PluginRegistry {}
+}
+
+/// Registers an `AiPluginSlot` (`openvein`) in the registry.
+pub fn PluginRegistry.register_ai(mut r: PluginRegistry, slot: AiPluginSlot) {
+    r.ai = .Some(slot.clone())
+}
+
+/// Registers a `MediaPluginSlot` (`hollyblood`) in the registry.
+pub fn PluginRegistry.register_media(mut r: PluginRegistry, slot: MediaPluginSlot) {
+    r.media = .Some(slot.clone())
+}
+
+/// Registers an opt-in `freewill` OTel endpoint after SSRF/HTTPS validation.
+pub fn PluginRegistry.register_freewill_otel(
+    mut r: PluginRegistry,
+    endpoint: str,
+    dry_run: bool,
+) -> Result<(), str> {
+    let parsed = validate_outbound_url(endpoint, false)?
+    r.freewill_otel_endpoint = parsed.raw
+    r.freewill_otel_dry_run = dry_run
+    .Ok(())
+}
+
+/// Registers an opt-in `freewill` support MCP endpoint after SSRF/HTTPS validation.
+pub fn PluginRegistry.register_freewill_support(
+    mut r: PluginRegistry,
+    endpoint: str,
+    dry_run: bool,
+) -> Result<(), str> {
+    let parsed = validate_outbound_url(endpoint, false)?
+    r.freewill_support_endpoint = parsed.raw
+    r.freewill_support_dry_run = dry_run
+    .Ok(())
+}
+
+/// Returns true if the requested opt-in plugin slot is registered and enabled.
+pub fn PluginRegistry.is_enabled(r: PluginRegistry, kind: PluginSlotKind) -> bool {
+    match kind {
+        .Ai => match r.ai { .Some(s) => s.enabled, .None => false }
+        .Media => match r.media { .Some(s) => s.enabled, .None => false }
+        .FreewillOtel => !r.freewill_otel_endpoint.is_empty()
+        .FreewillSupport => !r.freewill_support_endpoint.is_empty()
+    }
+}
+
+/// Lists the canonical IDs of all enabled opt-in plugin slots.
+pub fn PluginRegistry.enabled_slots(r: PluginRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.is_enabled(.Ai) { out.push("ai") }
+    if r.is_enabled(.Media) { out.push("media") }
+    if r.is_enabled(.FreewillOtel) { out.push("freewill_otel") }
+    if r.is_enabled(.FreewillSupport) { out.push("freewill_support") }
+    out
+}
+
+/// Emits structured diagnostic statuses for `spine doctor`.
+pub fn PluginRegistry.doctor_report(r: PluginRegistry) -> Vec<PluginSlotStatus> {
+    let out: Vec<PluginSlotStatus> = []
+    match r.ai {
+        .Some(s) => out.push(PluginSlotStatus {
+            slot: "ai",
+            provider: "openvein:${s.provider}/${s.model}",
+            enabled: s.enabled,
+            dry_run: s.dry_run,
+            summary: if s.mock_mode { "mock_mode=true max_tokens=${s.max_tokens}" } else { "env=${s.api_key_env} max_tokens=${s.max_tokens}" },
+        })
+        .None => out.push(PluginSlotStatus {
+            slot: "ai",
+            provider: "openvein",
+            enabled: false,
+            dry_run: true,
+            summary: "not registered (opt-in)",
+        })
+    }
+    match r.media {
+        .Some(m) => out.push(PluginSlotStatus {
+            slot: "media",
+            provider: "hollyblood:${m.preset}",
+            enabled: m.enabled,
+            dry_run: m.dry_run,
+            summary: "${m.max_width}x${m.max_height}@${m.max_fps}fps max_ms=${m.max_duration_ms}",
+        })
+        .None => out.push(PluginSlotStatus {
+            slot: "media",
+            provider: "hollyblood",
+            enabled: false,
+            dry_run: true,
+            summary: "not registered (opt-in)",
+        })
+    }
+    out.push(PluginSlotStatus {
+        slot: "freewill_otel",
+        provider: "freewill.otel.v1",
+        enabled: !r.freewill_otel_endpoint.is_empty(),
+        dry_run: r.freewill_otel_dry_run,
+        summary: if r.freewill_otel_endpoint.is_empty() { "not registered (local_jsonl default)" } else { "opt-in endpoint configured" },
+    })
+    out.push(PluginSlotStatus {
+        slot: "freewill_support",
+        provider: "freewill.support.mcp",
+        enabled: !r.freewill_support_endpoint.is_empty(),
+        dry_run: r.freewill_support_dry_run,
+        summary: if r.freewill_support_endpoint.is_empty() { "not registered (local_sqlite default)" } else { "opt-in endpoint configured" },
+    })
+    out
+}
+
+/// Encodes `doctor_report()` as JSON for `spine doctor --json`.
+pub fn PluginRegistry.doctor_json(r: PluginRegistry) -> str {
+    std.json.encode(r.doctor_report())
+}

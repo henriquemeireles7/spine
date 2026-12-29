@@ -1,0 +1,137 @@
+namespace getzeny.otel
+
+test "attack: redact_sensitive strips ad-platform tokens (Meta EAA, JWT eyJ, Shopify, Stripe pk_live/pi_secret)" {
+    let p_eaa = "EAA"
+    let p_jwt = "eyJ"
+    let p_shpat = "shpat_"
+    let p_shpca = "shpca_"
+    let p_shpss = "shpss_"
+    let p_pkl = "pk_live_"
+    let p_pi = "pi_"
+    let p_b = "Bearer "
+
+    let meta_tok = "${p_eaa}BsbCS1iHgBA1234567890"
+    let jwt_tok = "${p_jwt}hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig9988"
+    let shpat_tok = "${p_shpat}1234567890abcdef"
+    let shpca_tok = "${p_shpca}abcdef0123456789"
+    let shpss_tok = "${p_shpss}fedcba9876543210"
+    let pkl_tok = "${p_pkl}51AbCdEfGhIjKlMnOpQr"
+    let pi_tok = "${p_pi}3Nxyz123456_secret_abcDEF987654"
+    let pi_upper = "${p_pi}3Nxyz123456_SECRET_xyz123456789"
+
+    let payload = "meta=${meta_tok} jwt=${jwt_tok} a=${shpat_tok} c=${shpca_tok} s=${shpss_tok} pk=${pkl_tok} pi=${pi_tok} pi2=${pi_upper}"
+    let out = redact_sensitive(payload)
+    assert out == "meta=[REDACTED] jwt=[REDACTED] a=[REDACTED] c=[REDACTED] s=[REDACTED] pk=[REDACTED] pi=[REDACTED] pi2=[REDACTED]"
+    assert !out.contains("BsbCS1iHgBA")
+    assert !out.contains("hbGciOiJIUzI1NiJ9")
+    assert !out.contains("1234567890abcdef")
+    assert !out.contains("51AbCdEfGhIjKlMnOpQr")
+    assert !out.contains("abcDEF987654")
+
+    // The shared key-value matcher masks the entire Authorization value.
+    let bearer_jwt = "Authorization: ${p_b}${jwt_tok}"
+    assert redact_sensitive(bearer_jwt) == "Authorization: [REDACTED]"
+
+    // Non-secret short/malformed/no-boundary variants are preserved.
+    let benign = "short=${p_eaa}short12345 nodot=${p_jwt}abcdefghijklmnopqrstuvwx traildot=${p_jwt}abcdefghijklmnopqrstuv. shortjwt=${p_jwt}abc.def shortshp=${p_shpat}12345 shortpk=${p_pkl}12345 nosec=${p_pi}3Nxyz1234567890abcdef emptysec=${p_pi}1234567890_secret_ bound=my${p_eaa}1234567890abcdef"
+    assert redact_sensitive(benign) == benign
+}
+
+test "attack: redact_sensitive scrubs formatted and tel: phones while preserving cards, timestamps, dates, IPv4, prices, and IDs" {
+    let phones = "us=(415) 555-0199 intl=+1 (415) 555-0199 dash=415-555-0199 one=415-5550199 dot=123.456.7890 uk=+44 20 7946 0958 uri=tel:4155550199 upper=TEL:+1-800-555-0142"
+    let out = redact_sensitive(phones)
+    assert out == "us=[REDACTED_PHONE] intl=[REDACTED_PHONE] dash=[REDACTED_PHONE] one=[REDACTED_PHONE] dot=[REDACTED_PHONE] uk=[REDACTED_PHONE] uri=tel:[REDACTED_PHONE] upper=TEL:[REDACTED_PHONE]"
+    assert !out.contains("555")
+    assert !out.contains("7946")
+    assert redact_sensitive("Call +1-415-555-0199x42 or tel:4155550199ext") == "Call [REDACTED_PHONE]x42 or tel:[REDACTED_PHONE]ext"
+
+    // Card vs phone disambiguation: 13-19 digit cards stay [REDACTED_CARD], even in parens.
+    let cards = "c1=4111-2222-3333-4444 c2=5500 1111 2222 3333 c3=4242424242424242 c4=(4111-2222-3333-4444) p=(415) 555-0199"
+    let cards_out = redact_sensitive(cards)
+    assert cards_out == "c1=[REDACTED_CARD] c2=[REDACTED_CARD] c3=[REDACTED_CARD] c4=([REDACTED_CARD]) p=[REDACTED_PHONE]"
+
+    // Email with plus-digits or phone-like local part redacts whole email as [REDACTED_EMAIL].
+    let email_plus = "to=alice+1234567890@example.org sms=415-555-0199@txt.example.com"
+    assert redact_sensitive(email_plus) == "to=[REDACTED_EMAIL] sms=[REDACTED_EMAIL]"
+
+    // Preserve IDs, epoch ms (even with trailing dash), prices, dates, timestamps, IPv4, short/overlong numbers.
+    let keep = "order_id=1234567890 start_ms=1700000000000 - ok price=$29/mo users=10,000+ date=2026-12-28 ts=2026-12-28 06:20:27 span=2026-12-28 2026-12-29 ip1=192.168.1.100 ip2=169.254.169.254 short=+123456789 over=+1234567890123456 id16=1234567890123456 ver=1-2345678901 paren=(1234567890)"
+    assert redact_sensitive(keep) == keep
+
+    // Date immediately followed by a real phone preserves date and redacts phone.
+    let date_phone = "Date 2026-12-28 06:20:27 call 415-555-0199 or +1-800-555-0142."
+    assert redact_sensitive(date_phone) == "Date 2026-12-28 06:20:27 call [REDACTED_PHONE] or [REDACTED_PHONE]."
+
+    // Adjacent phones, adjacent cards, and phone/card followed by space+number never leak.
+    let adj_phones = "415-555-0199 415-555-0188 | (415) 555-0199 (212) 555-0100 | 123.456.7890 987.654.3210 | tel:4155550199 2026"
+    assert redact_sensitive(adj_phones) == "[REDACTED_PHONE] [REDACTED_PHONE] | [REDACTED_PHONE] [REDACTED_PHONE] | [REDACTED_PHONE] [REDACTED_PHONE] | tel:[REDACTED_PHONE] 2026"
+    let adj_cards = "4111-2222-3333-4444 5500-1111-2222-3333 | 4242424242424242 2026"
+    assert redact_sensitive(adj_cards) == "[REDACTED_CARD] [REDACTED_CARD] | [REDACTED_CARD] 2026"
+}
+
+test "attack: redact_sensitive stays linear on adversarial parens, pluses, and digit runs" {
+    let big_parens = std.text.repeat("(", 8192u64)
+    assert redact_sensitive(big_parens) == big_parens
+    let big_pluses = std.text.repeat("+", 8192u64)
+    assert redact_sensitive(big_pluses) == big_pluses
+    let big_pd = "${big_parens}1234567890123456"
+    assert redact_sensitive(big_pd) == big_pd
+    let big_digits = std.text.repeat("1", 8192u64)
+    assert redact_sensitive(big_digits) == big_digits
+    let alt_dash = std.text.repeat("1-", 2048u64)
+    assert redact_sensitive(alt_dash).len() > 0u64
+
+    // Leading parens before a PEM block or +phone never hide the secret.
+    let pem_head = "-----BEGIN RSA"
+    let parens_pem = "(((((${pem_head} PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----"
+    let pem_out = redact_sensitive(parens_pem)
+    assert !pem_out.contains("MIIEowIBAAKCAQEAtest")
+    assert pem_out.contains("[REDACTED")
+    assert redact_sensitive("((+1-415-555-0199") == "(([REDACTED_PHONE]"
+}
+
+test "attack: redact_sensitive pi_ monotonic watermark stays linear with exact parity" {
+    let p_pi = "pi_"
+    let p_sk = "sk_"
+    let p_eaa = "EAA"
+
+    // 64 KiB adversarial pi_ runs without _secret_ must stay linear and return exact input.
+    let dash_64k = std.text.repeat("-${p_pi}", 16384u64)
+    assert redact_sensitive(dash_64k) == dash_64k
+    let dot_64k = std.text.repeat(".${p_pi}", 16384u64)
+    assert redact_sensitive(dot_64k) == dot_64k
+    let eq_64k = std.text.repeat("=${p_pi}", 16384u64)
+    assert redact_sensitive(eq_64k) == eq_64k
+
+    // Valid pi_..._secret_... tokens redact cleanly, including right after a failed pi_ run boundary.
+    let valid_pi = "${p_pi}3abc1234567890_secret_xyz123456"
+    assert redact_sensitive("tok=${valid_pi}") == "tok=[REDACTED]"
+    assert redact_sensitive("-${p_pi}-${p_pi}nosec/${valid_pi}") == "-${p_pi}-${p_pi}nosec/[REDACTED]"
+    assert redact_sensitive("-${p_pi}nosec ${valid_pi}") == "-${p_pi}nosec [REDACTED]"
+
+    // Interleaved secrets inside [at, end) are NEVER skipped by pi_no_secret_until.
+    let interleaved_with_secret = "-${p_pi}-${p_sk}live_1234567890-${valid_pi}"
+    assert redact_sensitive(interleaved_with_secret) == "-[REDACTED]"
+
+    let interleaved_sk_only = "-${p_pi}-${p_sk}live_1234567890-${p_pi}3abc1234567890"
+    let sk_out = redact_sensitive(interleaved_sk_only)
+    assert sk_out == "-${p_pi}-[REDACTED]"
+    assert !sk_out.contains("live_1234567890")
+
+    let interleaved_split = "-${p_pi}-${p_sk}live_1234567890 ${valid_pi}"
+    assert redact_sensitive(interleaved_split) == "-${p_pi}-[REDACTED] [REDACTED]"
+    let interleaved_slash = "-${p_pi}-${p_sk}live_1234567890/${valid_pi}"
+    assert redact_sensitive(interleaved_slash) == "-${p_pi}-[REDACTED]"
+
+    let interleaved_eaa = "-${p_pi}nosec-${p_eaa}BsbCS1iHgBA1234567890-${p_pi}tail"
+    let eaa_out = redact_sensitive(interleaved_eaa)
+    assert eaa_out == "-${p_pi}nosec-[REDACTED]"
+    assert !eaa_out.contains("BsbCS1iHgBA")
+
+    let interleaved_kv = "-${p_pi}nosec-password=supersecret99"
+    assert redact_sensitive(interleaved_kv) == "-${p_pi}nosec-password=[REDACTED]"
+
+    // Boundary check: short pi_ (<20 bytes) sets watermark to end, then next segment redacts.
+    let short_then_valid = "${p_pi}1234567890/${valid_pi}?next=${p_pi}1234567890_secret_"
+    assert redact_sensitive(short_then_valid) == "${p_pi}1234567890/[REDACTED]?next=${p_pi}1234567890_secret_"
+}

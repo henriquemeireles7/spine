@@ -1,0 +1,392 @@
+namespace getzeny.support
+
+test "support package name" {
+    assert package_name() == "getzeny.support"
+}
+
+priv fn sample_valid_ticket() -> SupportTicket {
+    SupportTicket {
+        id: "sup_001",
+        project_id: "stucky",
+        category: "bug",
+        severity: "normal",
+        summary: "Calendar sync delayed by 30 seconds",
+        created_ms: 1700000000000u64,
+    }
+}
+
+test "validate_ticket checks all constraints" {
+    validate_ticket(sample_valid_ticket())?
+
+    let bad_id = SupportTicket { id: "   ", ..sample_valid_ticket() }
+    let r_id = try validate_ticket(bad_id)
+    assert r_id == .Err(.EmptyId)
+
+    let bad_proj = SupportTicket { project_id: "", ..sample_valid_ticket() }
+    let r_proj = try validate_ticket(bad_proj)
+    assert r_proj == .Err(.EmptyProjectId)
+
+    let bad_cat = SupportTicket { category: "unknown", ..sample_valid_ticket() }
+    let r_cat = try validate_ticket(bad_cat)
+    assert r_cat == .Err(.InvalidCategory)
+
+    let bad_sev = SupportTicket { severity: "p99", ..sample_valid_ticket() }
+    let r_sev = try validate_ticket(bad_sev)
+    assert r_sev == .Err(.InvalidSeverity)
+
+    let bad_sum = SupportTicket { summary: "  \t ", ..sample_valid_ticket() }
+    let r_sum = try validate_ticket(bad_sum)
+    assert r_sum == .Err(.EmptySummary)
+
+    let bad_ts = SupportTicket { created_ms: 0u64, ..sample_valid_ticket() }
+    let r_ts = try validate_ticket(bad_ts)
+    assert r_ts == .Err(.InvalidTimestamp)
+
+    let long_sum = std.text.repeat("a", 2001u64)
+    let bad_len = SupportTicket { summary: long_sum, ..sample_valid_ticket() }
+    let r_len = try validate_ticket(bad_len)
+    assert r_len == .Err(.SummaryTooLong)
+}
+
+test "ticket_to_freewill_mcp_json redacts secrets/PII and enforces money lock" {
+    let p_sk = "sk_"
+    let billing_ticket = SupportTicket {
+        id: "sup_bill_1",
+        project_id: "scaly",
+        category: "billing",
+        severity: "high",
+        summary: "Refund card 4242-4242-4242-4242 for founder@example.com key ${p_sk}live_topsecret99",
+        created_ms: 1700000005000u64,
+    }
+    let json = ticket_to_freewill_mcp_json(billing_ticket)?
+    assert json.contains("\"jsonrpc\":\"2.0\"")
+    assert json.contains("\"name\":\"freewill.support.ingest\"")
+    assert json.contains("\"money_gated\":true")
+    assert json.contains("\"auto_heal_allowed\":false")
+    assert json.contains("[REDACTED_CARD]")
+    assert json.contains("[REDACTED_EMAIL]")
+    assert json.contains("[REDACTED]")
+    assert !json.contains("4242")
+    assert !json.contains("founder@example.com")
+    assert !json.contains("topsecret99")
+
+    let bug_ticket = SupportTicket {
+        id: "sup_bug_2",
+        project_id: "eddy",
+        category: "bug",
+        severity: "low",
+        summary: "Waveform zoom snaps slightly off center",
+        created_ms: 1700000006000u64,
+    }
+    let bug_json = ticket_to_freewill_mcp_json(bug_ticket)?
+    assert bug_json.contains("\"money_gated\":false")
+    assert bug_json.contains("\"auto_heal_allowed\":true")
+    let cur = std.json.Cursor.new(std.bytes.of_str(bug_json).view_of())
+    let args = cur.field("params")?.field("arguments")?
+    assert args.field("created_ms")?.as_u64()? == 1700000006000u64
+}
+
+test "render_help_widget_html uses UI tokens and rejects unsafe endpoints" {
+    let html = render_help_widget_html("eddy", "/api/support/tickets")
+    assert html.contains("var(--gz-surface)")
+    assert html.contains("var(--gz-accent)")
+    assert html.contains("role=\"dialog\"")
+    assert html.contains("aria-modal=\"true\"")
+    assert html.contains("aria-live=\"polite\"")
+    assert html.contains("Send support note")
+    assert html.contains("data-app=\"eddy\"")
+    assert html.contains("data-endpoint=\"/api/support/tickets\"")
+    assert !html.contains(">Submit<")
+
+    let unsafe = render_help_widget_html("<script>x</script>", "javascript:alert(1)")
+    assert !unsafe.contains("<script>x")
+    assert !unsafe.contains("javascript:")
+    assert unsafe.contains("data-endpoint=\"/api/support/tickets\"")
+
+    let proto_rel = render_help_widget_html("stucky", "//evil.example/steal")
+    assert !proto_rel.contains("evil.example")
+    assert proto_rel.contains("data-endpoint=\"/api/support/tickets\"")
+
+    let trav = render_help_widget_html("scaly", "/api/../admin/secret")
+    assert !trav.contains("admin")
+    assert trav.contains("data-endpoint=\"/api/support/tickets\"")
+}
+
+test "render_help_widget_html elevates mobile fab above bottom tab bars" {
+    let html = render_help_widget_html("scaly", "/api/support/tickets")
+    assert html.contains("@media (max-width: 768px){.gz-help-fab{")
+    assert html.contains("bottom:calc(76px + env(safe-area-inset-bottom, 0px))")
+    assert html.contains("padding:8px 13px")
+    assert html.contains("min-height:44px;min-width:44px;")
+    assert html.contains(".gz-help-drawer{padding-bottom:calc(20px + env(safe-area-inset-bottom, 0px));}")
+    assert html.contains(".gz-help-backdrop[hidden],.gz-help-drawer[hidden]{display:none !important;}")
+    assert html.contains(".gz-help-fab:focus-visible")
+}
+
+test "revenue-weighted feedback idempotent votes and tenant isolation" {
+    provide { std.sys.Host } {
+        let db = open_support_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 1_800_001_000i64
+        let f_popular = match submit_feedback(mut db, "eddy", "usr_1", "Darker waveform", "More contrast", now) {
+            .Ok(f) => f
+            .Err(_) => { assert false; return }
+        }
+        let f_enterprise = match submit_feedback(mut db, "eddy", "usr_2", "4K ProRes batch export", "Team workflow", now + 1i64) {
+            .Ok(f) => f
+            .Err(_) => { assert false; return }
+        }
+        let _ = submit_feedback(mut db, "stucky", "usr_9", "Other tenant item", "Isolated", now + 2i64)
+
+        // 3 low-LTV users vote on f_popular ($10 each = 3000 cents).
+        assert vote_feedback(mut db, "eddy", f_popular.feedback_id, "usr_a", 1000i64, now + 10i64).is_ok()
+        assert vote_feedback(mut db, "eddy", f_popular.feedback_id, "usr_b", 1000i64, now + 11i64).is_ok()
+        let v3 = match vote_feedback(mut db, "eddy", f_popular.feedback_id, "usr_c", 1000i64, now + 12i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert !v3.already_voted
+        assert v3.vote_count == 3i64
+        assert v3.total_ltv_cents == 3000i64
+
+        // Duplicate vote by usr_c with same LTV is strictly idempotent.
+        let dup = match vote_feedback(mut db, "eddy", f_popular.feedback_id, "usr_c", 1000i64, now + 13i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert dup.already_voted
+        assert dup.vote_count == 3i64
+        assert dup.total_ltv_cents == 3000i64
+
+        // Upgraded LTV by usr_c adjusts total_ltv_cents by exact delta without adding vote_count.
+        let upg = match vote_feedback(mut db, "eddy", f_popular.feedback_id, "usr_c", 2500i64, now + 14i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert upg.already_voted
+        assert upg.vote_count == 3i64
+        assert upg.total_ltv_cents == 4500i64
+
+        // 1 high-LTV user ($500 = 50000 cents) votes on f_enterprise -> must rank #1!
+        let ent = match vote_feedback(mut db, "eddy", f_enterprise.feedback_id, "usr_whale", 50000i64, now + 15i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert ent.vote_count == 1i64
+        assert ent.total_ltv_cents == 50000i64
+
+        let ranked = top_feedback_by_revenue(mut db, "eddy", 10i64)
+        assert ranked.len() == 2u64
+        assert ranked[0u64].feedback_id == f_enterprise.feedback_id
+        assert ranked[0u64].total_ltv_cents == 50000i64
+        assert ranked[1u64].feedback_id == f_popular.feedback_id
+        assert ranked[1u64].total_ltv_cents == 4500i64
+
+        // Cross-tenant vote rejected; negative LTV rejected.
+        assert vote_feedback(mut db, "stucky", f_enterprise.feedback_id, "usr_x", 9999i64, now + 20i64).is_err()
+        assert vote_feedback(mut db, "eddy", f_enterprise.feedback_id, "usr_x", -5i64, now + 20i64).is_err()
+    }
+}
+
+test "changelog publishing lists newest first and isolates tenants" {
+    provide { std.sys.Host } {
+        let db = open_support_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let t0 = 1_800_002_000i64
+        assert publish_changelog_entry(mut db, "scaly", "1.0.0", "Initial launch", "Core dashboard", "feature", t0).is_ok()
+        assert publish_changelog_entry(mut db, "scaly", "1.1.0", "Faster ROAS", "Cut query time 4x", "improvement", t0 + 100i64).is_ok()
+        assert publish_changelog_entry(mut db, "scaly", "1.1.1", "Fix CSV export", "Escaped quotes", "fix", t0 + 200i64).is_ok()
+        assert publish_changelog_entry(mut db, "eddy", "2.0.0", "Other app", "Separate", "security", t0 + 300i64).is_ok()
+
+        let entries = list_changelog(mut db, "scaly", 10i64)
+        assert entries.len() == 3u64
+        assert entries[0u64].version == "1.1.1"
+        assert entries[1u64].version == "1.1.0"
+        assert entries[2u64].version == "1.0.0"
+
+        assert publish_changelog_entry(mut db, "scaly", "1.2.0", "Bad kind", "Nope", "bogus", t0 + 400i64).is_err()
+        assert publish_changelog_entry(mut db, "scaly", "", "Empty ver", "Nope", "fix", t0 + 400i64).is_err()
+    }
+}
+
+test "referral tracker blocks self-referral duplicate redemption and cross-tenant abuse" {
+    provide { std.sys.Host } {
+        let db = open_support_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let now = 1_800_003_000i64
+        let c1 = match create_referral_code(mut db, "yaptocash", "usr_owner", now) {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+        assert c1.code.starts_with("REF-")
+        // Calling create_referral_code again returns the same canonical code.
+        let c1_again = match create_referral_code(mut db, "yaptocash", "usr_owner", now + 5i64) {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+        assert c1_again.code == c1.code
+
+        let c2 = match create_referral_code(mut db, "yaptocash", "usr_owner2", now + 6i64) {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+
+        // Strict anti-self-referral guard (exact and case-variant).
+        assert redeem_referral_code(mut db, "yaptocash", c1.code, "usr_owner", 1500i64, now + 10i64).is_err()
+        assert redeem_referral_code(mut db, "yaptocash", c1.code, "USR_OWNER", 1500i64, now + 11i64).is_err()
+
+        // Cross-tenant redemption fails.
+        assert redeem_referral_code(mut db, "eddy", c1.code, "usr_friend", 1500i64, now + 12i64).is_err()
+
+        // Legitimate friend redemption succeeds (case-insensitive code).
+        let red = match redeem_referral_code(mut db, "yaptocash", ascii_lower_str(c1.code), "usr_friend", 1500i64, now + 15i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert red.owner_user_id == "usr_owner"
+        assert red.redeemer_user_id == "usr_friend"
+        assert red.reward_cents == 1500i64
+
+        // Duplicate redemption (same code OR another user's code) MUST fail.
+        assert redeem_referral_code(mut db, "yaptocash", c1.code, "usr_friend", 1500i64, now + 20i64).is_err()
+        assert redeem_referral_code(mut db, "yaptocash", c2.code, "usr_friend", 1500i64, now + 21i64).is_err()
+    }
+}
+
+test "support_tx_begin returns error when BEGIN IMMEDIATE fails on locked DB" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spine-sup-lock-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(std.test.TempDir.path(tmp), "support.db")
+
+        let db1 = bloodkit.sqlite.open_wal_db(db_path.clone())?
+        defer bsqlite.Database.close(move db1)
+        init_support_schema(mut db1)?
+        let fb = match submit_feedback(mut db1, "eddy", "usr_1", "Atomic lock check", "Body", 1_800_005_000i64) {
+            .Ok(f) => f
+            .Err(_) => { assert false; return }
+        }
+
+        let db2 = bloodkit.sqlite.open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db2)
+        let _ = db2.exec("PRAGMA busy_timeout = 0;")?
+
+        // Hold an exclusive write lock on db1 so BEGIN IMMEDIATE on db2 must fail.
+        let _ = db1.exec("BEGIN EXCLUSIVE;")?
+        assert support_tx_begin(mut db2).is_err()
+        let locked_vote = vote_feedback(mut db2, "eddy", fb.feedback_id, "usr_2", 500i64, 1_800_005_010i64)
+        assert locked_vote.is_err()
+        let _ = db1.exec("ROLLBACK;")?
+
+        // Once unlocked, vote_feedback succeeds atomically.
+        assert vote_feedback(mut db2, "eddy", fb.feedback_id, "usr_2", 500i64, 1_800_005_020i64).is_ok()
+    }
+}
+
+priv fn seed_bulk_feedback(mut db: bsqlite.Database, count: i64) needs { std.sys.Fs } {
+    let _ = try db.exec("BEGIN IMMEDIATE")
+    let i = 0i64
+    while i < count {
+        let ltv = (i * 997i64) % 250_000i64
+        let p: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text("eddy"),
+            bloodkit.sqlite.sql_text("fb_bulk_${i}"),
+            bloodkit.sqlite.sql_text("usr_${i}"),
+            bloodkit.sqlite.sql_text("Feature request #${i}"),
+            bloodkit.sqlite.sql_text("Details"),
+            bloodkit.sqlite.sql_int(1i64),
+            bloodkit.sqlite.sql_int(ltv),
+            bloodkit.sqlite.sql_int(1_800_000_000i64 + i),
+            bloodkit.sqlite.sql_int(1_800_000_000i64 + i),
+        ]
+        let _ = try db.exec_params("INSERT INTO support_feedback (project_id, feedback_id, user_id, title, body, status, vote_count, total_ltv_cents, created_s, updated_s) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)", p)
+        i += 1i64
+    }
+    let _ = try db.exec("COMMIT")
+}
+
+test "top_feedback_by_revenue ranks accurately over 550 items" {
+    provide { std.sys.Host } {
+        let db = open_support_memory()?
+        defer bsqlite.Database.close(move db)
+
+        seed_bulk_feedback(mut db, 550i64)
+
+        let top = top_feedback_by_revenue(mut db, "eddy", 25i64)
+        assert top.len() == 25u64
+        let k = 1u64
+        while k < top.len() {
+            assert top[k - 1u64].total_ltv_cents >= top[k].total_ltv_cents
+            k += 1u64
+        }
+    }
+}
+
+pub fn bench_top_feedback_500_items(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = match try open_support_memory() {
+            .Ok(d) => move d
+            .Err(_) => return 0u64
+        }
+        defer bsqlite.Database.close(move db)
+        seed_bulk_feedback(mut db, 550i64)
+        while b.step() {
+            let top = top_feedback_by_revenue(mut db, "eddy", 20i64)
+            acc = acc.wrapping_add(top.len())
+        }
+    }
+    acc
+}
+
+test "parity: open_support_memory uses bloodkit.sqlite hardening and isolates concurrent handles" {
+    provide { std.sys.Host } {
+        let db1 = open_support_memory()?
+        defer bsqlite.Database.close(move db1)
+        let db2 = open_support_memory()?
+        defer bsqlite.Database.close(move db2)
+
+        let fk1 = db1.query("PRAGMA foreign_keys")?
+        assert bloodkit.sqlite.row_i64(fk1.rows[0u64], 0u64) == 1i64
+        let bt1 = db1.query("PRAGMA busy_timeout")?
+        assert bloodkit.sqlite.row_i64(bt1.rows[0u64], 0u64) == bloodkit.sqlite.DEFAULT_BUSY_TIMEOUT_MS
+        let fk2 = db2.query("PRAGMA foreign_keys")?
+        assert bloodkit.sqlite.row_i64(fk2.rows[0u64], 0u64) == 1i64
+
+        let tbls = db1.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'support_%'")?
+        assert bloodkit.sqlite.row_i64(tbls.rows[0u64], 0u64) == 5i64
+
+        assert submit_feedback(mut db1, "eddy", "usr_iso", "Isolated item", "body", 1_750_000_000i64).is_ok()
+        assert top_feedback_by_revenue(mut db1, "eddy", 10i64).len() == 1u64
+        assert top_feedback_by_revenue(mut db2, "eddy", 10i64).is_empty()
+
+        // Idempotent re-init preserves rows, and partial-schema drop is repaired automatically.
+        init_support_schema(mut db1)?
+        let _ = db1.exec("DROP INDEX idx_support_ref_redemptions_code")?
+        init_support_schema(mut db1)?
+        let idx = db1.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_support_ref_redemptions_code'")?
+        assert bloodkit.sqlite.row_i64(idx.rows[0u64], 0u64) == 1i64
+    }
+}
+
+test "help widget CSRF mode names a safe header and the script sends it (cl-6a24)" {
+    let m = render_help_widget_markup_csrf("eddy", "/api/support/tickets", "X-Eddy-CSRF")
+    assert m.contains("data-csrf-header=\"X-Eddy-CSRF\"")
+    assert !m.contains("<script") && !m.contains("<style")
+    let js = help_widget_js()
+    assert js.contains("getAttribute('data-csrf-header')")
+    assert js.contains("window.gzHelpCsrf")
+    assert js.contains("meta[name=csrf-token]")
+    assert js.contains("if(n&&t)h[n]=t;")
+
+    let bad = render_help_widget_markup_csrf("eddy", "/api/support/tickets", "X\"><script>alert(1)</script>")
+    assert !bad.contains("data-csrf-header")
+    assert !bad.contains("alert(1)")
+    assert sanitize_header_name("  X-Eddy-CSRF ") == "X-Eddy-CSRF"
+    assert sanitize_header_name("") == ""
+    assert sanitize_header_name("X Eddy") == ""
+    assert sanitize_header_name("X-Very-Long-Header-Name-That-Goes-On-And-On-And-On-Past-The-Limit-64") == ""
+}

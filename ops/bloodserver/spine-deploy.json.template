@@ -1,0 +1,38 @@
+{
+  "app": "__APP_NAME__",
+  "domain": "__APP_DOMAIN__",
+  "port": 8080,
+  "user": "__APP_NAME__",
+  "binary_path": "build/__APP_NAME__",
+  "expected_sha256": "",
+  "base_dir": "/opt/bloodserver/__APP_NAME__",
+  "db_path": "/var/lib/__APP_NAME__/__APP_NAME__.db",
+  "backup_dir": "/var/backups/bloodserver/__APP_NAME__",
+  "keep_backups": 14,
+  "ssh_host": "deploy@__VPS_HOST__",
+  "ssh_key": "",
+  "node": "cloud-vps",
+  "memory_max": "512M",
+  "max_body_mb": 10,
+  "dry_run": true,
+  "skip_doctor": false,
+  "skip_backup": false,
+  "spine_profile": "saas",
+  "health": {
+    "healthz_path": "/healthz",
+    "readyz_path": "/readyz",
+    "retries": 5,
+    "timeout_ms": 3000
+  },
+  "caddy": {
+    "tls": "automatic",
+    "hsts": true,
+    "encode": ["zstd", "gzip"],
+    "sse_flush_interval": -1
+  },
+  "backup_hook": {
+    "mode": "sqlite_wal_online",
+    "verify_integrity": true,
+    "pre_deploy": true
+  }
+}

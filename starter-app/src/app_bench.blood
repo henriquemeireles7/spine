@@ -1,0 +1,146 @@
+// Tier 4 (App · Bench): micro-benchmark across the HTTP route, auth, jobs, storage, payments,
+// guard, contract and observe paths. It lives in the app tier because it drives every surface.
+namespace starter_app
+
+priv fn bench_routing(mut db: bsqlite.Database, cfg: StarterConfig, n: u64) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let req = getzeny.web_core.HttpRequest { method: "GET", path: "/healthz", query: "" }
+    let obs = new_starter_observability()
+    let t0 = std.sys.Clock.now()
+    let i = 0u64
+    while i < n {
+        let _r = handle_request_observed(mut db, mut obs, cfg, req)
+        i += 1u64
+    }
+    std.sys.Clock.now() - t0
+}
+
+priv fn bench_auth(cfg: StarterConfig, n: u64) -> u64 needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let i = 0u64
+    while i < n {
+        if getzeny.web_core.sign_session_token(cfg.signing_secret, "usr_bench", cfg.project_id, 2_000_000_000i64) is .Ok(tok) {
+            let _v = getzeny.web_core.verify_session_token(cfg.signing_secret, tok, 1_900_000_000i64)
+        }
+        i += 1u64
+    }
+    std.sys.Clock.now() - t0
+}
+
+priv fn bench_jobs(mut db: bsqlite.Database, cfg: StarterConfig, n: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let i = 0u64
+    while i < n {
+        let req = getzeny.jobs.EnqueueRequest {
+            project_id: cfg.project_id.clone(),
+            queue: "bench",
+            kind: "bench.noop",
+            idempotency_key: "bench_${i}",
+        }
+        let _r = getzeny.jobs.enqueue_job(mut db, req, 1_700_000_000_000i64 + i.to_i64())
+        i += 1u64
+    }
+    let _stats = getzeny.jobs.queue_stats(mut db, cfg.project_id, "bench")
+    std.sys.Clock.now() - t0
+}
+
+priv fn bench_storage_payments(cfg: StarterConfig, n: u64) -> (u64, u64) needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let i = 0u64
+    while i < n {
+        let _fn = getzeny.storage.sanitize_filename("report_${i}.pdf")
+        let _ct = getzeny.storage.validate_content_type("application/pdf")
+        i += 1u64
+    }
+    let storage_ns = std.sys.Clock.now() - t0
+    let pay_cfg = getzeny.payments.default_payment_config(cfg.project_id)
+    let ck_req = getzeny.payments.CheckoutRequest {
+        project_id: cfg.project_id.clone(),
+        customer_ref: "cust_bench",
+        plan_code: "pro_monthly",
+        amount_cents: 1900i64,
+        success_url: "https://app.getzeny.com/ok",
+        cancel_url: "https://app.getzeny.com/cancel",
+    }
+    let t1 = std.sys.Clock.now()
+    let j = 0u64
+    while j < n {
+        let _m = getzeny.payments.build_checkout_manifest(pay_cfg, ck_req)
+        j += 1u64
+    }
+    (storage_ns, std.sys.Clock.now() - t1)
+}
+
+priv fn bench_guard_contract_observe(cfg: StarterConfig, n: u64) -> (u64, u64, u64) needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let i = 0u64
+    while i < n {
+        let _d = verify_starter_dag()
+        let _s = getzeny.guard.scrub_secrets("Bearer tok_bench_secret_${i} ok")
+        i += 1u64
+    }
+    let guard_ns = std.sys.Clock.now() - t0
+
+    let spec = starter_contract_spec()
+    let t1 = std.sys.Clock.now()
+    let j = 0u64
+    while j < n {
+        let _am = getzeny.contract.gen_agent_map(spec)
+        let _oa = getzeny.contract.gen_openapi(spec)
+        j += 1u64
+    }
+    let contract_ns = std.sys.Clock.now() - t1
+
+    let reg = getzeny.observe.new_metrics_registry(256u64)
+    let ev = getzeny.observe.WideEvent {
+        timestamp_ms: 1_700_000_000_000i64,
+        level: .Info,
+        trace_id: "0123456789abcdef0123456789abcdef",
+        span_id: "0123456789abcdef",
+        surface: "http",
+        action: "GET /healthz",
+        tenant_id: cfg.project_id.clone(),
+        status_code: 200i64,
+        duration_ms: 1i64,
+        db_queries: 1i64,
+        bytes_out: 128i64,
+    }
+    let t2 = std.sys.Clock.now()
+    let k = 0u64
+    while k < n {
+        let _line = getzeny.observe.render_wide_event_json(ev)
+        getzeny.observe.record_wide_event_metrics(mut reg, ev)
+        k += 1u64
+    }
+    (guard_ns, contract_ns, std.sys.Clock.now() - t2)
+}
+
+pub fn run_bench_json(cfg: StarterConfig, iterations: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let n = if iterations == 0u64 { 100u64 } else { iterations }
+    let db = match try open_starter_db(":memory:") {
+        .Ok(d) => move d
+        .Err(_) => return "{\"ok\":false,\"error\":\"failed to open in-memory benchmark db\"}"
+    }
+    defer bsqlite.Database.close(move db)
+    let route_ns = bench_routing(mut db, cfg, n)
+    let auth_ns = bench_auth(cfg, n)
+    let jobs_ns = bench_jobs(mut db, cfg, n)
+    let (storage_ns, pay_ns) = bench_storage_payments(cfg, n)
+    let (guard_ns, contract_ns, observe_ns) = bench_guard_contract_observe(cfg, n)
+    let total_ns = route_ns + auth_ns + jobs_ns + storage_ns + pay_ns + guard_ns + contract_ns + observe_ns
+    let nf = n.to_f64()
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("iterations", n)
+    w.field_f64("us_per_op", total_ns.to_f64() / (nf * 1000.0))
+    w.field_f64("route_us_per_op", route_ns.to_f64() / (nf * 1000.0))
+    w.field_f64("auth_us_per_op", auth_ns.to_f64() / (nf * 1000.0))
+    w.field_f64("jobs_us_per_op", jobs_ns.to_f64() / (nf * 1000.0))
+    w.field_f64("storage_us_per_op", storage_ns.to_f64() / (nf * 1000.0))
+    w.field_f64("payments_us_per_op", pay_ns.to_f64() / (nf * 1000.0))
+    w.field_f64("guard_us_per_op", guard_ns.to_f64() / (nf * 1000.0))
+    w.field_f64("contract_us_per_op", contract_ns.to_f64() / (nf * 1000.0))
+    w.field_f64("observe_us_per_op", observe_ns.to_f64() / (nf * 1000.0))
+    w.end_object()
+    w.finish()
+}

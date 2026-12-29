@@ -1,0 +1,52 @@
+namespace getzeny.ui
+
+priv fn make_qa_test_png(width: u32, height: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    out.push_bytes(sig)
+    out.push_u32_be(13u32)
+    let ihdr = std.bytes.Bytes.with_capacity(17u64)
+    ihdr.push_str("IHDR")
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    let crc = bloodkit.visual.crc32_ieee(ihdr.view_of())
+    out.push_bytes(ihdr.view_of())
+    out.push_u32_be(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "ui visual_qa verifies PNG headers, RGBA diffs, and WCAG AA contrast via bloodkit.visual" {
+    let png = make_qa_test_png(1440u32, 900u32)
+    let info = match qa_verify_png_bytes(png.view_of()) {
+        .Ok(i) => i
+        .Err(_) => { assert false; return }
+    }
+    assert info.width == 1440u32 && info.height == 900u32
+
+    // Identical 2x2 RGBA buffers produce 0 changed pixels; 1 mutated pixel produces 25.00% diff.
+    let buf_a: Vec<u8> = [
+        10u8, 20u8, 30u8, 255u8, 10u8, 20u8, 30u8, 255u8,
+        10u8, 20u8, 30u8, 255u8, 10u8, 20u8, 30u8, 255u8,
+    ]
+    let buf_b = buf_a.clone()
+    let same = match qa_diff_rgba(buf_a.view_of(), buf_b.view_of(), 2u32, 2u32, 0u8) {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert same.changed_pixels == 0u64 && same.diff_pct_x100 == 0u64
+
+    buf_b[0u64] = 200u8
+    let diff = match qa_diff_rgba(buf_a.view_of(), buf_b.view_of(), 2u32, 2u32, 5u8) {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert diff.changed_pixels == 1u64 && diff.diff_pct_x100 == 2500u64
+
+    assert qa_contrast_passes_aa("#F5F6FA", "#0B0C10", false) is .Ok(true)
+    assert qa_contrast_passes_aa("#999999", "#FFFFFF", false) is .Ok(false)
+}

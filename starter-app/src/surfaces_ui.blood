@@ -1,0 +1,131 @@
+// Tier 3 (Surfaces · UI): flagship bloodui + WCAG 2.2 AA + SEO dashboard page.
+namespace starter_app
+
+priv fn query_dashboard_counts(
+    mut db: bsqlite.Database,
+    project_id: str,
+) -> (i64, i64, i64, i64, i64, i64) needs { std.sys.Fs } {
+    // Tenant-scoped totals kept exact by triggers (data_counts.blood); no per-row counting here.
+    read_dash_counts(mut db, project_id)
+}
+
+priv fn render_dashboard_cards(mut db: bsqlite.Database, cfg: StarterConfig) -> str needs { std.sys.Fs } {
+    let (users, objs, outbox, queued, done, open_errs) = query_dashboard_counts(mut db, cfg.project_id)
+    let pkg_count = all_spine_packages().len()
+    let c1 = getzeny.ui.render_kpi_card("Spine v1.0 Modules", "${pkg_count} wired", "5-tier DAG", "success", "")
+    let c2 = getzeny.ui.render_kpi_card("Queued / Done Jobs", "${queued} / ${done}", "SQLite WAL", "neutral", "")
+    let c3 = getzeny.ui.render_kpi_card("Stored Blobs", "${objs}", "HMAC Share", "neutral", "")
+    let err_tone = if open_errs == 0i64 { "success" } else { "warning" }
+    let c4 = getzeny.ui.render_kpi_card("Users / Outbox / Errors", "${users} / ${outbox} / ${open_errs}", "Observed", err_tone, "")
+    "<section class=\"gz-grid\" aria-label=\"System metrics\"><div class=\"gz-col-3\">${c1}</div><div class=\"gz-col-3\">${c2}</div><div class=\"gz-col-3\">${c3}</div><div class=\"gz-col-3\">${c4}</div></section>"
+}
+
+priv fn render_dashboard_seo_head(cfg: StarterConfig) -> str {
+    let title = "${cfg.app_name} — Spine v1.0 Reference App"
+    let desc = "Single-binary Blood application proving all 12 Spine v1.0 features on a 5-tier strict one-way DAG."
+    let base_url = "http://${cfg.host}:${cfg.port}/"
+    let og = getzeny.ui.render_open_graph_tags(bloodui.site.OpenGraphMeta {
+        title: title.clone(),
+        description: desc.clone(),
+        og_type: "website",
+        url: base_url.clone(),
+        site_name: cfg.app_name.clone(),
+    })
+    let ld = getzeny.ui.render_json_ld_software_app(getzeny.ui.SoftwareAppJsonLd {
+        name: cfg.app_name.clone(),
+        description: desc.clone(),
+        url: base_url.clone(),
+        application_category: "DeveloperApplication",
+        operating_system: "macOS, Linux, Web",
+        price: "0",
+        price_currency: "USD",
+        author: "getzeny",
+    })
+    let safe_desc = getzeny.ui.escape_html(desc)
+    let safe_url = getzeny.ui.escape_html(base_url)
+    "<meta name=\"description\" content=\"${safe_desc}\"><link rel=\"canonical\" href=\"${safe_url}\">${og}${ld}"
+}
+
+pub fn build_dashboard_seo_input(cfg: StarterConfig, html: str) -> getzeny.ui.SeoPageInput {
+    let title = "${cfg.app_name} — Spine v1.0 Reference App"
+    let desc = "Single-binary Blood application proving all 12 Spine v1.0 features on a 5-tier strict one-way DAG."
+    getzeny.ui.SeoPageInput {
+        title: title.clone(),
+        description: desc.clone(),
+        canonical_url: "http://${cfg.host}:${cfg.port}/",
+        og_title: title,
+        og_description: desc,
+        robots: "index,follow",
+        html: html.clone(),
+    }
+}
+
+/// The dashboard stylesheet and its version (a hash of the CSS). The page links
+/// /assets/starter.css?v=<version>, which changes whenever the CSS does, so browsers may cache
+/// it for a year instead of re-downloading 36 KB of styles inside every page view.
+pub fn dashboard_css(cfg: StarterConfig) -> (str, str) {
+    let css = "${getzeny.ui.render_bloodui_theme_css_by_name(cfg.ui_theme_id)}${getzeny.ui.render_theme_css(cfg.ui_theme_id)}"
+    let version = getzeny.contract.fnv64_hex(css)
+    (css, version)
+}
+
+/// The dashboard minus its live cards: (head, tail). Depends only on config, so it is cached at boot.
+pub fn render_dashboard_shell(cfg: StarterConfig, css_version: str) -> (str, str) {
+    let seo_head = render_dashboard_seo_head(cfg)
+    let help = getzeny.support.render_help_widget_markup(cfg.ui_theme_id, "/api/support")
+    let safe_name = getzeny.ui.escape_html(cfg.app_name)
+    let badge_mode = getzeny.ui.render_bloodui_badge("payments: test-locked", .Warning)
+    let badge_ver = getzeny.ui.render_bloodui_badge("v${APP_VERSION}", .Neutral)
+    let badge_dag = getzeny.ui.render_bloodui_badge("5-tier DAG", .Success)
+    let routes_card = "<section class=\"gz-card\" style=\"margin-top:20px\"><h2>Spine v1.0 Live Endpoints</h2><p style=\"color:var(--gz-text-muted);margin:8px 0 14px\">Single-binary Blood server on a 5-tier strict one-way DAG with Contract-First OpenAPI, AGENT-MAP, bloodflows, bloodui, and live observability.</p><div class=\"gz-mono\" style=\"display:grid;gap:6px;font-size:14px\"><div>GET /healthz &middot; GET /readyz &middot; GET /metrics (?format=json) &middot; GET /api/errors</div><div>GET /api/openapi.json &middot; GET /api/agent-map.json</div><div>POST /api/auth/magic-link &middot; POST /api/auth/redeem &middot; POST /api/workspaces</div><div>POST /api/jobs &middot; GET /api/jobs/stats &middot; POST /api/jobs/progress (SSE)</div><div>POST /api/storage/put &middot; POST /api/storage/share &middot; GET /api/storage/open?t=... (Range)</div><div>POST /api/flows/transition &middot; POST /api/checkout (MoneyGate) &middot; POST /api/support</div></div></section>"
+    let out = std.bytes.Bytes.with_capacity(seo_head.len() + help.len() + 2048u64)
+    out.push_str("<!doctype html><html lang=\"en\" data-theme=\"light\" data-app=\"")
+    out.push_str(getzeny.ui.escape_html(cfg.app_slug))
+    out.push_str("\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
+    out.push_str(safe_name)
+    out.push_str(" — Spine v1.0 Reference App</title>")
+    out.push_str(seo_head)
+    out.push_str("<link rel=\"stylesheet\" href=\"/assets/starter.css?v=")
+    out.push_str(css_version)
+    out.push_str("\"></head><body><a class=\"gz-skip\" href=\"#gz-main\">Skip to content</a><header class=\"gz-shell-header\"><nav class=\"gz-shell-nav\" aria-label=\"Primary\"><strong>")
+    out.push_str(safe_name)
+    out.push_str("</strong>")
+    out.push_str(badge_ver)
+    out.push_str(badge_dag)
+    out.push_str(badge_mode)
+    out.push_str("</nav><button type=\"button\" class=\"gz-btn mo-press\" data-gz-theme-toggle aria-label=\"Toggle color theme\" aria-pressed=\"false\"><span>Theme</span></button></header><main id=\"gz-main\" class=\"gz-shell-main mo-stagger\"><div style=\"margin-bottom:18px\"><h1>")
+    out.push_str(safe_name)
+    out.push_str("</h1><p style=\"color:var(--gz-text-muted);margin-top:6px\">Flagship Spine v1.0 multi-profile reference server backed by SQLite WAL, bloodui, bloodflows, and fail-closed guards.</p></div>")
+    let head = try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+    (head, "${routes_card}</main>${help}<script src=\"/assets/starter.js\" defer></script></body></html>")
+}
+
+pub fn render_dashboard_html(mut db: bsqlite.Database, cfg: StarterConfig) -> str needs { std.sys.Fs } {
+    let cards = render_dashboard_cards(mut db, cfg)
+    if !cfg.page_cache.dash_head.is_empty() {
+        return "${cfg.page_cache.dash_head}${cards}${cfg.page_cache.dash_tail}"
+    }
+    let (_, css_version) = dashboard_css(cfg)
+    let (head, tail) = render_dashboard_shell(cfg, css_version)
+    "${head}${cards}${tail}"
+}
+
+/// Fill `page_cache` once at boot so hot routes skip re-rendering static bytes.
+pub fn prime_static_pages(move cfg: StarterConfig) -> StarterConfig {
+    let out = move cfg
+    let (css, css_version) = dashboard_css(out)
+    let (head, tail) = render_dashboard_shell(out, css_version)
+    let spec = starter_contract_spec()
+    out.page_cache = StaticPages {
+        dash_head: head,
+        dash_tail: tail,
+        css: css,
+        css_version: css_version,
+        openapi_json: getzeny.contract.gen_openapi(spec),
+        agent_map_json: getzeny.contract.gen_agent_map(spec),
+    }
+    move out
+}
+
+
+pub const STARTER_CLIENT_JS: str = "(function(){var r=document.documentElement;var k='gz-theme-starter';var s=null;try{s=localStorage.getItem(k);}catch(e){}var m=s||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');r.setAttribute('data-theme',m);function sync(){var d=r.getAttribute('data-theme')==='dark';document.querySelectorAll('[data-gz-theme-toggle]').forEach(function(b){b.setAttribute('aria-pressed',d?'true':'false');});}sync();document.addEventListener('click',function(ev){var t=ev.target&&ev.target.closest?ev.target.closest('[data-gz-theme-toggle]'):null;if(!t)return;var next=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',next);try{localStorage.setItem(k,next);}catch(e){}sync();});var o=document.getElementById('gz-help-open'),d=document.getElementById('gz-help-drawer'),b=document.getElementById('gz-help-backdrop'),c=document.getElementById('gz-help-close'),x=document.getElementById('gz-help-cancel'),f=document.getElementById('gz-help-form'),st=document.getElementById('gz-help-status');if(o&&d&&f){function show(v){d.hidden=!v;if(b)b.hidden=!v;o.setAttribute('aria-expanded',v?'true':'false');if(v){var t=document.getElementById('gz-help-sum');if(t)t.focus();}else{o.focus();}}o.addEventListener('click',function(){show(true);});if(c)c.addEventListener('click',function(){show(false);});if(x)x.addEventListener('click',function(){show(false);});if(b)b.addEventListener('click',function(){show(false);});document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!d.hidden)show(false);});f.addEventListener('submit',function(e){e.preventDefault();if(st)st.textContent='Sending...';var p={project_id:d.getAttribute('data-app'),category:f.category.value,severity:f.severity.value,summary:f.summary.value,created_ms:Date.now()};fetch(d.getAttribute('data-endpoint'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)}).then(function(res){if(!res.ok)throw new Error('err');f.reset();if(st)st.textContent='Note received.';}).catch(function(){if(st)st.textContent='Could not send note.';});});}})();\n"

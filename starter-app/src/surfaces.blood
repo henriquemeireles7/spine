@@ -1,0 +1,629 @@
+// Tier 3 (Surfaces · HTTP/SSE): all Spine v1.0 HTTP endpoints, W3C traceparent,
+// Redacted secret scrubbing, wide-event JSON logging, Prometheus/JSON metrics, and errors API.
+namespace starter_app
+
+priv fn write_hex16_buf(mut buf: [u8; 32], offset: u64, val: u64) {
+    let shift: u64 = 60u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let nib = (val >> shift) & 0xFu64
+        buf[offset + i] = std.enc.hex_digit_lower(nib)
+        if shift >= 4u64 { shift -= 4u64 }
+        i += 1u64
+    }
+}
+priv fn resolve_trace_context(
+    req: getzeny.web_core.HttpRequest,
+    seq: u64,
+    now_ms: i64,
+) -> getzeny.observe.TraceContext {
+    let incoming = getzeny.web_core.get_header(req, "traceparent")
+    if !incoming.is_empty() {
+        if getzeny.observe.parse_traceparent(incoming) is .Some(ctx) {
+            return ctx
+        }
+    }
+    let s1 = now_ms.to_u64() ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    let h1 = std.hash.xxh64(req.path, s1) | 1u64
+    let h2 = std.hash.xxh64(req.method, h1 ^ 0xBF58_476D_1CE4_E5B9u64) | 1u64
+    let h3 = (h1 ^ h2.wrapping_mul(0x94D0_49BB_1331_11EBu64)) | 1u64
+    let tbuf: [u8; 32] = [0u8; 32]
+    write_hex16_buf(mut tbuf, 0u64, h1)
+    write_hex16_buf(mut tbuf, 16u64, h2)
+    let sbuf: [u8; 32] = [0u8; 32]
+    write_hex16_buf(mut sbuf, 0u64, h3)
+    getzeny.observe.TraceContext {
+        trace_id: std.text.from_utf8_lossy(tbuf[0u64..32u64]),
+        span_id: std.text.from_utf8_lossy(sbuf[0u64..16u64]),
+    }
+}
+
+priv fn with_traceparent_header(
+    move resp: getzeny.web_core.HttpResponse,
+    tp: str,
+) -> getzeny.web_core.HttpResponse {
+    let out = move resp
+    if !tp.is_empty() { out.extra_headers = "${out.extra_headers}traceparent: ${tp}\r\n" }
+    move out
+}
+
+priv fn route_readyz(mut db: bsqlite.Database, cfg: StarterConfig) -> getzeny.web_core.HttpResponse needs { std.sys.Fs } {
+    let db_ok = match try db.query("SELECT 1 FROM sqlite_master LIMIT 1") {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let detail = if db_ok { "sqlite wal query ok" } else { "sqlite query failed" }
+    getzeny.web_core.readyz_response(cfg.app_slug, db_ok, detail)
+}
+
+priv fn route_metrics(obs: StarterObservability, req: getzeny.web_core.HttpRequest) -> getzeny.web_core.HttpResponse {
+    let fmt = getzeny.web_core.query_param(req.query, "format").trim().lower()
+    if fmt == "json" {
+        return getzeny.web_core.json_response(200u16, getzeny.observe.render_metrics_json(obs.metrics))
+    }
+    getzeny.web_core.HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: "text/plain; version=0.0.4; charset=utf-8",
+        body: getzeny.observe.render_prometheus_metrics(obs.metrics),
+        cache_control: "no-store",
+    }
+}
+
+priv fn route_errors_list(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs } {
+    let lim_s = getzeny.web_core.query_param(req.query, "limit")
+    let limit = if lim_s.trim().is_empty() { 20i64 } else { parse_u64_or(lim_s, 20u64).to_i64() }
+    getzeny.web_core.json_response(200u16, getzeny.observe.error_summary_json(mut db, cfg.project_id, limit))
+}
+
+priv fn route_magic_link(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let fields = parse_body_fields(req.body)
+    let email = field_str(fields, "email", "")
+    let ws = field_str(fields, "workspace_id", "")
+    if !ws.trim().is_empty() {
+        return getzeny.web_core.error_response(403u16, "Public magic-link requests cannot specify workspace_id")
+    }
+    let ttl_s = field_i64(fields, "ttl_s", 900i64)
+    let now_s = now_epoch_s()
+    let began_tx = !db.is_in_transaction() && (try db.exec("BEGIN IMMEDIATE")).is_ok()
+    let issued = match getzeny.auth.issue_magic_link(mut db, cfg.project_id, email, "", ttl_s, now_s) {
+        .Ok(v) => v
+        .Err(e) => {
+            if began_tx && db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+            return getzeny.web_core.error_response(400u16, e)
+        }
+    }
+    let mail_cfg = getzeny.notify.default_email_provider_config("resend")
+    let mail = getzeny.notify.EmailMessage {
+        project_id: cfg.project_id.clone(),
+        to_email: issued.email_norm.clone(),
+        from_email: "noreply@getzeny.com",
+        subject: "Sign in to ${cfg.app_name}",
+        text_body: "Your one-time sign-in code for ${cfg.app_name}: ${issued.raw_token}\nIt expires in ${ttl_s / 60i64} minutes. If you did not ask for it, ignore this email.",
+        tag: "auth-magic-link",
+        idempotency_key: "magic_${issued.token_hash[0u64..24u64]}",
+    }
+    let mail_res = getzeny.notify.send_or_queue_email(mut db, mail_cfg, mail, now_s)
+    let notify_status = match mail_res {
+        .Ok(r) => r.status
+        .Err(e) => {
+            if began_tx && db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+            return getzeny.web_core.error_response(502u16, "Failed to queue sign-in email: ${e}")
+        }
+    }
+    if began_tx && db.is_in_transaction() { let _ = try db.exec("COMMIT") }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("email_norm", issued.email_norm)
+    // The raw token is the sign-in secret: it only travels by email. Echoing it back would let
+    // anyone sign in as any address, so it is returned only in loopback local development.
+    if cfg.dev_echo_tokens { w.field_str("raw_token", issued.raw_token) }
+    w.field_i64("expires_at", issued.expires_at)
+    w.field_str("notify_status", notify_status)
+    w.field_bool("dry_run", true)
+    w.end_object()
+    getzeny.web_core.json_response(201u16, w.finish())
+}
+
+priv fn route_redeem(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let fields = parse_body_fields(req.body)
+    let raw_tok = field_str(fields, "token", "")
+    let ttl_s = field_i64(fields, "session_ttl_s", 3600i64)
+    if ttl_s <= 0i64 || ttl_s > getzeny.auth.SESSION_MAX_TTL_S {
+        return getzeny.web_core.error_response(400u16, "session_ttl_s must be between 1 and 2592000 seconds")
+    }
+    let now_s = now_epoch_s()
+    let sess = match getzeny.auth.redeem_magic_link(mut db, cfg.project_id, raw_tok, cfg.signing_secret, ttl_s, now_s) {
+        .Ok(s) => s
+        .Err(e) => return getzeny.web_core.error_response(401u16, e)
+    }
+    let out = getzeny.web_core.json_response(200u16, std.json.encode(sess))
+    out.extra_headers = "Set-Cookie: ${sess.set_cookie_header}\r\n"
+    out.cache_control = "no-store"
+    out
+}
+
+priv fn extract_bearer(auth_header: str) -> Option<str> {
+    let trimmed = auth_header.trim()
+    if trimmed.len() <= 7u64 { return .None }
+    let head = getzeny.web_core.ascii_lower_str(trimmed[0u64..7u64].clone())
+    if head != "bearer " { return .None }
+    let tok = trimmed[7u64..trimmed.len()].trim()
+    if tok.is_empty() { .None } else { .Some(tok) }
+}
+
+priv fn authenticate_caller(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+    now_s: i64,
+) -> Option<str> needs { std.sys.Fs } {
+    if getzeny.web_core.extract_cookie(req.cookie_header, getzeny.auth.SESSION_COOKIE_NAME) is .Some(ck) {
+        if getzeny.web_core.verify_session_token(cfg.signing_secret, ck, now_s) is .Some(claims) {
+            if claims.project_id == cfg.project_id { return .Some(claims.subject) }
+        }
+    }
+    if extract_bearer(req.auth_header) is .Some(tok) {
+        if getzeny.web_core.verify_session_token(cfg.signing_secret, tok, now_s) is .Some(claims) {
+            if claims.project_id == cfg.project_id { return .Some(claims.subject) }
+        }
+        if getzeny.auth.verify_api_key(mut db, cfg.project_id, tok, "workspaces:write", now_s) is .Ok(principal) {
+            return .Some(principal.key_id)
+        }
+    }
+    .None
+}
+
+/// Finds the contract route for a request (boot-compiled table, or compiled on the spot in tests).
+priv fn lookup_gate(cfg: StarterConfig, method: str, path: str) -> Option<getzeny.contract.RouteGate> {
+    if cfg.route_gates.is_empty() {
+        return getzeny.contract.find_route_gate(getzeny.contract.compile_route_gates(starter_contract_spec()), method, path)
+    }
+    getzeny.contract.find_route_gate(cfg.route_gates, method, path)
+}
+
+priv enum GateOutcome {
+    Allowed(Option<str>, str),
+    Denied(getzeny.web_core.HttpResponse, str),
+}
+
+/// Contract route gate: every request is checked against the auth_role its contract action
+/// declares before any handler runs, so a handler that forgets its own check cannot fail open.
+/// Routes missing from the contract are refused (404) instead of reaching a handler.
+priv fn gate_request(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> GateOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let gate = match lookup_gate(cfg, req.method, req.path) {
+        .Some(g) => g
+        .None => return .Denied(
+            getzeny.web_core.error_response(404u16, "Route not found: ${req.method} ${req.path}"),
+            "${req.method} (unmatched)",
+        )
+    }
+    let action_key = "${gate.method} ${gate.path}"
+    if gate.auth_role == "public" { return .Allowed(.None, action_key) }
+    let caller = match authenticate_caller(mut db, cfg, req, now_epoch_s()) {
+        .Some(id) => id
+        .None => return .Denied(
+            getzeny.web_core.error_response(401u16, "Authentication required (session cookie or Bearer token)"),
+            action_key,
+        )
+    }
+    if getzeny.contract.contract_role_allows(gate.auth_role, "member") {
+        return .Allowed(.Some(caller), action_key)
+    }
+    .Denied(getzeny.web_core.error_response(403u16, "Your role cannot call ${req.method} ${req.path}"), action_key)
+}
+
+priv fn route_create_workspace(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+    authed_caller: Option<str>,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now_s = now_epoch_s()
+    let owner_id = match authed_caller {
+        .Some(id) => id
+        .None => match authenticate_caller(mut db, cfg, req, now_s) {
+            .Some(id) => id
+            .None => return getzeny.web_core.error_response(401u16, "Authentication required (session cookie or Bearer token)")
+        }
+    }
+    let scope = match try verify_workspace_tenant_scope(cfg.project_id, owner_id, "member", true) {
+        .Ok(s) => s
+        .Err(err) => return spine_error_response(err)
+    }
+    let fields = parse_body_fields(req.body)
+    let req_tenant = field_str(fields, "tenant_id", "")
+    let tenant_check = try assert_workspace_tenant_access(scope, req_tenant)
+    if tenant_check is .Err(err) {
+        return spine_error_response(err)
+    }
+    let slug = field_str(fields, "slug", "")
+    let name = field_str(fields, "name", "")
+    let kind = field_str(fields, "kind", "team")
+    match getzeny.auth.create_workspace(mut db, scope.tenant_id.as_str(), scope.actor_id.as_str(), slug, name, kind, now_s) {
+        .Ok(ws) => getzeny.web_core.json_response(201u16, std.json.encode(ws))
+        .Err(e) => getzeny.web_core.error_response(400u16, e)
+    }
+}
+
+priv fn route_jobs_enqueue(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let fields = parse_body_fields(req.body)
+    let job_req = getzeny.jobs.EnqueueRequest {
+        project_id: cfg.project_id.clone(),
+        queue: field_str(fields, "queue", "default"),
+        kind: field_str(fields, "kind", ""),
+        payload_json: field_str(fields, "payload_json", "{}"),
+        idempotency_key: field_str(fields, "idempotency_key", ""),
+        priority: field_i64(fields, "priority", 0i64),
+    }
+    match getzeny.jobs.enqueue_job(mut db, job_req, getzeny.web_core.now_ms()) {
+        .Ok(rec) => getzeny.web_core.json_response(201u16, std.json.encode(rec))
+        .Err(e) => getzeny.web_core.error_response(400u16, e)
+    }
+}
+
+priv fn route_jobs_stats(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs } {
+    let q = getzeny.web_core.query_param(req.query, "queue")
+    let queue_name = if q.trim().is_empty() { "default" } else { q.trim() }
+    let stats = getzeny.jobs.queue_stats(mut db, cfg.project_id, queue_name)
+    getzeny.web_core.json_response(200u16, std.json.encode(stats))
+}
+
+priv fn route_jobs_progress(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let fields = parse_body_fields(req.body)
+    let job_id = field_str(fields, "job_id", "")
+    let pct = field_i64(fields, "progress_pct", 0i64)
+    let msg = field_str(fields, "progress_msg", "working")
+    match getzeny.jobs.update_progress(mut db, cfg.project_id, job_id, pct, msg, getzeny.web_core.now_ms()) {
+        .Ok(frame) => getzeny.web_core.HttpResponse {
+            status: 200u16,
+            status_text: "OK",
+            content_type: "text/event-stream; charset=utf-8",
+            body: "retry: 3000\n${frame}",
+            cache_control: "no-cache",
+            is_sse: true,
+        }
+        .Err(e) => getzeny.web_core.error_response(400u16, e)
+    }
+}
+
+priv fn route_storage_put(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let fields = parse_body_fields(req.body)
+    let filename = field_str(fields, "filename", "upload.txt")
+    let ct = field_str(fields, "content_type", "text/plain")
+    let content = field_str(fields, "content", "")
+    let data = std.bytes.of_str(content)
+    let scfg = storage_config_from(cfg)
+    match getzeny.storage.put_blob_local(mut db, scfg, cfg.project_id, filename, ct, data.view_of(), getzeny.web_core.now_ms()) {
+        .Ok(obj) => getzeny.web_core.json_response(201u16, std.json.encode(obj))
+        .Err(e) => storage_error(e, if e == "object exceeds max_object_bytes limit" { 413u16 } else { 400u16 })
+    }
+}
+
+priv fn route_storage_share(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let fields = parse_body_fields(req.body)
+    let object_id = field_str(fields, "object_id", "")
+    let ttl_s = field_i64(fields, "ttl_s", 3600i64)
+    let max_dl = field_i64(fields, "max_downloads", 5i64)
+    let scfg = storage_config_from(cfg)
+    match getzeny.storage.create_share_link(mut db, scfg, cfg.project_id, object_id, ttl_s, max_dl, now_epoch_s()) {
+        .Ok(grant) => getzeny.web_core.json_response(201u16, std.json.encode(grant))
+        .Err(e) => storage_error(e, if e == "object not found" { 404u16 } else { 400u16 })
+    }
+}
+
+priv fn route_storage_open(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let tok = getzeny.web_core.query_param(req.query, "t")
+    if tok.trim().is_empty() {
+        return getzeny.web_core.error_response(400u16, "Missing share token query parameter t")
+    }
+    let scfg = storage_config_from(cfg)
+    let obj = match getzeny.storage.verify_and_consume_share(mut db, scfg, tok, now_epoch_s()) {
+        .Ok(o) => o
+        .Err(e) => return storage_error(e, 403u16)
+    }
+    // The share was valid, so a missing or corrupt blob is lost data on our side: 500.
+    match getzeny.storage.read_verified_blob(scfg, obj) {
+        .Ok(raw) => getzeny.web_core.range_bytes_response(raw.view_of(), obj.content_type, getzeny.web_core.get_header(req, "range"))
+        .Err(e) => getzeny.web_core.error_response(500u16, e)
+    }
+}
+
+// Storage faults on our side (disk, database, config) answer 500 so they are tracked;
+// caller mistakes keep their 4xx status and cost no error row.
+priv fn storage_error(msg: str, client_status: u16) -> getzeny.web_core.HttpResponse {
+    let status = if getzeny.storage.storage_error_is_server_fault(msg) { 500u16 } else { client_status }
+    getzeny.web_core.error_response(status, msg)
+}
+
+
+priv fn route_support(
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    let fields = parse_body_fields(req.body)
+    let now_ms = getzeny.web_core.now_ms()
+    let ts_u64 = if now_ms > 0i64 { now_ms.to_u64() } else { 1u64 }
+    let ticket_id = field_str(fields, "id", "sup_${ts_u64}")
+    let ticket = getzeny.support.SupportTicket {
+        id: ticket_id.clone(),
+        project_id: cfg.project_id.clone(),
+        category: field_str(fields, "category", "bug"),
+        severity: field_str(fields, "severity", "normal"),
+        summary: field_str(fields, "summary", ""),
+        created_ms: ts_u64,
+    }
+    let mcp_json = try {
+        getzeny.support.ticket_to_freewill_mcp_json(ticket)?
+    } catch {
+        err => return getzeny.web_core.error_response(400u16, "Invalid support ticket: ${err}")
+    }
+    let seed = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${cfg.project_id}|${ticket_id}|${ts_u64}").view_of()))
+    let span_jsonl = getzeny.otel.format_span_jsonl(getzeny.otel.OtelSpan {
+        trace_id: seed[0u64..32u64].clone(),
+        span_id: seed[32u64..48u64].clone(),
+        project_id: cfg.project_id.clone(),
+        name: "starter.support.intake",
+        start_ms: ts_u64,
+        duration_ms: 1u64,
+        status: "ok",
+        attrs: "ticket=${ticket_id} category=${ticket.category} summary=${ticket.summary}",
+    })
+    let push_req = getzeny.connectors.build_freewill_support_push("https://freewill.getzeny.com/mcp", "", mcp_json, true)
+    let push_res = getzeny.connectors.execute_outbound(push_req)
+    let w = std.json.Writer.with_capacity(mcp_json.len() + span_jsonl.len() + 256u64)
+    w.begin_object()
+    w.field_bool("ok", push_res.ok)
+    w.field_str("ticket_id", ticket_id)
+    w.field_bool("dry_run", push_res.dry_run)
+    try { w.field_raw("mcp_payload", mcp_json)? } catch { std.json.Bad { .. } => w.field_str("mcp_payload", mcp_json) }
+    try { w.field_raw("otel_span", span_jsonl)? } catch { std.json.Bad { .. } => w.field_str("otel_span", span_jsonl) }
+    w.end_object()
+    getzeny.web_core.json_response(201u16, w.finish())
+}
+
+/// Live SEO self-audit of the rendered dashboard (title, description, canonical, OG, robots, HTML hygiene).
+priv fn route_seo_audit(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+) -> getzeny.web_core.HttpResponse needs { std.sys.Fs } {
+    let html = render_dashboard_html(mut db, cfg)
+    let rep = getzeny.ui.audit_page_seo(build_dashboard_seo_input(cfg, html))
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_bool("ok", rep.ok)
+    w.field_u64("score", rep.score)
+    w.field_u64("error_count", rep.error_count)
+    w.field_u64("warning_count", rep.warning_count)
+    w.key("findings")
+    w.begin_array()
+    for f in rep.findings {
+        w.begin_object()
+        w.field_str("code", f.code)
+        w.field_str("violation", f.violation)
+        w.field_str("fix", f.fix)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    getzeny.web_core.json_response(200u16, w.finish())
+}
+
+/// Serves the dashboard stylesheet. Only the current version (?v=<hash>) may be cached for a
+/// year; any other version still gets the current CSS but uncached, so a page left open across
+/// a deploy keeps its styles and no old URL pins new content.
+priv fn route_dashboard_css(cfg: StarterConfig, query: str) -> getzeny.web_core.HttpResponse {
+    let (css, version) = if cfg.page_cache.css_version.is_empty() {
+        dashboard_css(cfg)
+    } else {
+        (cfg.page_cache.css.clone(), cfg.page_cache.css_version.clone())
+    }
+    let current = getzeny.web_core.query_param(query, "v") == version
+    getzeny.web_core.HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: "text/css; charset=utf-8",
+        body: css,
+        cache_control: if current { "public, max-age=31536000, immutable" } else { "no-cache" },
+    }
+}
+
+priv fn cached_or(cached: str, build: () -> str) -> str {
+    if cached.is_empty() { build() } else { cached.clone() }
+}
+
+priv fn route_api_get(
+    mut db: bsqlite.Database,
+    obs: StarterObservability,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+    now_ms: i64,
+) -> Option<getzeny.web_core.HttpResponse> needs { std.sys.Fs, std.sys.Clock } {
+    if req.path == "/" { return .Some(getzeny.web_core.html_response(200u16, render_dashboard_html(mut db, cfg))) }
+    if req.path == "/api/seo-audit" { return .Some(route_seo_audit(mut db, cfg)) }
+    if req.path == "/assets/starter.js" {
+        return .Some(getzeny.web_core.HttpResponse {
+            status: 200u16,
+            status_text: "OK",
+            content_type: "application/javascript; charset=utf-8",
+            body: STARTER_CLIENT_JS,
+            cache_control: "public, max-age=3600",
+        })
+    }
+    if req.path == "/assets/starter.css" { return .Some(route_dashboard_css(cfg, req.query)) }
+    if req.path == "/healthz" { return .Some(getzeny.web_core.healthz_response(cfg.app_slug, APP_VERSION, now_ms - cfg.started_ms)) }
+    if req.path == "/readyz" { return .Some(route_readyz(mut db, cfg)) }
+    if req.path == "/metrics" { return .Some(route_metrics(obs, req)) }
+    if req.path == "/api/errors" { return .Some(route_errors_list(mut db, cfg, req)) }
+    if req.path == "/api/openapi.json" { return .Some(getzeny.web_core.json_response(200u16, cached_or(cfg.page_cache.openapi_json, { => getzeny.contract.gen_openapi(starter_contract_spec()) }))) }
+    if req.path == "/api/agent-map.json" { return .Some(getzeny.web_core.json_response(200u16, cached_or(cfg.page_cache.agent_map_json, { => getzeny.contract.gen_agent_map(starter_contract_spec()) }))) }
+    if req.path == "/api/jobs/stats" { return .Some(route_jobs_stats(mut db, cfg, req)) }
+    if req.path == "/api/storage/open" { return .Some(route_storage_open(mut db, cfg, req)) }
+    .None
+}
+
+priv fn route_api_post_auth_jobs(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+    authed_caller: Option<str>,
+) -> Option<getzeny.web_core.HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if req.path == "/api/auth/magic-link" { return .Some(route_magic_link(mut db, cfg, req)) }
+    if req.path == "/api/auth/redeem" { return .Some(route_redeem(mut db, cfg, req)) }
+    if req.path == "/api/workspaces" { return .Some(route_create_workspace(mut db, cfg, req, authed_caller)) }
+    if req.path == "/api/jobs" { return .Some(route_jobs_enqueue(mut db, cfg, req)) }
+    if req.path == "/api/jobs/progress" { return .Some(route_jobs_progress(mut db, cfg, req)) }
+    .None
+}
+
+priv fn route_api_post(
+    mut db: bsqlite.Database,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+    authed_caller: Option<str>,
+) -> Option<getzeny.web_core.HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if route_api_post_auth_jobs(mut db, cfg, req, authed_caller.clone()) is .Some(r) { return .Some(r) }
+    if req.path == "/api/storage/put" { return .Some(route_storage_put(mut db, cfg, req)) }
+    if req.path == "/api/storage/share" { return .Some(route_storage_share(mut db, cfg, req)) }
+    if req.path == "/api/flows/transition" { return .Some(flow_transition_action_for_actor(cfg, req.body, authed_caller)) }
+    if req.path == "/api/checkout" { return .Some(checkout_action(cfg, req.body)) }
+    if req.path == "/api/support" { return .Some(route_support(cfg, req)) }
+    .None
+}
+
+priv fn execute_http_route(
+    mut db: bsqlite.Database,
+    obs: StarterObservability,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+    now_ms: i64,
+) -> (getzeny.web_core.HttpResponse, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let (authed_caller, action_key) = match gate_request(mut db, cfg, req) {
+        .Denied(denied, act) => return (denied, act)
+        .Allowed(caller, act) => (caller, act)
+    }
+    if req.method == "GET" || req.method == "HEAD" {
+        let resp = match route_api_get(mut db, obs, cfg, req, now_ms) {
+            .Some(r) => r
+            .None => getzeny.web_core.error_response(404u16, "Route not found: ${req.method} ${req.path}")
+        }
+        return (resp, action_key)
+    }
+    if req.method == "POST" {
+        let resp = match getzeny.web_core.check_same_origin_mutation(req, "") {
+            .Err(csrf_err) => csrf_err
+            .Ok(_) => match route_api_post(mut db, cfg, req, authed_caller) {
+                .Some(r) => r
+                .None => getzeny.web_core.error_response(404u16, "Route not found: ${req.method} ${req.path}")
+            }
+        }
+        return (resp, action_key)
+    }
+    (getzeny.web_core.error_response(404u16, "Route not found: ${req.method} ${req.path}"), action_key)
+}
+
+priv fn finalize_observed_request(
+    mut db: bsqlite.Database,
+    mut obs: StarterObservability,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+    move resp: getzeny.web_core.HttpResponse,
+    action: str,
+    trace: getzeny.observe.TraceContext,
+    start_ms: i64,
+) -> (getzeny.web_core.HttpResponse, str) needs { std.sys.Fs, std.sys.Clock } {
+    let end_ms = getzeny.web_core.now_ms()
+    let dur_ms = if end_ms > start_ms { end_ms - start_ms } else { 0i64 }
+    let auth_redacted = redact_secret(req.auth_header)
+    let auth_log = if getzeny.guard.Redacted.is_empty(auth_redacted) { "none" } else { getzeny.guard.Redacted.to_log_str(auth_redacted) }
+    let lvl = if resp.status >= 500u16 { getzeny.observe.LogLevel.Error } else if resp.status >= 400u16 { getzeny.observe.LogLevel.Warn } else { getzeny.observe.LogLevel.Info }
+    let err_code = if resp.status >= 400u16 { "HTTP_${resp.status}" } else { "" }
+    let ev = getzeny.observe.WideEvent {
+        timestamp_ms: start_ms,
+        level: lvl,
+        trace_id: trace.trace_id.clone(),
+        span_id: trace.span_id.clone(),
+        surface: "http",
+        action: action.clone(),
+        tenant_id: cfg.project_id.clone(),
+        status_code: resp.status.to_i64(),
+        duration_ms: dur_ms,
+        db_queries: 1i64,
+        bytes_out: getzeny.web_core.response_body_len(resp).to_i64(),
+        error_code: err_code.clone(),
+        fields: [
+            getzeny.observe.LogField { key: "auth", value: auth_log },
+            getzeny.observe.LogField { key: "query", value: req.query.clone() },
+            getzeny.observe.LogField { key: "error_detail", value: if resp.status >= 400u16 { resp.body.clone() } else { "" } },
+        ],
+    }
+    let log_line = getzeny.observe.render_wide_event_json(ev)
+    getzeny.observe.record_wide_event_metrics(mut obs.metrics, ev)
+    obs.last_wide_event = log_line.clone()
+    // Only server faults (5xx) become tracked errors. Client mistakes (bad input, missing auth,
+    // unknown routes, bot probes) stay in the log line and the 4xx metrics: storing them made
+    // every junk request a database write (~9x the CPU of a health check) and buried real faults.
+    if resp.status >= 500u16 {
+        record_observed_error(mut db, mut obs, err_code, "http", resp.body, "http", action, trace.trace_id, cfg.project_id, "Find this trace_id in the server log", end_ms)
+    }
+    let tp = getzeny.observe.format_traceparent(trace)
+    (with_traceparent_header(move resp, tp), log_line)
+}
+
+/// Handles an HTTP request while updating live observability metrics, SQLite WAL error tracking,
+/// W3C `traceparent` headers, OTel span emission, and returning the secret-scrubbed wide-event JSON log line.
+pub fn handle_request_observed(
+    mut db: bsqlite.Database,
+    mut obs: StarterObservability,
+    cfg: StarterConfig,
+    req: getzeny.web_core.HttpRequest,
+) -> (getzeny.web_core.HttpResponse, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let start_ms = getzeny.web_core.now_ms()
+    obs.request_seq += 1u64
+    let trace = resolve_trace_context(req, obs.request_seq, start_ms)
+    let (resp, action) = execute_http_route(mut db, obs, cfg, req, start_ms)
+    let span_status = if resp.status < 500u16 { "ok" } else { "error" }
+    emit_span_if_enabled(cfg, "http.request", span_status, start_ms)
+    finalize_observed_request(mut db, mut obs, cfg, req, move resp, action, trace, start_ms)
+}

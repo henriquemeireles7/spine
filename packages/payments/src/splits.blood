@@ -1,0 +1,338 @@
+namespace getzeny.payments
+
+// ---------------------------------------------------------------------------
+// Affiliate & Creator Split Ledger (Integer-Cent Exact Reconciliation)
+// ---------------------------------------------------------------------------
+
+priv const MAX_SAFE_SPLIT_CENTS: i64 = 900_000_000_000_000i64
+priv const BPS_DENOMINATOR: i64 = 10_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct SplitInput {
+    pub project_id: str
+    pub split_id: str
+    pub charge_id: str
+    pub affiliate_code: str = ""
+    pub ad_key: str = ""
+    pub currency: str = "USD"
+    pub gross_cents: i64
+    pub tax_cents: i64
+    pub stripe_fee_cents: i64
+    pub creator_bps: i64
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SplitRecord {
+    pub project_id: str
+    pub split_id: str
+    pub charge_id: str
+    pub affiliate_code: str
+    pub ad_key: str
+    pub currency: str
+    pub gross_cents: i64
+    pub tax_cents: i64
+    pub stripe_fee_cents: i64
+    pub net_cents: i64
+    pub creator_bps: i64
+    pub creator_cents: i64
+    pub platform_cents: i64
+    pub disputed: bool
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SplitResult {
+    pub ok: bool
+    pub duplicate: bool = false
+    pub error_code: str = ""
+    pub error_message: str = ""
+    pub record: Option<SplitRecord> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LedgerReconciliation {
+    pub project_id: str
+    pub row_count: i64
+    pub total_gross_cents: i64
+    pub total_tax_cents: i64
+    pub total_stripe_fee_cents: i64
+    pub total_net_cents: i64
+    pub total_creator_cents: i64
+    pub total_platform_cents: i64
+    pub drift_cents: i64
+    pub balanced: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AttributionSummary {
+    pub project_id: str
+    pub key: str
+    pub split_count: i64
+    pub gross_cents: i64
+    pub net_cents: i64
+    pub creator_cents: i64
+    pub platform_cents: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BatchSplitSummary {
+    pub inserted: i64
+    pub duplicates: i64
+    pub rejected: i64
+}
+
+priv fn validate_split_input(inp: SplitInput) -> Option<(str, str)> {
+    if !is_valid_project_id(inp.project_id) {
+        return .Some(("INVALID_PROJECT_ID", "project_id is invalid"))
+    }
+    if inp.split_id.trim().is_empty() || inp.charge_id.trim().is_empty() {
+        return .Some(("EMPTY_REQUIRED_FIELD", "split_id and charge_id are required"))
+    }
+    if !is_valid_currency(inp.currency) {
+        return .Some(("INVALID_CURRENCY", "currency must be a 3-letter uppercase ISO code"))
+    }
+    if inp.gross_cents <= 0i64 || inp.gross_cents > MAX_SAFE_SPLIT_CENTS {
+        return .Some(("INVALID_GROSS", "gross_cents must be positive and within safe bounds"))
+    }
+    if inp.tax_cents < 0i64 || inp.stripe_fee_cents < 0i64 {
+        return .Some(("NEGATIVE_DEDUCTION", "tax_cents and stripe_fee_cents must be >= 0"))
+    }
+    if inp.tax_cents > inp.gross_cents || inp.stripe_fee_cents > inp.gross_cents - inp.tax_cents {
+        return .Some(("DEDUCTIONS_EXCEED_GROSS", "tax_cents + stripe_fee_cents cannot exceed gross_cents"))
+    }
+    if inp.creator_bps < 0i64 || inp.creator_bps > BPS_DENOMINATOR {
+        return .Some(("INVALID_BPS", "creator_bps must be in 0..=10000"))
+    }
+    .None
+}
+
+pub fn compute_affiliate_split(inp: SplitInput) -> SplitResult {
+    if validate_split_input(inp) is .Some((code, msg)) {
+        return SplitResult { ok: false, error_code: code, error_message: msg }
+    }
+    let net_cents = inp.gross_cents - inp.tax_cents - inp.stripe_fee_cents
+    let creator_cents = (net_cents * inp.creator_bps) / BPS_DENOMINATOR
+    let platform_cents = net_cents - creator_cents
+    let rec = SplitRecord {
+        project_id: inp.project_id.clone(),
+        split_id: inp.split_id.clone(),
+        charge_id: inp.charge_id.clone(),
+        affiliate_code: inp.affiliate_code.clone(),
+        ad_key: inp.ad_key.clone(),
+        currency: inp.currency.clone(),
+        gross_cents: inp.gross_cents,
+        tax_cents: inp.tax_cents,
+        stripe_fee_cents: inp.stripe_fee_cents,
+        net_cents: net_cents,
+        creator_bps: inp.creator_bps,
+        creator_cents: creator_cents,
+        platform_cents: platform_cents,
+        disputed: false,
+        created_at: inp.created_at,
+    }
+    SplitResult { ok: true, record: .Some(rec) }
+}
+
+priv const SPLIT_COLS: str = "project_id, split_id, charge_id, affiliate_code, ad_key, currency, gross_cents, tax_cents, stripe_fee_cents, net_cents, creator_bps, creator_cents, platform_cents, disputed, created_at"
+
+priv fn insert_split_record(
+    mut db: bsqlite.Database,
+    rec: SplitRecord,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR IGNORE INTO pay_affiliate_splits (${SPLIT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(rec.project_id), sql_text(rec.split_id), sql_text(rec.charge_id),
+        sql_text(rec.affiliate_code), sql_text(rec.ad_key), sql_text(rec.currency),
+        sql_int(rec.gross_cents), sql_int(rec.tax_cents), sql_int(rec.stripe_fee_cents),
+        sql_int(rec.net_cents), sql_int(rec.creator_bps), sql_int(rec.creator_cents),
+        sql_int(rec.platform_cents), sql_bool(rec.disputed), sql_int(rec.created_at),
+    ]
+    db.exec_params(sql, params)?
+}
+
+pub fn record_affiliate_split(
+    mut db: bsqlite.Database,
+    inp: SplitInput,
+) -> SplitResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let computed = compute_affiliate_split(inp)
+    if !computed.ok {
+        return computed
+    }
+    let rec = match computed.record {
+        .Some(r) => r
+        .None => { return SplitResult { ok: false, error_code: "INTERNAL", error_message: "missing split record" } }
+    }
+    let inserted = insert_split_record(mut db, rec)?
+    if inserted == 0i64 {
+        return SplitResult { ok: true, duplicate: true, record: .Some(rec) }
+    }
+    SplitResult { ok: true, duplicate: false, record: .Some(rec) }
+}
+
+priv fn bind_split_stmt(mut st: bsqlite.Statement, rec: SplitRecord) fails { bsqlite.Error } {
+    st.bind(1u32, sql_text(rec.project_id))?
+    st.bind(2u32, sql_text(rec.split_id))?
+    st.bind(3u32, sql_text(rec.charge_id))?
+    st.bind(4u32, sql_text(rec.affiliate_code))?
+    st.bind(5u32, sql_text(rec.ad_key))?
+    st.bind(6u32, sql_text(rec.currency))?
+    st.bind(7u32, sql_int(rec.gross_cents))?
+    st.bind(8u32, sql_int(rec.tax_cents))?
+    st.bind(9u32, sql_int(rec.stripe_fee_cents))?
+    st.bind(10u32, sql_int(rec.net_cents))?
+    st.bind(11u32, sql_int(rec.creator_bps))?
+    st.bind(12u32, sql_int(rec.creator_cents))?
+    st.bind(13u32, sql_int(rec.platform_cents))?
+    st.bind(14u32, sql_bool(rec.disputed))?
+    st.bind(15u32, sql_int(rec.created_at))?
+}
+
+pub fn record_affiliate_splits_batch(
+    mut db: bsqlite.Database,
+    items: Vec<SplitInput>,
+) -> BatchSplitSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    let began = begin_tx(mut db)
+    let sql = "INSERT OR IGNORE INTO pay_affiliate_splits (${SPLIT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let st_res = try db.prepare(sql)
+    let st = match move st_res {
+        .Ok(s) => s
+        .Err(e) => {
+            end_tx(mut db, began, false)
+            fail e
+        }
+    }
+    let res = try {
+        let inserted: i64 = 0i64
+        let duplicates: i64 = 0i64
+        let rejected: i64 = 0i64
+        for item in items {
+            let computed = compute_affiliate_split(item)
+            if !computed.ok {
+                rejected += 1i64
+                continue
+            }
+            if computed.record is .Some(rec) {
+                bind_split_stmt(mut st, rec)?
+                let _ = st.step(mut db)?
+                let changed = db.changes()
+                st.reset(mut db)?
+                if changed == 0i64 {
+                    duplicates += 1i64
+                } else {
+                    inserted += 1i64
+                }
+            }
+        }
+        BatchSplitSummary { inserted: inserted, duplicates: duplicates, rejected: rejected }
+    }
+    finish_stmt(move st, mut db)
+    match res {
+        .Ok(summary) => {
+            end_tx(mut db, began, true)
+            summary
+        }
+        .Err(e) => {
+            end_tx(mut db, began, false)
+            fail e
+        }
+    }
+}
+
+pub fn reconcile_project_ledger(
+    mut db: bsqlite.Database,
+    project_id: str,
+) -> LedgerReconciliation needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id)]
+    let rs = db.query_params(
+        "SELECT COUNT(*), COALESCE(SUM(gross_cents), 0), COALESCE(SUM(tax_cents), 0), COALESCE(SUM(stripe_fee_cents), 0), COALESCE(SUM(net_cents), 0), COALESCE(SUM(creator_cents), 0), COALESCE(SUM(platform_cents), 0) FROM pay_affiliate_splits WHERE project_id = ?",
+        params,
+    )?
+    if rs.rows.is_empty() {
+        return LedgerReconciliation {
+            project_id: project_id.clone(),
+            row_count: 0i64,
+            total_gross_cents: 0i64,
+            total_tax_cents: 0i64,
+            total_stripe_fee_cents: 0i64,
+            total_net_cents: 0i64,
+            total_creator_cents: 0i64,
+            total_platform_cents: 0i64,
+            drift_cents: 0i64,
+            balanced: true,
+        }
+    }
+    let row = rs.rows[0u64]
+    let row_count = row_i64(row, 0u64)
+    let gross = row_i64(row, 1u64)
+    let tax = row_i64(row, 2u64)
+    let fee = row_i64(row, 3u64)
+    let net = row_i64(row, 4u64)
+    let creator = row_i64(row, 5u64)
+    let platform = row_i64(row, 6u64)
+    let expected_net = gross - tax - fee
+    let split_sum = creator + platform
+    let total_drift = abs_i64(net - expected_net) + abs_i64(split_sum - net)
+    LedgerReconciliation {
+        project_id: project_id.clone(),
+        row_count: row_count,
+        total_gross_cents: gross,
+        total_tax_cents: tax,
+        total_stripe_fee_cents: fee,
+        total_net_cents: net,
+        total_creator_cents: creator,
+        total_platform_cents: platform,
+        drift_cents: total_drift,
+        balanced: total_drift == 0i64,
+    }
+}
+
+priv fn sum_splits_where(
+    mut db: bsqlite.Database,
+    project_id: str,
+    col_name: str,
+    key: str,
+) -> AttributionSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(key)]
+    let rs = db.query_params(
+        "SELECT COUNT(*), COALESCE(SUM(gross_cents), 0), COALESCE(SUM(net_cents), 0), COALESCE(SUM(creator_cents), 0), COALESCE(SUM(platform_cents), 0) FROM pay_affiliate_splits WHERE project_id = ? AND ${col_name} = ?",
+        params,
+    )?
+    if rs.rows.is_empty() {
+        return AttributionSummary {
+            project_id: project_id.clone(),
+            key: key.clone(),
+            split_count: 0i64,
+            gross_cents: 0i64,
+            net_cents: 0i64,
+            creator_cents: 0i64,
+            platform_cents: 0i64,
+        }
+    }
+    let row = rs.rows[0u64]
+    AttributionSummary {
+        project_id: project_id.clone(),
+        key: key.clone(),
+        split_count: row_i64(row, 0u64),
+        gross_cents: row_i64(row, 1u64),
+        net_cents: row_i64(row, 2u64),
+        creator_cents: row_i64(row, 3u64),
+        platform_cents: row_i64(row, 4u64),
+    }
+}
+
+pub fn sum_splits_by_affiliate(
+    mut db: bsqlite.Database,
+    project_id: str,
+    affiliate_code: str,
+) -> AttributionSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    sum_splits_where(mut db, project_id, "affiliate_code", affiliate_code)?
+}
+
+pub fn sum_splits_by_ad_key(
+    mut db: bsqlite.Database,
+    project_id: str,
+    ad_key: str,
+) -> AttributionSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    sum_splits_where(mut db, project_id, "ad_key", ad_key)?
+}

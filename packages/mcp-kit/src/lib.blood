@@ -1,0 +1,178 @@
+namespace getzeny.mcp_kit
+
+@derive(std.Json, Eq, Show)
+pub struct CliError {
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CliFlags {
+    pub command: str = ""
+    pub dry_run: bool = false
+    pub json: bool = false
+    pub positionals: Vec<str> = []
+}
+
+pub fn package_name() -> str {
+    "getzeny.mcp_kit"
+}
+
+pub fn format_doctor_json(app: str, mode: str) -> str {
+    let w = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("app", app)
+    w.field_str("mode", mode)
+    w.field_bool("money_gated", true)
+    w.end_object()
+    w.finish()
+}
+
+pub fn format_cli_error_json(err: CliError) -> str {
+    let w = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.key("error")
+    w.begin_object()
+    w.field_str("violation", err.violation)
+    w.field_str("why", err.why)
+    w.field_str("fix", err.fix)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn has_flag(args: [str], flag: str) -> bool {
+    for arg in args {
+        if arg == "--" { return false }
+        if arg == flag { return true }
+    }
+    false
+}
+
+pub fn flag_value(args: [str], key: str) -> Option<str> {
+    let eq_prefix = "${key}="
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" { return .None }
+        if arg == key {
+            if i + 1u64 >= args.len() { return .None }
+            let next = args[i + 1u64]
+            if next.starts_with("--") { return .None }
+            return .Some(next.clone())
+        }
+        if arg.starts_with(eq_prefix) {
+            return .Some(arg[eq_prefix.len()..arg.len()].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn parse_cli_flags(args: [str]) -> CliFlags {
+    let flags = CliFlags {}
+    let past_sep = false
+    for arg in args {
+        if !past_sep && arg == "--" {
+            past_sep = true
+            continue
+        }
+        if !past_sep && arg == "--dry-run" {
+            flags.dry_run = true
+            continue
+        }
+        if !past_sep && arg == "--json" {
+            flags.json = true
+            continue
+        }
+        if !past_sep && arg.starts_with("--") {
+            continue
+        }
+        if flags.command.is_empty() {
+            flags.command = arg.clone()
+        } else {
+            flags.positionals.push(arg.clone())
+        }
+    }
+    flags
+}
+
+priv fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(s.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+priv fn run_money_check_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let gate = default_money_gate()
+    // The expected founder token comes only from the environment, never from argv,
+    // so a caller cannot approve its own spend by passing any --approval-token.
+    if std.sys.Env.var("SPINE_FOUNDER_APPROVAL_TOKEN") is .Some(expected) {
+        gate.expected_approval_token = expected
+    }
+    if has_flag(args, "--live") {
+        gate.mode = "live"
+    }
+    if flag_value(args, "--approval-token") is .Some(tok) {
+        gate.approval_token = tok
+    }
+    if flag_value(args, "--daily-cap-cents") is .Some(cap) {
+        gate.daily_cap_cents = parse_i64_or(cap, 0i64)
+    }
+    let action = flag_value(args, "--action") ?? "preview"
+    let amount = parse_i64_or(flag_value(args, "--amount-cents") ?? "0", 0i64)
+    let check = check_money_action(gate, action, amount)
+    if money_check_to_cli_error(check) is .Some(cli_err) {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${format_cli_error_json(cli_err)}\n"))
+        return 2u8
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(check)}\n"))
+    0u8
+}
+
+priv fn default_mcp_tools() -> Vec<McpTool> {
+    [
+        McpTool {
+            name: "doctor",
+            description: "Return app health and Four-Stops money_gated status",
+        },
+    ]
+}
+
+priv fn default_mcp_handler(tool_name: str, _args_raw: str) -> McpCallResult {
+    if tool_name == "doctor" {
+        return McpCallResult { ok: true, text: format_doctor_json("getzeny", "test") }
+    }
+    McpCallResult { ok: false, text: "unknown tool: ${tool_name}" }
+}
+
+pub fn run_app_cli(app: str, desc: str, ui_pkg: str) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let flags = parse_cli_flags(args.view_of())
+    if flags.command == "mcp" {
+        let tools = default_mcp_tools()
+        return run_stdio_loop(app, "0.1.0", tools.view_of(), default_mcp_handler)
+    }
+    if flags.command == "money-check" {
+        return run_money_check_cli(args.view_of())
+    }
+    let out = if flags.command == "doctor" {
+        "${format_doctor_json(app, "test")}\n"
+    } else if flags.json {
+        let w = std.json.Writer.with_capacity(160u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("app", app)
+        w.field_str("description", desc)
+        w.field_str("mcp_kit", package_name())
+        w.field_str("ui_pkg", ui_pkg)
+        w.field_bool("dry_run", flags.dry_run)
+        w.end_object()
+        "${w.finish()}\n"
+    } else {
+        "${app} (${desc}) [${package_name()},${ui_pkg}]\n"
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out))
+    0
+}

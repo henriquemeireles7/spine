@@ -1,0 +1,99 @@
+namespace spine.cli
+
+// Speed/QA round 3: `spine check-dag` used to scan only tier folders, so an app with the flat
+// `src/<tier>.blood` layout (the starter) was reported "ok" after reading 0 files.
+
+priv fn dag_cmd(dir: str) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let argv: Vec<str> = ["check-dag", dir.clone(), "--json"]
+    dispatch_cli(argv.view_of())
+}
+
+priv fn write_flat_app(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = std.path.join(root, "src")
+    std.sys.Fs.make_dir_all(src)?
+    std.sys.write_text(std.path.join(src, "contracts.blood"),
+        "// Tier 0 (Contracts)\nnamespace flat_app\npub struct Order { pub id: str }\n")?
+    std.sys.write_text(std.path.join(src, "domain.blood"),
+        "namespace flat_app\npub fn order_label(o: Order) -> str { \"order ${"$"}{o.id}\" }\n")?
+    std.sys.write_text(std.path.join(src, "surfaces_web.blood"),
+        "namespace flat_app\npub fn page(o: Order) -> str { \"<p>${"$"}{order_label(o)}</p>\" }\n")?
+    std.sys.write_text(std.path.join(src, "ops.blood"),
+        "// Tier 3 (Surfaces · CLI)\nnamespace flat_app\npub fn ops_line(o: Order) -> str { order_label(o) }\n")?
+    std.sys.write_text(std.path.join(src, "main.blood"),
+        "namespace flat_app\nfn main() { let o = Order { id: \"1\" }\n let _p = page(o)\n let _l = ops_line(o) }\n")?
+    std.sys.write_text(std.path.join(src, "domain_tests.blood"),
+        "namespace flat_app\ntest \"tests may touch any tier\" { let _p = page(Order { id: \"1\" }) }\n")?
+}
+
+test "24 check-dag scans the flat src layout and fails when it finds no files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-dag-flat")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let empty = std.path.join(root, "empty")
+        std.sys.Fs.make_dir_all(empty)?
+        let none = dag_cmd(empty)
+        assert none.code == 2u8
+        assert none.body.contains("no_layered_files")
+
+        let app = std.path.join(root, "flat")
+        write_flat_app(app)?
+        let clean = dag_cmd(app.clone())
+        assert clean.code == 0u8
+        assert clean.body.contains("\"layout\":\"flat\"")
+        assert clean.body.contains("\"files_scanned\":5")
+        assert clean.body.contains("\"ok\":true")
+
+        // A contract that calls the domain (inside a string template) is an upward edge.
+        std.sys.write_text(std.path.join(app, "src/contracts.blood"),
+            "namespace flat_app\npub struct Order { pub id: str }\npub fn bad(o: Order) -> str { \"${"$"}{order_label(o)}\" }\n")?
+        let up = dag_cmd(app.clone())
+        assert up.code == 2u8
+        assert up.body.contains("\"rule\":\"UPWARD_IMPORT\"")
+        assert up.body.contains("\"tier\":\"contracts\"")
+    }
+}
+
+test "25 check-dag flat layout flags host caps in pure tiers, sibling surfaces and unmapped files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spine-dag-flat2")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let app = std.path.join(root, "flat")
+        write_flat_app(app)?
+
+        std.sys.write_text(std.path.join(app, "src/domain.blood"),
+            "namespace flat_app\npub fn order_label(o: Order) -> str needs { std.sys.Fs } { o.id }\n")?
+        let caps = dag_cmd(app.clone())
+        assert caps.code == 2u8
+        assert caps.body.contains("\"rule\":\"TIER_CAPS_FORBIDDEN\"")
+
+        std.sys.write_text(std.path.join(app, "src/domain.blood"),
+            "namespace flat_app\npub fn order_label(o: Order) -> str { o.id }\n")?
+        std.sys.write_text(std.path.join(app, "src/ops.blood"),
+            "// Tier 3 (Surfaces · CLI)\nnamespace flat_app\npub fn ops_line(o: Order) -> str { page(o) }\n")?
+        let cross = dag_cmd(app.clone())
+        assert cross.code == 2u8
+        assert cross.body.contains("\"rule\":\"CROSS_SURFACE_IMPORT\"")
+
+        std.sys.write_text(std.path.join(app, "src/ops.blood"),
+            "namespace flat_app\npub fn ops_line(o: Order) -> str { order_label(o) }\n")?
+        let unmapped = dag_cmd(app)
+        assert unmapped.code == 2u8
+        assert unmapped.body.contains("unmapped_file")
+        assert unmapped.body.contains("src/ops.blood")
+    }
+}
+
+test "26 flat scanner helpers read headers, declarations, templates and needs clauses" {
+    assert tier_from_header("// Tier 3 (Surfaces · MCP)\nnamespace x\n") == "surfaces"
+    assert tier_from_header("namespace x\n// Tier 0 (Contracts)\n") == ""
+    assert top_level_decl_name("@derive(Eq, Show) pub struct StaticPages {") == "StaticPages"
+    assert top_level_decl_name("priv fn now_epoch_s() -> i64 {") == "now_epoch_s"
+    assert top_level_decl_name("    pub fn indented_method() {") == ""
+    assert strip_keep_interpolation("let s = \"a ${"$"}{f(x)} b\" // f2()").contains("f(x)")
+    assert !strip_keep_interpolation("let s = \"call g()\"").contains("g")
+    let caps = declared_caps("pub fn a() needs { std.sys.Fs, std.sys.Clock } {\n")
+    assert caps.len() == 2u64
+}

@@ -1,0 +1,204 @@
+// Tier 4 (App): composition root — sole binder of std.sys.*.Live host providers.
+namespace starter_app
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))
+}
+
+priv fn is_loopback_bind(host: str) -> bool {
+    let h = host.trim().lower()
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+pub fn resolve_serve_signing_secret(cfg: StarterConfig) -> Result<str, str> needs { std.sys.Env, std.sys.Random } {
+    let env_sec = match std.sys.Env.var("BLOODSPINE_SIGNING_SECRET") {
+        .Some(v) => v.trim()
+        .None => match std.sys.Env.var("STARTER_SIGNING_SECRET") {
+            .Some(v2) => v2.trim()
+            .None => ""
+        }
+    }
+    let chosen = if !env_sec.is_empty() { env_sec } else { cfg.signing_secret.trim() }
+    let is_default = chosen.is_empty() || chosen == DEFAULT_SIGNING_SECRET
+    if !is_loopback_bind(cfg.host) {
+        if is_default || chosen.len() < 32u64 {
+            return .Err("Refusing non-loopback bind without a >=32-byte BLOODSPINE_SIGNING_SECRET")
+        }
+        return .Ok(chosen)
+    }
+    if !is_default && chosen.len() >= 16u64 {
+        return .Ok(chosen)
+    }
+    let raw = try { std.sys.Random.bytes(32u64)? } catch { _ => return .Err("CSPRNG failure generating ephemeral signing secret") }
+    .Ok(std.enc.hex_str(raw.view_of()))
+}
+
+priv fn apply_host_port_config(
+    mut cfg: StarterConfig,
+    env_host: Option<str>,
+    env_port: Option<str>,
+    args: [str],
+) {
+    if env_host is .Some(h) {
+        let clean_h = h.trim()
+        if !clean_h.is_empty() { cfg.host = clean_h }
+    }
+    if env_port is .Some(p) {
+        let parsed = parse_u64_or(p, 0u64)
+        if parsed > 0u64 && parsed <= 65535u64 { cfg.port = parsed.to_u16() }
+    }
+    if getzeny.mcp_kit.flag_value(args, "--host") is .Some(h) { cfg.host = h }
+    if getzeny.mcp_kit.flag_value(args, "--port") is .Some(p) {
+        let parsed = parse_u64_or(p, 8080u64)
+        if parsed > 0u64 && parsed <= 65535u64 { cfg.port = parsed.to_u16() }
+    }
+}
+
+priv fn config_from_args(args: [str]) -> StarterConfig needs { std.sys.Env, std.sys.Clock } {
+    let cfg = default_starter_config()
+    cfg.started_ms = getzeny.web_core.now_ms()
+    if std.sys.Env.var("BLOODSPINE_OTEL_PATH") is .Some(p) { cfg.otel_path = p.trim() }
+    apply_host_port_config(mut cfg, std.sys.Env.var("APP_HOST"), std.sys.Env.var("APP_PORT"), args)
+    if getzeny.mcp_kit.flag_value(args, "--db") is .Some(d) { cfg.db_path = d }
+    if getzeny.mcp_kit.flag_value(args, "--storage") is .Some(s) { cfg.storage_dir = s }
+    cfg.dev_echo_tokens = getzeny.mcp_kit.has_flag(args, "--dev-echo-tokens")
+    cfg
+}
+
+priv fn open_db_or_report(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Stdio } {
+    match try open_starter_db(path) {
+        .Ok(d) => .Some(move d)
+        .Err(e) => {
+            write_line(getzeny.mcp_kit.format_cli_error_json(getzeny.mcp_kit.CliError {
+                violation: "db_open_failed",
+                why: "${e}",
+                fix: "Pass a writable --db path",
+            }))
+            .None
+        }
+    }
+}
+
+priv fn run_serve(cfg: StarterConfig) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let resolved_secret = match resolve_serve_signing_secret(cfg) {
+        .Ok(s) => s
+        .Err(e) => {
+            write_line(getzeny.mcp_kit.format_cli_error_json(getzeny.mcp_kit.CliError {
+                violation: "insecure_signing_secret",
+                why: e,
+                fix: "Export a >=32-byte BLOODSPINE_SIGNING_SECRET before binding non-loopback interfaces",
+            }))
+            return 2u8
+        }
+    }
+    if cfg.dev_echo_tokens && !is_loopback_bind(cfg.host) {
+        write_line(getzeny.mcp_kit.format_cli_error_json(getzeny.mcp_kit.CliError {
+            violation: "dev_flag_on_public_bind",
+            why: "--dev-echo-tokens returns sign-in secrets over HTTP",
+            fix: "Drop --dev-echo-tokens or bind 127.0.0.1",
+        }))
+        return 2u8
+    }
+    let run_cfg = prime_static_pages(cfg.clone())
+    run_cfg.signing_secret = resolved_secret
+    run_cfg.route_gates = getzeny.contract.compile_route_gates(starter_contract_spec())
+    let db = match move open_db_or_report(run_cfg.db_path) {
+        .Some(d) => move d
+        .None => return 2u8
+    }
+    defer bsqlite.Database.close(move db)
+    let obs = new_starter_observability()
+    let srv_cfg = getzeny.web_core.default_server_config(run_cfg.host, run_cfg.port)
+    let srv_res = provide { std.sys.Poll.Live } {
+        getzeny.web_core.serve_polled_db(mut db, srv_cfg, { mut hdb, req =>
+            let (resp, log_line) = handle_request_observed(mut hdb, mut obs, run_cfg, req)
+            // One wide-event JSON line per request on stderr (secrets already redacted).
+            let _w = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("${log_line}\n").view_of())
+            resp
+        })
+    }
+    match srv_res {
+        .Ok(_) => 0u8
+        .Err(e) => {
+            write_line(getzeny.mcp_kit.format_cli_error_json(getzeny.mcp_kit.CliError {
+                violation: "serve_failed",
+                why: e,
+                fix: "Check --host and --port availability",
+            }))
+            2u8
+        }
+    }
+}
+
+priv fn run_mcp(cfg: StarterConfig) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let db = match move open_db_or_report(cfg.db_path) {
+        .Some(d) => move d
+        .None => return 2u8
+    }
+    defer bsqlite.Database.close(move db)
+    run_mcp_stdio(mut db, cfg)
+}
+
+priv fn format_help_json(cfg: StarterConfig) -> str {
+    let cmds: Vec<str> = [
+        "serve [--host 127.0.0.1] [--port 8080] [--db PATH] [--storage DIR]",
+        "doctor",
+        "mcp [--db PATH] [--storage DIR]",
+        "bundle [--out DIR] [--bin PATH]",
+        "bench [--n 1000]",
+        "agent-map",
+    ]
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("app", cfg.app_slug)
+    w.field_str("version", APP_VERSION)
+    w.field_str("profile", APP_PROFILE)
+    try { w.field_raw("commands", std.json.encode(cmds))? } catch { std.json.Bad { .. } => () }
+    w.end_object()
+    w.finish()
+}
+
+pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let cfg = config_from_args(args)
+    let flags = getzeny.mcp_kit.parse_cli_flags(args)
+    let cmd = flags.command
+    emit_span_if_enabled(cfg, "cli.${cmd}", "ok", cfg.started_ms)
+    if cmd == "serve" { return run_serve(cfg) }
+    if cmd == "doctor" {
+        write_line(doctor_json(cfg))
+        return 0u8
+    }
+    if cmd == "mcp" { return run_mcp(cfg) }
+    if cmd == "bundle" {
+        let out_dir = getzeny.mcp_kit.flag_value(args, "--out")
+        let bin_path = getzeny.mcp_kit.flag_value(args, "--bin") ?? ""
+        let (code, body) = run_bundle_command(cfg, out_dir, bin_path)
+        write_line(body)
+        return code
+    }
+    if cmd == "bench" {
+        let n_str = getzeny.mcp_kit.flag_value(args, "--n") ?? "1000"
+        write_line(run_bench_json(cfg, parse_u64_or(n_str, 1000u64)))
+        return 0u8
+    }
+    if cmd == "agent-map" {
+        write_line(getzeny.contract.gen_agent_map(starter_contract_spec()))
+        return 0u8
+    }
+    if cmd.is_empty() || cmd == "help" || getzeny.mcp_kit.has_flag(args, "--help") {
+        write_line(format_help_json(cfg))
+        return 0u8
+    }
+    write_line(getzeny.mcp_kit.format_cli_error_json(getzeny.mcp_kit.CliError {
+        violation: "unknown_command:${cmd}",
+        why: "Command is not supported by ${cfg.app_slug}",
+        fix: "Use one of: serve, doctor, mcp, bundle, bench, agent-map",
+    }))
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let args = std.os.args()
+    dispatch_cli(args.view_of())
+}

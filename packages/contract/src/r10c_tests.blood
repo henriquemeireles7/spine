@@ -1,0 +1,161 @@
+/// Round 10C regression tests for `getzeny.contract` (`cl-9901`):
+/// Blood `${...}` code injection neutralization, fail-closed auth/tenant/money-gate,
+/// PascalCase/camelCase action collisions, and duplicate `check_drift` entries.
+namespace getzeny.contract
+
+test "r10c: Blood codegen escapes dollar-interpolation across mcp_tools, http_routes, sdk_blood, and contract_tests" {
+    let payload = "${"$"}{evil_exec()}"
+    let spec = ContractSpec {
+        app_name: "inj-app",
+        r#namespace: "inj.app",
+        base_url: "https://api.example.com/${payload}",
+        actions: [
+            ActionSpec {
+                name: "run_task",
+                summary: "Run ${payload} safely",
+                kind: .Command,
+                method: "POST",
+                path: "/api/${payload}",
+                auth_role: "admin",
+                money_gated: true,
+                dry_run_default: true,
+                inputs: [
+                    FieldSpec { name: "note", ty: .Str, description: "Input ${payload}" },
+                ],
+                handler_file: "routes/${payload}.blood",
+            },
+        ],
+        custom_routes: ["GET /custom/${payload}"],
+    }
+
+    let raw_interp = "${"$"}{evil_exec()}"
+    let escaped_interp = "${"$$$$"}{evil_exec()}"
+    assert escaped_interp.len() == raw_interp.len() + 1u64
+
+    let mcp = gen_mcp_tools(spec)
+    assert mcp.contains(escaped_interp)
+    // Every occurrence of `${evil_exec()}` in generated Blood literals must be escaped as `$${evil_exec()}`
+    assert !mcp.replace(escaped_interp, "").contains(raw_interp)
+
+    let http = gen_http_routes(spec)
+    assert http.contains(escaped_interp)
+    assert !http.replace(escaped_interp, "").contains(raw_interp)
+
+    let sdk = gen_sdk_blood(spec)
+    assert sdk.contains(escaped_interp)
+    assert !sdk.replace(escaped_interp, "").contains(raw_interp)
+
+    let ctests = gen_contract_tests(spec)
+    assert ctests.contains(escaped_interp)
+    assert !ctests.replace(escaped_interp, "").contains(raw_interp)
+}
+
+test "r10c: validate_contract forbids dollar and braces in http path, base_url, and rel paths" {
+    let bad_path = ContractSpec {
+        app_name: "sec-app",
+        r#namespace: "sec.app",
+        actions: [ActionSpec { name: "a", method: "GET", path: "/api/${"$"}{x}" }],
+    }
+    assert validate_contract(bad_path) is .Err(_)
+
+    let bad_brace_path = ContractSpec {
+        app_name: "sec-app",
+        r#namespace: "sec.app",
+        actions: [ActionSpec { name: "a", method: "GET", path: "/api/{id}" }],
+    }
+    assert validate_contract(bad_brace_path) is .Err(_)
+
+    let bad_url = ContractSpec {
+        app_name: "sec-app",
+        r#namespace: "sec.app",
+        base_url: "https://api.example.com/${"$"}{x}",
+    }
+    assert validate_contract(bad_url) is .Err(_)
+
+    let bad_rel = ContractSpec {
+        app_name: "sec-app",
+        r#namespace: "sec.app",
+        actions: [ActionSpec { name: "a", method: "GET", path: "/api/a", handler_file: "routes/${"$"}{x}.blood" }],
+    }
+    assert validate_contract(bad_rel) is .Err(_)
+}
+
+test "r10c: generated auth fails closed on empty session_tenant_id, whitespace approval_token, untrimmed auth_role, and dry-run precedence" {
+    let spec = ContractSpec {
+        app_name: "auth-app",
+        r#namespace: "auth.app",
+        actions: [
+            ActionSpec {
+                name: "pay_vendor",
+                summary: "Pay vendor",
+                kind: .Command,
+                method: "POST",
+                path: "/api/pay",
+                auth_role: "  admin  ",
+                money_gated: true,
+                dry_run_default: true,
+            },
+        ],
+    }
+    assert validate_contract(spec) is .Ok(())
+
+    let http = gen_http_routes(spec)
+    assert http.contains("if !req.tenant_id.is_empty() && (req.session_tenant_id.trim().is_empty() || req.tenant_id != req.session_tenant_id)")
+    assert http.contains("if !req.dry_run && !http_founder_approval_ok(req.approval_token, req.expected_approval_token)")
+    assert http.contains("generated_role_allows(\"admin\", req.auth_role)")
+    assert !http.contains("generated_role_allows(\"  admin  \"")
+
+    let cli = gen_cli_dispatch(spec)
+    assert cli.contains("if dry_flag { true } else if apply_flag { false }")
+    assert cli.contains("if !effective_dry && !cli_founder_approval_ok(approval_token, expected_approval_token)")
+
+    let mcp = gen_mcp_tools(spec)
+    assert mcp.contains("auth_role: \"admin\"")
+    assert mcp.contains("if !mcp_role_allows(\"admin\", auth_role)")
+    assert mcp.contains("if !dry_run && !mcp_founder_approval_ok(approval_token, expected_approval_token)")
+    assert !mcp.contains("\"  admin  \"")
+}
+
+test "r10c: validate_contract rejects PascalCase/camelCase action identifier collisions" {
+    let spec = ContractSpec {
+        app_name: "collide-app",
+        r#namespace: "collide.app",
+        actions: [
+            ActionSpec { name: "a_1", method: "GET", path: "/api/a-1", auth_role: "public" },
+            ActionSpec { name: "a1", method: "GET", path: "/api/a1", auth_role: "public" },
+        ],
+    }
+    match validate_contract(spec) {
+        .Ok(()) => assert false
+        .Err(errs) => assert errs[0u64].contains("collides")
+    }
+}
+
+test "r10c: check_drift rejects duplicate paths in existing slice" {
+    let spec = ContractSpec {
+        app_name: "dup-app",
+        r#namespace: "dup.app",
+        actions: [
+            ActionSpec { name: "ping", method: "GET", path: "/api/ping", auth_role: "public" },
+        ],
+    }
+    let files = match generate_all(spec) {
+        .Ok(fs) => fs
+        .Err(_) => {
+            assert false
+            let empty: Vec<GeneratedFile> = []
+            empty
+        }
+    }
+    let with_dup = files.clone()
+    with_dup.push(GeneratedFile {
+        path: "generated/openapi.json",
+        content: "{\"tampered\":true}",
+        fnv64_hex: "",
+    })
+    let rep = check_drift(spec, with_dup.view_of())
+    assert !rep.ok
+    assert rep.drift_count == 1u64
+    assert rep.diagnostics[0u64].path == "generated/openapi.json"
+    assert rep.diagnostics[0u64].violation.contains("Duplicate")
+}

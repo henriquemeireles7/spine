@@ -1,0 +1,346 @@
+namespace getzeny.mcp_kit
+
+test "mcp_kit package name and doctor json" {
+    assert package_name() == "getzeny.mcp_kit"
+    let d = format_doctor_json("demo", "test")
+    assert d.contains("\"ok\":true")
+    assert d.contains("\"app\":\"demo\"")
+    assert d.contains("\"mode\":\"test\"")
+    assert d.contains("\"money_gated\":true")
+}
+
+test "cli error json and flag parsing handle dry-run json and separator" {
+    let err_json = format_cli_error_json(CliError {
+        violation: "missing_tenant",
+        why: "project_id was empty",
+        fix: "Pass --project <id>",
+    })
+    assert err_json.contains("\"ok\":false")
+    assert err_json.contains("\"violation\":\"missing_tenant\"")
+    assert err_json.contains("\"why\":\"project_id was empty\"")
+    assert err_json.contains("\"fix\":\"Pass --project <id>\"")
+
+    let argv: Vec<str> = ["deploy", "--dry-run", "--json", "--project=eddy", "--", "--dry-run", "target-1"]
+    let flags = parse_cli_flags(argv.view_of())
+    assert flags.command == "deploy"
+    assert flags.dry_run
+    assert flags.json
+    assert flags.positionals.len() == 2u64
+    assert flags.positionals[0u64] == "--dry-run"
+    assert flags.positionals[1u64] == "target-1"
+    assert has_flag(argv.view_of(), "--dry-run")
+    assert !has_flag(argv.view_of(), "--missing")
+    assert flag_value(argv.view_of(), "--project") == .Some("eddy")
+
+    let argv2: Vec<str> = ["doctor", "--mode", "test", "--", "--mode", "live"]
+    assert flag_value(argv2.view_of(), "--mode") == .Some("test")
+
+    // Missing value followed by another --flag or -- separator must return .None
+    let argv_missing: Vec<str> = ["--note", "--apply"]
+    assert flag_value(argv_missing.view_of(), "--note") == .None
+    let argv_sep: Vec<str> = ["--note", "--"]
+    assert flag_value(argv_sep.view_of(), "--note") == .None
+    let argv_trailing: Vec<str> = ["--note"]
+    assert flag_value(argv_trailing.view_of(), "--note") == .None
+    // Negative numbers (single '-') and explicit --key=value forms remain valid
+    let argv_neg: Vec<str> = ["--amount-cents", "-100"]
+    assert flag_value(argv_neg.view_of(), "--amount-cents") == .Some("-100")
+    let argv_eq: Vec<str> = ["--note=--literal"]
+    assert flag_value(argv_eq.view_of(), "--note") == .Some("--literal")
+}
+
+test "four-stops money gate fails closed by default and allows only verified live spend" {
+    let def_gate = default_money_gate()
+    assert def_gate.mode == "test"
+    assert def_gate.money_gated
+    assert def_gate.daily_cap_cents == 0i64
+    assert def_gate.approval_token == ""
+
+    // Non-monetary zero-cent actions are allowed in test mode.
+    let preview = check_money_action(def_gate, "preview", 0i64)
+    assert preview.allowed
+    assert money_check_to_cli_error(preview) == .None
+
+    // Live/spend/refund/payout are refused in test mode.
+    let spend_test = check_money_action(def_gate, "spend", 500i64)
+    assert !spend_test.allowed
+    assert spend_test.reason.contains("non-live")
+    assert money_check_to_cli_error(spend_test).is_some()
+
+    assert !check_money_action(def_gate, "live", 0i64).allowed
+    assert !check_money_action(def_gate, "refund", 100i64).allowed
+    assert !check_money_action(def_gate, "payout", 2500i64).allowed
+    assert !check_money_action(def_gate, "live:checkout", 100i64).allowed
+    assert !check_money_action(def_gate, "quote", 100i64).allowed
+
+    // Negative amount or empty action always refused even in live mode.
+    let live_gate = MoneyGate {
+        mode: "live",
+        money_gated: true,
+        daily_cap_cents: 10_000i64,
+        approval_token: "Founder-Confirm-9472-Alpha-Zeta",
+        expected_approval_token: "Founder-Confirm-9472-Alpha-Zeta",
+    }
+    assert !check_money_action(live_gate, "spend", -1i64).allowed
+    assert !check_money_action(live_gate, "", 100i64).allowed
+
+    // Live mode without approval_token fails closed.
+    let no_tok = MoneyGate { mode: "live", money_gated: true, daily_cap_cents: 10_000i64, approval_token: "   " }
+    let r_no_tok = check_money_action(no_tok, "spend", 100i64)
+    assert !r_no_tok.allowed
+    assert r_no_tok.reason.contains("approval_token")
+
+    // Disabling money_gated cannot bypass the guard.
+    let bypass = MoneyGate { mode: "live", money_gated: false, daily_cap_cents: 10_000i64, approval_token: "tok_123" }
+    assert !check_money_action(bypass, "payout", 100i64).allowed
+
+    // Over daily_cap_cents fails closed.
+    let over_cap = check_money_action(live_gate, "spend", 10_001i64)
+    assert !over_cap.allowed
+    assert over_cap.reason.contains("daily_cap_cents")
+
+    // Exact cap and under cap in live mode with token are allowed.
+    assert check_money_action(live_gate, "spend", 10_000i64).allowed
+    assert check_money_action(live_gate, "refund", 250i64).allowed
+    assert check_money_action(live_gate, "payout", 5_000i64).allowed
+}
+
+priv fn sample_mcp_tools() -> Vec<McpTool> {
+    [
+        McpTool {
+            name: "echo",
+            description: "Echo arguments back",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}},\"required\":[\"msg\"]}",
+        },
+        McpTool {
+            name: "list_items",
+            description: "Return JSON array to verify structuredContent wrapping",
+        },
+    ]
+}
+
+priv fn sample_tool_handler(tool_name: str, args_raw: str) -> McpCallResult {
+    if tool_name == "echo" {
+        return McpCallResult { ok: true, text: args_raw.clone() }
+    }
+    if tool_name == "list_items" {
+        return McpCallResult { ok: true, text: "[\"alpha\",\"beta\"]" }
+    }
+    McpCallResult { ok: false, text: "unknown tool: ${tool_name}" }
+}
+
+test "jsonrpc mcp protocol handles initialize ping tools list call and notifications" {
+    let tools = sample_mcp_tools()
+
+    // Initialize
+    let init_resp = dispatch_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+        "getzeny-test",
+        "0.1.0",
+        tools.view_of(),
+        sample_tool_handler,
+    )
+    assert init_resp is .Some(body) && body.contains("\"protocolVersion\":\"2024-11-05\"") && body.contains("\"name\":\"getzeny-test\"")
+
+    // Ping with string id
+    let ping_resp = dispatch_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"req-9\",\"method\":\"ping\"}",
+        "getzeny-test",
+        "0.1.0",
+        tools.view_of(),
+        sample_tool_handler,
+    )
+    assert ping_resp == .Some("{\"jsonrpc\":\"2.0\",\"id\":\"req-9\",\"result\":{}}")
+
+    // Notification produces no reply
+    let notif = dispatch_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        "getzeny-test",
+        "0.1.0",
+        tools.view_of(),
+        sample_tool_handler,
+    )
+    assert notif == .None
+
+    // tools/list
+    let list_resp = dispatch_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+        "getzeny-test",
+        "0.1.0",
+        tools.view_of(),
+        sample_tool_handler,
+    )
+    assert list_resp is .Some(lb) && lb.contains("\"name\":\"echo\"") && lb.contains("\"name\":\"list_items\"")
+
+    // tools/call object + array structuredContent wrapping
+    let call_echo = dispatch_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"msg\":\"hi\"}}}",
+        "getzeny-test",
+        "0.1.0",
+        tools.view_of(),
+        sample_tool_handler,
+    )
+    assert call_echo is .Some(ce) && ce.contains("\"isError\":false") && ce.contains("hi")
+
+    let call_arr = dispatch_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"list_items\",\"arguments\":{}}}",
+        "getzeny-test",
+        "0.1.0",
+        tools.view_of(),
+        sample_tool_handler,
+    )
+    assert call_arr is .Some(ca) && ca.contains("\"structuredContent\":{\"items\":[\"alpha\",\"beta\"]}")
+}
+
+test "jsonrpc mcp negative error codes for parse invalid request method and params" {
+    let tools = sample_mcp_tools()
+
+    // Parse error (-32700)
+    let bad_json = dispatch_mcp_line("{broken", "s", "1", tools.view_of(), sample_tool_handler)
+    assert bad_json is .Some(e1) && e1.contains("-32700")
+
+    // Non-object (-32600)
+    let arr_req = dispatch_mcp_line("[1,2,3]", "s", "1", tools.view_of(), sample_tool_handler)
+    assert arr_req is .Some(e2) && e2.contains("-32600")
+
+    // Wrong jsonrpc version (-32600)
+    let bad_ver = dispatch_mcp_line("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}", "s", "1", tools.view_of(), sample_tool_handler)
+    assert bad_ver is .Some(e3) && e3.contains("-32600")
+
+    // Missing method (-32600)
+    let no_method = dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":1}", "s", "1", tools.view_of(), sample_tool_handler)
+    assert no_method is .Some(e4) && e4.contains("-32600")
+
+    // Method not found (-32601)
+    let unknown_m = dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/nope\"}", "s", "1", tools.view_of(), sample_tool_handler)
+    assert unknown_m is .Some(e5) && e5.contains("-32601") && e5.contains("\"id\":7")
+
+    // Missing params.name in tools/call (-32602)
+    let bad_params = dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{}}", "s", "1", tools.view_of(), sample_tool_handler)
+    assert bad_params is .Some(e6) && e6.contains("-32602") && e6.contains("\"id\":8")
+
+    // Trailing garbage or concatenated second JSON object (-32700)
+    let trailing = dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"} junk", "s", "1", tools.view_of(), sample_tool_handler)
+    assert trailing is .Some(e7) && e7.contains("-32700")
+    let concat = dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"} {\"evil\":1}", "s", "1", tools.view_of(), sample_tool_handler)
+    assert concat is .Some(e8) && e8.contains("-32700")
+
+    // Unicode homoglyph & zero-width Four-Stops evasion attempts fail closed
+    let def_gate = default_money_gate()
+    assert is_gated_money_action("p\u{0430}yout")
+    assert is_gated_money_action("re\u{200b}fund")
+    assert !check_money_action(def_gate, "p\u{0430}yout", 0i64).allowed
+    assert !check_money_action(def_gate, "re\u{200b}fund", 0i64).allowed
+
+    // Explicit structured_json preserved in encode_tool_result
+    let explicit = encode_tool_result(McpCallResult { ok: true, text: "done", structured_json: "{\"count\":3}" })
+    assert explicit.contains("\"structuredContent\":{\"count\":3}")
+    assert explicit.contains("\"isError\":false")
+}
+
+test "bench jsonrpc dispatch throughput" {
+    provide { std.sys.Host } {
+        let tools = sample_mcp_tools()
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"msg\":\"benchmark_payload_2026\",\"count\":7}}}"
+        // Warmup
+        let w = 0u64
+        while w < 200u64 {
+            let r = dispatch_mcp_line(line, "bench", "0.1.0", tools.view_of(), sample_tool_handler)
+            assert r.is_some()
+            w += 1u64
+        }
+        let iters = 2_000u64
+        let best_ns = 999_999_999u64
+        let trial = 0u64
+        while trial < 5u64 {
+            let t0 = std.sys.Clock.now()
+            let i = 0u64
+            let ok_cnt = 0u64
+            while i < iters {
+                if dispatch_mcp_line(line, "bench", "0.1.0", tools.view_of(), sample_tool_handler) is .Some(out) {
+                    if out.len() > 20u64 { ok_cnt += 1u64 }
+                }
+                i += 1u64
+            }
+            let elapsed = std.sys.Clock.now() - t0
+            assert ok_cnt == iters
+            let per_op = elapsed / iters
+            if per_op < best_ns { best_ns = per_op }
+            trial += 1u64
+        }
+        std.sys.Stdio.eprintln("BENCH_MCP_DISPATCH iters=${iters} best_ns_per_op=${best_ns}")
+    }
+}
+
+// Speed-round harness: every agent money tool call waits on check_money_action.
+test "bench money gate check throughput" {
+    provide { std.sys.Host } {
+        let expected = "Founder-Bench-Token-7Q2x-9Lm4"
+        let live_gate = MoneyGate { mode: "live", money_gated: true, daily_cap_cents: 10_000i64, approval_token: expected.clone(), expected_approval_token: expected.clone() }
+        let def_gate = default_money_gate()
+        let iters = 20_000u64
+        let samples: Vec<u64> = []
+        let trial = 0u64
+        while trial < 5u64 {
+            let ok_cnt = 0u64
+            let t0 = std.sys.Clock.now()
+            let i = 0u64
+            while i < iters {
+                if check_money_action(def_gate, "preview", 0i64).allowed { ok_cnt += 1u64 }
+                if !check_money_action(def_gate, "live:checkout", 500i64).allowed { ok_cnt += 1u64 }
+                if check_money_action(live_gate, "spend", 2_500i64).allowed { ok_cnt += 1u64 }
+                i += 1u64
+            }
+            let elapsed = std.sys.Clock.now() - t0
+            assert ok_cnt == iters * 3u64
+            samples.push(elapsed / (iters * 3u64))
+            trial += 1u64
+        }
+        std.sys.Stdio.eprintln("BENCH_MONEY_GATE ns_per_check=${samples[0u64]},${samples[1u64]},${samples[2u64]},${samples[3u64]},${samples[4u64]}")
+    }
+}
+
+// Parity: every decision the old presence-only gate made for these inputs is
+// unchanged when the founder token is configured and matches.
+test "money gate parity with pre-bloodkit decisions when the founder token matches" {
+    let tok = "Founder-Confirm-9472-Alpha-Zeta"
+    let live = MoneyGate { mode: "live", money_gated: true, daily_cap_cents: 10_000i64, approval_token: tok.clone(), expected_approval_token: tok.clone() }
+    let test_gate = default_money_gate()
+    // (gate, action, cents, expected allowed)
+    assert check_money_action(test_gate, "preview", 0i64).allowed
+    assert !check_money_action(test_gate, "spend", 500i64).allowed
+    assert !check_money_action(live, "spend", -1i64).allowed
+    assert !check_money_action(live, "", 100i64).allowed
+    assert !check_money_action(live, "spend", 10_001i64).allowed
+    assert check_money_action(live, "spend", 10_000i64).allowed
+    assert check_money_action(live, "refund", 250i64).allowed
+    assert check_money_action(live, "preview", 0i64).allowed
+    let r = check_money_action(live, "payout", 5_000i64)
+    assert r.allowed && r.mode == "live" && r.reason == "live money action authorized within daily cap"
+}
+
+// Bug-back proof (cl-b817): before this fix any non-empty approval_token
+// unlocked live spend, so `money-check --live --approval-token x` passed.
+test "security: live money gate refuses weak, mismatched or unconfigured founder tokens" {
+    let tok = "Founder-Confirm-9472-Alpha-Zeta"
+    let base = MoneyGate { mode: "live", money_gated: true, daily_cap_cents: 10_000i64, approval_token: "x", expected_approval_token: tok.clone() }
+    let weak = check_money_action(base, "spend", 100i64)
+    assert !weak.allowed
+    assert weak.reason.contains("does not match")
+    assert money_check_to_cli_error(weak).is_some()
+
+    let wrong = MoneyGate { mode: "live", money_gated: true, daily_cap_cents: 10_000i64, approval_token: "Founder-Confirm-9472-Alpha-Zetb", expected_approval_token: tok.clone() }
+    assert !check_money_action(wrong, "spend", 100i64).allowed
+
+    // No expected token configured: live spend fails closed even with a strong token.
+    let unset = MoneyGate { mode: "live", money_gated: true, daily_cap_cents: 10_000i64, approval_token: tok.clone() }
+    assert !check_money_action(unset, "spend", 100i64).allowed
+
+    // A weak expected token cannot be "matched" into approval.
+    let weak_expected = MoneyGate { mode: "live", money_gated: true, daily_cap_cents: 10_000i64, approval_token: "tok_123", expected_approval_token: "tok_123" }
+    assert !check_money_action(weak_expected, "spend", 100i64).allowed
+
+    assert verify_founder_approval(tok, tok)
+    assert !verify_founder_approval("", "")
+    assert !verify_founder_approval(tok, "")
+}

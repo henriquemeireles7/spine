@@ -1,0 +1,555 @@
+namespace getzeny.connectors
+
+// ---------------------------------------------------------------------------
+// Two-Tier Bareweb Browser Bridge & Clean-Room Webcrawl Bridge
+// ---------------------------------------------------------------------------
+
+priv const WB_MIN_VIEWPORT_W: u32 = 320u32
+priv const WB_MAX_VIEWPORT_W: u32 = 3840u32
+priv const WB_MIN_VIEWPORT_H: u32 = 240u32
+priv const WB_MAX_VIEWPORT_H: u32 = 2160u32
+priv const WB_MIN_TIMEOUT_MS: u64 = 500u64
+priv const WB_MAX_TIMEOUT_MS: u64 = 120_000u64
+priv const WB_MAX_FILL_VAL_LEN: u64 = 8192u64
+priv const WB_MAX_ACTIONS: u64 = 64u64
+priv const WC_MAX_DEPTH: u32 = 10u32
+priv const WC_MAX_PAGES: u32 = 500u32
+priv const WC_MAX_CONCURRENCY: u32 = 16u32
+priv const WC_MAX_ALLOWED_HOSTS: u64 = 64u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserTier {
+    Tier1Bareweb
+    Tier2Chromium
+    AutoEscalate
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserProfile {
+    Privacy
+    Compat
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DumpFormat {
+    Markdown
+    Agent
+    Links
+    Json
+}
+
+@derive(Eq, Show)
+pub enum RefAction {
+    Click(str)
+    Fill(str, str)
+    Submit(str)
+}
+
+@derive(Eq, Show)
+pub struct BrowseRequest {
+    pub url: str
+    pub tier: BrowserTier = .AutoEscalate
+    pub profile: BrowserProfile = .Privacy
+    pub dump: DumpFormat = .Markdown
+    pub viewport_w: u32 = 1280u32
+    pub viewport_h: u32 = 800u32
+    pub screenshot_path: str = ""
+    pub timeout_ms: u64 = 15_000u64
+    pub actions: Vec<RefAction> = []
+    pub headers: Vec<(str, str)> = []
+    pub has_auth_context: bool = false
+    pub dry_run: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BrowseResult {
+    pub ok: bool
+    pub selected_tier: BrowserTier
+    pub profile: BrowserProfile
+    pub dump_format: DumpFormat
+    pub dry_run: bool
+    pub status_code: u16 = 0u16
+    pub output: str = ""
+    pub screenshot_path: str = ""
+    pub error: str = ""
+    pub final_url: str = ""
+    pub redirects_followed: u64 = 0u64
+    pub resolved_ip_v4: str = ""
+    pub fenced_pipeline: bool = true
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CrawlMode {
+    Scrape
+    Map
+    Crawl
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrawlRequest {
+    pub mode: CrawlMode = .Scrape
+    pub seed_url: str
+    pub max_depth: u32 = 2u32
+    pub max_pages: u32 = 25u32
+    pub concurrency: u32 = 4u32
+    pub timeout_ms: u64 = 20_000u64
+    pub respect_robots: bool = true
+    pub same_origin_only: bool = true
+    pub allowed_hosts: Vec<str> = []
+    pub dry_run: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrawlResult {
+    pub ok: bool
+    pub mode: CrawlMode
+    pub dry_run: bool
+    pub seed_host: str = ""
+    pub argv_preview: Vec<str> = []
+    pub output: str = ""
+    pub error: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Two-Tier Bareweb Browser Bridge
+// ---------------------------------------------------------------------------
+
+priv fn profile_flag(p: BrowserProfile) -> str {
+    match p {
+        .Privacy => "privacy"
+        .Compat => "compat"
+    }
+}
+
+priv fn dump_flag(d: DumpFormat) -> str {
+    match d {
+        .Markdown => "markdown"
+        .Agent => "agent"
+        .Links => "links"
+        .Json => "json"
+    }
+}
+
+priv fn tier_name(t: BrowserTier) -> str {
+    match t {
+        .Tier1Bareweb => "tier1_bareweb"
+        .Tier2Chromium => "tier2_chromium"
+        .AutoEscalate => "auto_escalate"
+    }
+}
+
+priv fn wb_has_forbidden_fill_byte(val: str) -> bool {
+    let bs: [u8] = val
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn wb_validate_actions(actions: [RefAction]) -> Result<(), str> {
+    if actions.len() > WB_MAX_ACTIONS {
+        return .Err("too many ref actions (max 64)")
+    }
+    for act in actions {
+        match act {
+            .Click(id) | .Submit(id) => {
+                if !wb_is_valid_ref_id(id) { return .Err("invalid ref ID in browser action") }
+            }
+            .Fill(id, val) => {
+                if !wb_is_valid_ref_id(id) { return .Err("invalid ref ID in fill action") }
+                if val.len() > WB_MAX_FILL_VAL_LEN || wb_has_forbidden_fill_byte(val) {
+                    return .Err("fill value contains NUL/CRLF or exceeds 8192 bytes")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn wb_validate_browse_limits(req: BrowseRequest) -> Result<(), str> {
+    if req.viewport_w < WB_MIN_VIEWPORT_W || req.viewport_w > WB_MAX_VIEWPORT_W {
+        return .Err("viewport_w out of bounds (320..=3840)")
+    }
+    if req.viewport_h < WB_MIN_VIEWPORT_H || req.viewport_h > WB_MAX_VIEWPORT_H {
+        return .Err("viewport_h out of bounds (240..=2160)")
+    }
+    if req.timeout_ms < WB_MIN_TIMEOUT_MS || req.timeout_ms > WB_MAX_TIMEOUT_MS {
+        return .Err("timeout_ms out of bounds (500..=120000)")
+    }
+    if !req.screenshot_path.is_empty() && !wb_is_safe_path_bytes(req.screenshot_path, false) {
+        return .Err("unsafe screenshot_path: traversal, leading dash, or control bytes rejected")
+    }
+    wb_validate_actions(req.actions.view_of())
+}
+
+priv fn wb_build_bareweb_args_verified(req: BrowseRequest) -> Result<Vec<str>, str> {
+    if validate_headers(req.headers.view_of(), "") is .Err(e) { return .Err(e) }
+    wb_validate_browse_limits(req)?
+    let cap = 12u64 + (req.actions.len() * 2u64) + (req.headers.len() * 2u64)
+    let argv: Vec<str> = Vec.with_capacity(cap)
+    argv.push("--profile")
+    argv.push(profile_flag(req.profile))
+    argv.push("--dump")
+    argv.push(dump_flag(req.dump))
+    argv.push("--viewport")
+    argv.push("${req.viewport_w}x${req.viewport_h}")
+    argv.push("--timeout-ms")
+    argv.push("${req.timeout_ms}")
+    if !req.screenshot_path.is_empty() {
+        argv.push("--screenshot")
+        argv.push(req.screenshot_path.clone())
+    }
+    for act in req.actions {
+        match act {
+            .Click(id) => { argv.push("--click"); argv.push(id.clone()) }
+            .Fill(id, val) => { argv.push("--fill"); argv.push("${id}=${val}") }
+            .Submit(id) => { argv.push("--submit"); argv.push(id.clone()) }
+        }
+    }
+    for pair in req.headers {
+        argv.push("--header")
+        argv.push("${pair.0}: ${pair.1}")
+    }
+    argv.push("--")
+    argv.push(req.url.clone())
+    .Ok(argv)
+}
+
+/// Legacy argv preview only. Use execute_browse for fenced network access.
+pub fn build_bareweb_args(req: BrowseRequest) -> Result<Vec<str>, str> {
+    let fence = evaluate_public_tls_fence(req.url, req.headers.view_of(), req.has_auth_context)
+    if fence.outcome != .AllowPublic { return .Err(fence.reason) }
+    wb_build_bareweb_args_verified(req)
+}
+
+priv fn wb_push_actions_json(mut out: std.bytes.Bytes, actions: [RefAction]) {
+    let first = true
+    for act in actions {
+        if !first { out.push_byte(44u8) }
+        first = false
+        match act {
+            .Click(id) => {
+                out.push_str("{\"kind\":\"click\",\"ref\":\"")
+                getzeny.otel.push_json_escaped(mut out, id)
+                out.push_str("\"}")
+            }
+            .Fill(id, _) => {
+                out.push_str("{\"kind\":\"fill\",\"ref\":\"")
+                getzeny.otel.push_json_escaped(mut out, id)
+                out.push_str("\",\"value\":\"[REDACTED]\"}")
+            }
+            .Submit(id) => {
+                out.push_str("{\"kind\":\"submit\",\"ref\":\"")
+                getzeny.otel.push_json_escaped(mut out, id)
+                out.push_str("\"}")
+            }
+        }
+    }
+}
+
+priv fn wb_push_headers_json(mut out: std.bytes.Bytes, headers: [(str, str)]) {
+    let first = true
+    for pair in headers {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_byte(34u8)
+        getzeny.otel.push_json_escaped(mut out, pair.0)
+        out.push_str("\":\"")
+        let safe_v = if wb_is_sensitive_header(pair.0) || is_sensitive_header_name(pair.0) {
+            "[REDACTED]"
+        } else {
+            getzeny.otel.redact_sensitive(pair.1)
+        }
+        getzeny.otel.push_json_escaped(mut out, safe_v)
+        out.push_byte(34u8)
+    }
+}
+
+priv fn wb_format_browse_dry_run(req: BrowseRequest, selected: BrowserTier, host: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(416u64)
+    out.push_str("{\"dry_run\":true,\"fenced_pipeline\":true,\"tier\":\"")
+    out.push_str(tier_name(selected))
+    out.push_str("\",\"profile\":\"")
+    out.push_str(profile_flag(req.profile))
+    out.push_str("\",\"dump\":\"")
+    out.push_str(dump_flag(req.dump))
+    out.push_str("\",\"viewport\":\"${req.viewport_w}x${req.viewport_h}\",\"timeout_ms\":${req.timeout_ms},\"host\":\"")
+    getzeny.otel.push_json_escaped(mut out, host)
+    out.push_str("\",\"url\":\"")
+    getzeny.otel.push_json_escaped(mut out, getzeny.otel.redact_sensitive(req.url))
+    out.push_str("\",\"actions\":[")
+    wb_push_actions_json(mut out, req.actions.view_of())
+    out.push_str("],\"headers\":{")
+    wb_push_headers_json(mut out, req.headers.view_of())
+    out.push_str("}}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{}" }
+}
+
+priv fn wb_browse_err(req: BrowseRequest, tier: BrowserTier, msg: str) -> BrowseResult {
+    BrowseResult {
+        ok: false,
+        selected_tier: tier,
+        profile: req.profile,
+        dump_format: req.dump,
+        dry_run: req.dry_run,
+        error: getzeny.otel.redact_sensitive(msg),
+    }
+}
+
+priv fn wb_select_tier(tier: BrowserTier, url: str) -> BrowserTier {
+    match tier {
+        .Tier1Bareweb => .Tier1Bareweb
+        .Tier2Chromium => .Tier2Chromium
+        .AutoEscalate => if url.contains("#!/") || url.contains("#/") { .Tier2Chromium } else { .Tier1Bareweb }
+    }
+}
+
+priv fn wb_execute_browse_fenced(
+    req: BrowseRequest,
+    fence: TlsFenceCheck,
+) -> BrowseResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    if fence.outcome == .BlockedUnsafeUrl { return wb_browse_err(req, req.tier, fence.reason) }
+    if fence.outcome == .BlockedAuthOrPrivate {
+        let esc = if req.tier == .AutoEscalate { BrowserTier.Tier2Chromium } else { req.tier }
+        return wb_browse_err(req, esc, fence.reason)
+    }
+    if validate_headers(req.headers.view_of(), "") is .Err(e) { return wb_browse_err(req, req.tier, e) }
+    if wb_validate_browse_limits(req) is .Err(e) { return wb_browse_err(req, req.tier, e) }
+    let selected = wb_select_tier(req.tier, req.url)
+    if req.dry_run {
+        return BrowseResult {
+            ok: true,
+            selected_tier: selected,
+            profile: req.profile,
+            dump_format: req.dump,
+            dry_run: true,
+            status_code: 200u16,
+            output: wb_format_browse_dry_run(req, selected, fence.normalized_host),
+            screenshot_path: req.screenshot_path.clone(),
+            error: "",
+            final_url: getzeny.otel.redact_sensitive(req.url),
+            fenced_pipeline: true,
+        }
+    }
+    wb_exec_live_browse_fenced(req, selected)
+}
+
+/// Executes a fenced two-tier `bareweb` browse request via `bloodkit.browser`'s fenced
+/// Tier-1 pipeline (defaults to zero-network `dry_run: true`).
+pub fn execute_browse(
+    req: BrowseRequest,
+) -> BrowseResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let fence = evaluate_public_tls_fence(req.url, req.headers.view_of(), req.has_auth_context)
+    wb_execute_browse_fenced(req, fence)
+}
+
+/// Executes a fenced `bareweb` browse request guarded by a per-host `CircuitBreaker`.
+pub fn execute_browse_with_breaker(
+    mut cb: CircuitBreaker,
+    req: BrowseRequest,
+    now_ms: i64,
+) -> BrowseResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let fence = evaluate_public_tls_fence(req.url, req.headers.view_of(), req.has_auth_context)
+    if fence.outcome != .AllowPublic {
+        let tier = if fence.outcome == .BlockedAuthOrPrivate && req.tier == .AutoEscalate {
+            BrowserTier.Tier2Chromium
+        } else {
+            req.tier
+        }
+        return wb_browse_err(req, tier, fence.reason)
+    }
+    let allowed = if req.dry_run {
+        would_allow(cb, fence.normalized_host, now_ms)
+    } else {
+        can_attempt(mut cb, fence.normalized_host, now_ms)
+    }
+    if !allowed {
+        return BrowseResult {
+            ok: false,
+            selected_tier: req.tier,
+            profile: req.profile,
+            dump_format: req.dump,
+            dry_run: req.dry_run,
+            status_code: 503u16,
+            error: "circuit breaker open for host: ${fence.normalized_host}",
+        }
+    }
+    let res = wb_execute_browse_fenced(req, fence)
+    if !req.dry_run {
+        if res.ok { record_success(mut cb, fence.normalized_host) } else { record_failure(mut cb, fence.normalized_host, now_ms) }
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Clean-Room Webcrawl Bridge
+// ---------------------------------------------------------------------------
+
+priv fn crawl_mode_flag(m: CrawlMode) -> str {
+    match m {
+        .Scrape => "scrape"
+        .Map => "map"
+        .Crawl => "crawl"
+    }
+}
+
+priv fn wb_validate_allowed_host(raw_host: str) -> Result<str, str> {
+    let trimmed = raw_host.trim()
+    let bs: [u8] = trimmed
+    if bs.len == 0u64 || bs.len > 253u64 || bs[bs.len - 1u64] == 46u8 {
+        return .Err("invalid allowed_hosts entry")
+    }
+    let has_upper = false
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b >= 65u8 && b <= 90u8 {
+            has_upper = true
+        } else {
+            let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8
+            if !ok { return .Err("disallowed character in allowed_hosts entry") }
+        }
+        i += 1u64
+    }
+    let h = if has_upper { trimmed.lower() } else { trimmed }
+    let _parsed = parse_validated_outbound_raw("https://${h}/", false)?
+    if wb_is_payment_or_auth_host(h) {
+        return .Err("payment or auth host forbidden in allowed_hosts")
+    }
+    .Ok(h)
+}
+
+priv fn wb_validate_crawl_limits(req: CrawlRequest) -> Result<(), str> {
+    if req.max_depth > WC_MAX_DEPTH { return .Err("max_depth exceeds hard cap (10)") }
+    if req.max_pages == 0u32 || req.max_pages > WC_MAX_PAGES {
+        return .Err("max_pages out of bounds (1..=500)")
+    }
+    if req.concurrency == 0u32 || req.concurrency > WC_MAX_CONCURRENCY {
+        return .Err("concurrency out of bounds (1..=16)")
+    }
+    if req.timeout_ms < WB_MIN_TIMEOUT_MS || req.timeout_ms > WB_MAX_TIMEOUT_MS {
+        return .Err("timeout_ms out of bounds (500..=120000)")
+    }
+    if req.allowed_hosts.len() > WC_MAX_ALLOWED_HOSTS {
+        return .Err("allowed_hosts exceeds hard cap (64)")
+    }
+    .Ok(())
+}
+
+priv fn wb_build_webcrawl_args_verified(req: CrawlRequest) -> Result<Vec<str>, str> {
+    wb_validate_crawl_limits(req)?
+    let cap = 15u64 + (req.allowed_hosts.len() * 2u64)
+    let argv: Vec<str> = Vec.with_capacity(cap)
+    argv.push(crawl_mode_flag(req.mode))
+    argv.push("--max-depth")
+    argv.push("${req.max_depth}")
+    argv.push("--max-pages")
+    argv.push("${req.max_pages}")
+    argv.push("--concurrency")
+    argv.push("${req.concurrency}")
+    argv.push("--timeout-ms")
+    argv.push("${req.timeout_ms}")
+    argv.push("--robots")
+    argv.push(if req.respect_robots { "strict" } else { "ignore" })
+    if req.same_origin_only { argv.push("--same-origin") }
+    for h in req.allowed_hosts {
+        let clean = wb_validate_allowed_host(h)?
+        argv.push("--allow-host")
+        argv.push(clean)
+    }
+    argv.push("--public-tls-only")
+    argv.push("--")
+    argv.push(req.seed_url.clone())
+    .Ok(argv)
+}
+
+/// Validates a `CrawlRequest` against DoS caps + public-only TLS fence and builds `webcrawl` argv.
+pub fn build_webcrawl_args(req: CrawlRequest) -> Result<Vec<str>, str> {
+    let fence = evaluate_public_tls_fence(req.seed_url, [], false)
+    if fence.outcome != .AllowPublic { return .Err(fence.reason) }
+    wb_build_webcrawl_args_verified(req)
+}
+
+priv fn wb_format_crawl_dry_run(req: CrawlRequest, host: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"dry_run\":true,\"mode\":\"")
+    out.push_str(crawl_mode_flag(req.mode))
+    out.push_str("\",\"seed_host\":\"")
+    getzeny.otel.push_json_escaped(mut out, host)
+    out.push_str("\",\"max_depth\":${req.max_depth},\"max_pages\":${req.max_pages},\"concurrency\":${req.concurrency},\"public_tls_only\":true}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{}" }
+}
+
+priv fn wb_execute_webcrawl_fenced(req: CrawlRequest, fence: TlsFenceCheck) -> CrawlResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    if fence.outcome != .AllowPublic {
+        return CrawlResult {
+            ok: false, mode: req.mode, dry_run: req.dry_run,
+            seed_host: fence.normalized_host.clone(), error: getzeny.otel.redact_sensitive(fence.reason),
+        }
+    }
+    let args = match wb_build_webcrawl_args_verified(req) {
+        .Ok(a) => a
+        .Err(e) => return CrawlResult {
+            ok: false, mode: req.mode, dry_run: req.dry_run,
+            seed_host: fence.normalized_host.clone(), error: getzeny.otel.redact_sensitive(e),
+        }
+    }
+    if req.dry_run {
+        return CrawlResult {
+            ok: true, mode: req.mode, dry_run: true, seed_host: fence.normalized_host.clone(),
+            argv_preview: args, output: wb_format_crawl_dry_run(req, fence.normalized_host), error: "",
+        }
+    }
+    let bin = wb_resolve_tool_binary("BLOODKIT_WEBCRAWL_BIN", "bloodkit-crawl", "webcrawl")
+    if bin.is_empty() {
+        return CrawlResult {
+            ok: false, mode: req.mode, dry_run: false, seed_host: fence.normalized_host.clone(),
+            argv_preview: args, error: "bloodkit-crawl binary not found",
+        }
+    }
+    let (ok, stdout, err) = wb_run_argv(bin, args.clone(), req.timeout_ms)
+    CrawlResult {
+        ok: ok, mode: req.mode, dry_run: false, seed_host: fence.normalized_host.clone(),
+        argv_preview: args, output: stdout, error: getzeny.otel.redact_sensitive(err),
+    }
+}
+
+/// Executes a fenced clean-room `webcrawl` request (defaults to zero-network `dry_run: true`).
+pub fn execute_webcrawl(req: CrawlRequest) -> CrawlResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    let fence = evaluate_public_tls_fence(req.seed_url, [], false)
+    wb_execute_webcrawl_fenced(req, fence)
+}
+
+/// Executes a fenced clean-room `webcrawl` request guarded by a per-host `CircuitBreaker`.
+pub fn execute_webcrawl_with_breaker(
+    mut cb: CircuitBreaker,
+    req: CrawlRequest,
+    now_ms: i64,
+) -> CrawlResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    let fence = evaluate_public_tls_fence(req.seed_url, [], false)
+    if fence.outcome != .AllowPublic {
+        return CrawlResult {
+            ok: false, mode: req.mode, dry_run: req.dry_run,
+            seed_host: fence.normalized_host, error: getzeny.otel.redact_sensitive(fence.reason),
+        }
+    }
+    let allowed = if req.dry_run {
+        would_allow(cb, fence.normalized_host, now_ms)
+    } else {
+        can_attempt(mut cb, fence.normalized_host, now_ms)
+    }
+    if !allowed {
+        return CrawlResult {
+            ok: false, mode: req.mode, dry_run: req.dry_run,
+            seed_host: fence.normalized_host, error: "circuit breaker open for host: ${fence.normalized_host}",
+        }
+    }
+    let res = wb_execute_webcrawl_fenced(req, fence)
+    if !req.dry_run {
+        if res.ok { record_success(mut cb, fence.normalized_host) } else { record_failure(mut cb, fence.normalized_host, now_ms) }
+    }
+    res
+}

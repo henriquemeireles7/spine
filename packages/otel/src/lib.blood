@@ -1,0 +1,202 @@
+namespace getzeny.otel
+
+/// Returns the canonical package name.
+pub fn package_name() -> str {
+    "getzeny.otel"
+}
+
+/// Distributed trace span for `freewill` OTel JSONL ingestion.
+pub struct OtelSpan {
+    pub trace_id: str,
+    pub span_id: str,
+    pub project_id: str,
+    pub name: str,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub status: str,
+    pub attrs: str,
+}
+
+/// Point-in-time numeric metric for `freewill` OTel JSONL ingestion.
+pub struct OtelMetric {
+    pub project_id: str,
+    pub name: str,
+    pub value: f64,
+    pub unit: str,
+    pub timestamp_ms: u64,
+    pub tags: str,
+}
+
+/// Structured runtime error record for `freewill` OTel JSONL ingestion.
+pub struct OtelError {
+    pub trace_id: str,
+    pub project_id: str,
+    pub kind: str,
+    pub message: str,
+    pub stack: str,
+    pub timestamp_ms: u64,
+}
+
+/// Appends a JSON-escaped string (without surrounding quotes) to `out`.
+pub fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    clot.lib.push_json_escaped(mut out, s)
+}
+
+/// Returns a JSON-escaped string (without surrounding quotes).
+pub fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    push_json_escaped(mut out, s)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn push_redacted_json_field(mut out: std.bytes.Bytes, key: str, value: str, comma: bool) {
+    if comma {
+        out.push_byte(44u8)
+    }
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\":\"")
+    match redact_sensitive_if_changed(value) {
+        .Some(clean) => push_json_escaped(mut out, clean)
+        .None => push_json_escaped(mut out, value)
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_u64_json_field(mut out: std.bytes.Bytes, key: str, value: u64, comma: bool) {
+    if comma {
+        out.push_byte(44u8)
+    }
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(value)
+}
+
+/// Formats an `OtelSpan` as a single redacted JSONL record for `freewill` ingestion.
+pub fn format_span_jsonl(span: OtelSpan) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + span.name.len() + span.attrs.len())
+    out.push_str("{\"schema\":\"")
+    out.push_str(bloodkit.otel_sink.OTEL_SCHEMA_VERSION)
+    out.push_str("\",\"kind\":\"span\"")
+    push_redacted_json_field(mut out, "trace_id", span.trace_id, true)
+    push_redacted_json_field(mut out, "span_id", span.span_id, true)
+    push_redacted_json_field(mut out, "project_id", span.project_id, true)
+    push_redacted_json_field(mut out, "name", span.name, true)
+    push_u64_json_field(mut out, "start_ms", span.start_ms, true)
+    push_u64_json_field(mut out, "duration_ms", span.duration_ms, true)
+    push_redacted_json_field(mut out, "status", span.status, true)
+    push_redacted_json_field(mut out, "attrs", span.attrs, true)
+    out.push_byte(125u8)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Formats an `OtelMetric` as a single redacted JSONL record for `freewill` ingestion.
+pub fn format_metric_jsonl(metric: OtelMetric) -> str {
+    let safe_val = clot.lib.otel_sanitize_f64(metric.value)
+    let val_json = std.json.encode(safe_val)
+    let out = std.bytes.Bytes.with_capacity(224u64 + metric.name.len() + metric.tags.len())
+    out.push_str("{\"schema\":\"")
+    out.push_str(bloodkit.otel_sink.OTEL_SCHEMA_VERSION)
+    out.push_str("\",\"kind\":\"metric\"")
+    push_redacted_json_field(mut out, "project_id", metric.project_id, true)
+    push_redacted_json_field(mut out, "name", metric.name, true)
+    out.push_str(",\"value\":")
+    out.push_str(val_json)
+    push_redacted_json_field(mut out, "unit", metric.unit, true)
+    push_u64_json_field(mut out, "timestamp_ms", metric.timestamp_ms, true)
+    push_redacted_json_field(mut out, "tags", metric.tags, true)
+    out.push_byte(125u8)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Formats an `OtelError` as a single redacted JSONL record for `freewill` ingestion.
+pub fn format_error_jsonl(err: OtelError) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + err.message.len() + err.stack.len())
+    out.push_str("{\"schema\":\"")
+    out.push_str(bloodkit.otel_sink.OTEL_SCHEMA_VERSION)
+    out.push_str("\",\"kind\":\"error\"")
+    push_redacted_json_field(mut out, "trace_id", err.trace_id, true)
+    push_redacted_json_field(mut out, "project_id", err.project_id, true)
+    push_redacted_json_field(mut out, "error_kind", err.kind, true)
+    push_redacted_json_field(mut out, "message", err.message, true)
+    push_redacted_json_field(mut out, "stack", err.stack, true)
+    push_u64_json_field(mut out, "timestamp_ms", err.timestamp_ms, true)
+    out.push_byte(125u8)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Appends one redacted JSONL line (terminated by `\n`) to `path` for `freewill` ingestion.
+pub fn emit_jsonl_file(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sink_res = try bloodkit.otel_sink.open_sink(path, 67_108_864u64, 5u64)
+    let .Ok(sink) = sink_res else {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    defer bloodkit.otel_sink.close_sink(move sink)
+    let emit_res = match redact_sensitive_if_changed(line) {
+        .Some(clean) => try bloodkit.otel_sink.emit_jsonl(mut sink, clean)
+        .None => try bloodkit.otel_sink.emit_jsonl(mut sink, line)
+    }
+    if emit_res is .Err(_) {
+        fail std.sys.io(std.sys.IoKind.Other { code: 5i32 }, path)
+    }
+}
+
+priv fn redact_batch_lines(lines: Vec<str>) -> Vec<str> {
+    let clean_lines: Vec<str> = []
+    let copied = false
+    let i: u64 = 0u64
+    let n = lines.len()
+    while i < n {
+        match redact_sensitive_if_changed(lines[i]) {
+            .Some(clean) => {
+                if !copied {
+                    let j: u64 = 0u64
+                    while j < i {
+                        clean_lines.push(lines[j].clone())
+                        j += 1u64
+                    }
+                    copied = true
+                }
+                clean_lines.push(clean)
+            }
+            .None => {
+                if copied {
+                    clean_lines.push(lines[i].clone())
+                }
+            }
+        }
+        i += 1u64
+    }
+    if copied { clean_lines } else { lines }
+}
+
+/// Appends a batch of redacted JSONL lines to `path` using a single rotating sink
+/// open and chunked write I/O with explicit rotation bounds.
+pub fn emit_jsonl_batch_file_rotating(
+    path: str,
+    lines: Vec<str>,
+    max_bytes: u64,
+    max_files: u64,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sink_res = try bloodkit.otel_sink.open_sink(path, max_bytes, max_files)
+    let .Ok(sink) = sink_res else {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    defer bloodkit.otel_sink.close_sink(move sink)
+    if lines.is_empty() {
+        return 0u64
+    }
+    let safe_lines = redact_batch_lines(lines)
+    let emit_res = try bloodkit.otel_sink.emit_batch_jsonl(mut sink, safe_lines)
+    match emit_res {
+        .Ok(written) => written
+        .Err(_) => fail std.sys.io(std.sys.IoKind.Other { code: 5i32 }, path)
+    }
+}
+
+/// Appends a batch of redacted JSONL lines to `path` using a single rotating sink
+/// open and chunked write I/O (64 MiB rotation limit, 5 archived files).
+pub fn emit_jsonl_batch_file(path: str, lines: Vec<str>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    emit_jsonl_batch_file_rotating(path, lines, 67_108_864u64, 5u64)?
+}

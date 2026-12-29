@@ -1,0 +1,338 @@
+namespace getzeny.notify
+
+// ---------------------------------------------------------------------------
+// Email Deliverability Validators (SPF, DKIM, DMARC) & Domain Warmup Curve
+// ---------------------------------------------------------------------------
+
+pub const SPF_MAX_DNS_LOOKUPS: u64 = 10u64
+
+@derive(std.Json, Eq, Show)
+pub struct SpfValidation {
+    pub valid: bool
+    pub score: i64 = 0i64
+    pub lookup_count: u64 = 0u64
+    pub qualifier: str = ""
+    pub warnings: Vec<str> = []
+    pub errors: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DkimValidation {
+    pub valid: bool
+    pub score: i64 = 0i64
+    pub key_type: str = "rsa"
+    pub has_public_key: bool = false
+    pub warnings: Vec<str> = []
+    pub errors: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DmarcValidation {
+    pub valid: bool
+    pub score: i64 = 0i64
+    pub policy: str = ""
+    pub subdomain_policy: str = ""
+    pub pct: i64 = 100i64
+    pub has_rua: bool = false
+    pub warnings: Vec<str> = []
+    pub errors: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeliverabilityReport {
+    pub domain: str
+    pub ready: bool
+    pub score: i64
+    pub spf: SpfValidation
+    pub dkim: DkimValidation
+    pub dmarc: DmarcValidation
+}
+
+priv fn parse_semicolon_tags(record: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in record.split(";") {
+        let seg = part.trim()
+        if seg.is_empty() { continue }
+        let kv = seg.split("=")
+        if kv.len() < 2u64 { continue }
+        let tag = kv[0u64].trim().lower()
+        let val = seg[(kv[0u64].len() + 1u64)..seg.len()].trim()
+        out.push((tag, val))
+    }
+    out
+}
+
+priv fn strip_spf_qualifier(tok: str) -> (str, str) {
+    if tok.is_empty() { return ("", "") }
+    let b = tok.byte(0u64)
+    if b == 43u8 || b == 45u8 || b == 126u8 || b == 63u8 {
+        (tok[0u64..1u64].clone(), tok[1u64..tok.len()].clone())
+    } else {
+        ("+", tok.clone())
+    }
+}
+
+priv fn spf_mechanism_uses_dns(mech: str) -> bool {
+    mech == "a"
+        || mech.starts_with("a:")
+        || mech.starts_with("a/")
+        || mech == "mx"
+        || mech.starts_with("mx:")
+        || mech.starts_with("mx/")
+        || mech == "ptr"
+        || mech.starts_with("ptr:")
+        || mech.starts_with("include:")
+        || mech.starts_with("exists:")
+        || mech.starts_with("redirect=")
+}
+
+priv fn score_spf(valid: bool, all_qual: str, has_redirect: bool) -> i64 {
+    if !valid { return 0i64 }
+    if all_qual == "-" { return 100i64 }
+    if all_qual == "~" { return 90i64 }
+    if has_redirect { return 80i64 }
+    60i64
+}
+
+priv fn check_spf_all(qual: str, mut warnings: Vec<str>, mut errors: Vec<str>) {
+    if qual == "+" {
+        errors.push("SPF uses +all which authorizes every sender on the internet")
+    } else if qual == "?" {
+        warnings.push("SPF uses neutral ?all; prefer ~all or -all")
+    }
+}
+
+/// Validates an SPF TXT record (`v=spf1`), rejecting `+all`, counting DNS lookups (RFC 7208 <= 10),
+/// and warning on deprecated `ptr` or permissive `?all`.
+pub fn validate_spf_record(record: str) -> SpfValidation {
+    let warnings: Vec<str> = []
+    let errors: Vec<str> = []
+    if has_ctl_or_crlf(record) {
+        errors.push("spf record contains control bytes or CRLF")
+        return SpfValidation { valid: false, score: 0i64, errors: errors }
+    }
+    let clean = record.trim()
+    let tokens = clean.split(" ")
+    if clean.is_empty() || tokens[0u64].lower() != "v=spf1" {
+        errors.push("SPF record must start with v=spf1")
+        return SpfValidation { valid: false, score: 0i64, errors: errors }
+    }
+    let lookups: u64 = 0u64
+    let all_qual = ""
+    let has_redirect = false
+    let i: u64 = 1u64
+    while i < tokens.len() {
+        let raw_tok = tokens[i].trim()
+        i += 1u64
+        if raw_tok.is_empty() { continue }
+        let low = raw_tok.lower()
+        let (qual, mech) = strip_spf_qualifier(low)
+        if mech == "all" {
+            all_qual = qual.clone()
+            check_spf_all(qual, mut warnings, mut errors)
+            continue
+        }
+        if low.starts_with("redirect=") { has_redirect = true }
+        if mech == "ptr" || mech.starts_with("ptr:") {
+            warnings.push("SPF uses deprecated ptr mechanism (RFC 7208)")
+        }
+        if spf_mechanism_uses_dns(mech) { lookups += 1u64 }
+    }
+    if lookups > SPF_MAX_DNS_LOOKUPS {
+        errors.push("SPF exceeds RFC 7208 limit of 10 DNS lookups")
+    } else if lookups >= 8u64 {
+        warnings.push("SPF lookup count is close to the 10-lookup RFC 7208 ceiling")
+    }
+    if all_qual.is_empty() && !has_redirect {
+        warnings.push("SPF has no terminal all mechanism or redirect modifier")
+    }
+    let valid = errors.is_empty()
+    SpfValidation {
+        valid: valid,
+        score: score_spf(valid, all_qual, has_redirect),
+        lookup_count: lookups,
+        qualifier: all_qual,
+        warnings: warnings,
+        errors: errors,
+    }
+}
+
+priv fn is_base64_byte(b: u8) -> bool {
+    let alnum = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+    alnum || b == 43u8 || b == 47u8 || b == 61u8
+}
+
+priv fn is_valid_b64_key(k: str) -> bool {
+    if k.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < k.len() {
+        let b = k.byte(i)
+        if b != 32u8 && b != 9u8 && !is_base64_byte(b) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn check_dkim_key(key_type: str, saw_p: bool, pub_key: str, mut warnings: Vec<str>, mut errors: Vec<str>) {
+    if !saw_p {
+        errors.push("DKIM record missing required p= public key tag")
+    } else if pub_key.is_empty() {
+        errors.push("DKIM public key p= is empty (key revoked)")
+    } else if !is_valid_b64_key(pub_key) {
+        errors.push("DKIM public key p= contains non-base64 characters")
+    } else if key_type == "rsa" && pub_key.len() < 128u64 {
+        warnings.push("DKIM RSA public key appears shorter than 1024 bits; prefer 2048-bit RSA")
+    } else if key_type == "ed25519" && pub_key.len() < 32u64 {
+        errors.push("DKIM ed25519 public key is truncated")
+    }
+}
+
+/// Validates a DKIM TXT record (`v=DKIM1; k=rsa|ed25519; p=<base64-public-key>`).
+pub fn validate_dkim_record(record: str) -> DkimValidation {
+    let warnings: Vec<str> = []
+    let errors: Vec<str> = []
+    if has_ctl_or_crlf(record) || record.trim().is_empty() {
+        errors.push("missing or malformed DKIM record")
+        return DkimValidation { valid: false, score: 0i64, errors: errors }
+    }
+    let version = ""
+    let key_type = "rsa"
+    let pub_key = ""
+    let saw_p = false
+    for pair in parse_semicolon_tags(record.trim()) {
+        if pair.0 == "v" { version = pair.1.clone() }
+        else if pair.0 == "k" { key_type = pair.1.lower() }
+        else if pair.0 == "p" { saw_p = true; pub_key = pair.1.clone() }
+    }
+    if version.is_empty() {
+        warnings.push("DKIM record omits explicit v=DKIM1 tag")
+    } else if version != "DKIM1" {
+        errors.push("DKIM version tag must be v=DKIM1")
+    }
+    if key_type != "rsa" && key_type != "ed25519" {
+        errors.push("unsupported DKIM key type")
+    }
+    check_dkim_key(key_type, saw_p, pub_key, mut warnings, mut errors)
+    let valid = errors.is_empty()
+    let score = if !valid { 0i64 } else if warnings.is_empty() { 100i64 } else { 80i64 }
+    DkimValidation {
+        valid: valid,
+        score: score,
+        key_type: key_type,
+        has_public_key: saw_p && !pub_key.is_empty(),
+        warnings: warnings,
+        errors: errors,
+    }
+}
+
+priv fn is_valid_dmarc_policy(p: str) -> bool {
+    p == "none" || p == "quarantine" || p == "reject"
+}
+
+priv fn parse_dmarc_pct(val: str, mut warnings: Vec<str>, mut errors: Vec<str>) -> i64 {
+    let parsed = try { std.num.parse_i64(val)? } catch { std.Malformed { .. } | std.Overflow { .. } => -1i64 }
+    if parsed < 0i64 || parsed > 100i64 {
+        errors.push("DMARC pct= must be an integer between 0 and 100")
+        return 100i64
+    }
+    if parsed < 100i64 { warnings.push("DMARC pct < 100 applies policy to only part of mail") }
+    parsed
+}
+
+priv fn score_dmarc(valid: bool, policy: str, has_rua: bool, pct: i64) -> i64 {
+    if !valid { return 0i64 }
+    let base = if policy == "reject" {
+        if has_rua { 100i64 } else { 90i64 }
+    } else if policy == "quarantine" {
+        if has_rua { 80i64 } else { 70i64 }
+    } else {
+        if has_rua { 50i64 } else { 40i64 }
+    }
+    if pct < 100i64 && base > 10i64 { base - 10i64 } else { base }
+}
+
+/// Validates a DMARC TXT record (`v=DMARC1; p=none|quarantine|reject; ...`) and scores policy strength.
+pub fn validate_dmarc_record(record: str) -> DmarcValidation {
+    let warnings: Vec<str> = []
+    let errors: Vec<str> = []
+    if has_ctl_or_crlf(record) || record.trim().is_empty() {
+        errors.push("missing or malformed DMARC record")
+        return DmarcValidation { valid: false, score: 0i64, errors: errors }
+    }
+    let tags = parse_semicolon_tags(record.trim())
+    let has_ver = !tags.is_empty() && tags[0u64].0 == "v" && tags[0u64].1 == "DMARC1"
+    let policy = ""
+    let sub_policy = ""
+    let pct: i64 = 100i64
+    let has_rua = false
+    let i: u64 = 1u64
+    while i < tags.len() {
+        let tag = tags[i].0
+        let val = tags[i].1
+        i += 1u64
+        if tag == "p" { policy = val.lower() }
+        else if tag == "sp" { sub_policy = val.lower() }
+        else if tag == "rua" {
+            if val.lower().contains("mailto:") { has_rua = true }
+            else { warnings.push("DMARC rua= URI should use mailto:") }
+        } else if tag == "pct" {
+            pct = parse_dmarc_pct(val, mut warnings, mut errors)
+        }
+    }
+    if !has_ver { errors.push("DMARC record must start with v=DMARC1") }
+    if !is_valid_dmarc_policy(policy) {
+        errors.push("DMARC record requires p=none, p=quarantine, or p=reject")
+    } else if policy == "none" {
+        warnings.push("DMARC p=none is monitoring-only; upgrade to quarantine or reject")
+    }
+    if !sub_policy.is_empty() && !is_valid_dmarc_policy(sub_policy) {
+        errors.push("DMARC sp= must be none, quarantine, or reject")
+    }
+    if !has_rua { warnings.push("DMARC record has no rua= aggregate reporting address") }
+    let valid = errors.is_empty()
+    DmarcValidation {
+        valid: valid,
+        score: score_dmarc(valid, policy, has_rua, pct),
+        policy: policy,
+        subdomain_policy: sub_policy,
+        pct: pct,
+        has_rua: has_rua,
+        warnings: warnings,
+        errors: errors,
+    }
+}
+
+/// Evaluates combined SPF + DKIM + DMARC readiness for a sending domain.
+pub fn evaluate_deliverability(
+    domain: str,
+    spf_txt: str,
+    dkim_txt: str,
+    dmarc_txt: str,
+) -> DeliverabilityReport {
+    let spf = validate_spf_record(spf_txt)
+    let dkim = validate_dkim_record(dkim_txt)
+    let dmarc = validate_dmarc_record(dmarc_txt)
+    let ready = spf.valid && dkim.valid && dmarc.valid
+    let score = (spf.score + dkim.score + dmarc.score) / 3i64
+    DeliverabilityReport {
+        domain: domain.trim().lower(),
+        ready: ready,
+        score: score,
+        spf: spf,
+        dkim: dkim,
+        dmarc: dmarc,
+    }
+}
+
+/// Returns the safe daily sending volume cap for a warming domain on `day_number` (1-indexed).
+pub fn warmup_daily_limit(day_number: u64) -> u64 {
+    if day_number == 0u64 { return 0u64 }
+    if day_number <= 3u64 { return 50u64 }
+    if day_number <= 7u64 { return 150u64 }
+    if day_number <= 14u64 { return 500u64 }
+    if day_number <= 21u64 { return 1_500u64 }
+    if day_number <= 28u64 { return 5_000u64 }
+    if day_number <= 42u64 { return 15_000u64 }
+    if day_number <= 56u64 { return 50_000u64 }
+    100_000u64
+}

@@ -1,0 +1,253 @@
+namespace getzeny.observe
+
+test "compute_percentiles returns exact p50 p95 p99 min and max on 100 unsorted samples" {
+    let samples = Vec.with_capacity<i64>(100u64)
+    let i: i64 = 100i64
+    while i >= 1i64 {
+        samples.push(i)
+        i -= 1i64
+    }
+    let p = compute_percentiles(samples.view_of())
+    assert p.count == 100u64
+    assert p.min_ms == 1i64
+    assert p.p50_ms == 50i64
+    assert p.p95_ms == 95i64
+    assert p.p99_ms == 99i64
+    assert p.max_ms == 100i64
+}
+
+test "compute_percentiles handles empty single-element and negative-clamped samples" {
+    let empty: Vec<i64> = []
+    let p0 = compute_percentiles(empty.view_of())
+    assert p0.count == 0u64 && p0.p50_ms == 0i64 && p0.p99_ms == 0i64
+
+    let one: Vec<i64> = [42i64]
+    let p1 = compute_percentiles(one.view_of())
+    assert p1.count == 1u64 && p1.min_ms == 42i64 && p1.p50_ms == 42i64 && p1.p95_ms == 42i64 && p1.p99_ms == 42i64 && p1.max_ms == 42i64
+}
+
+test "metrics registry enforces bounded latency ring and computes exact per-route percentiles" {
+    let reg = new_metrics_registry(10u64)
+    // Push 20 samples: 1..10 then 101..110; ring cap=10 keeps 101..110
+    let i: i64 = 1i64
+    while i <= 10i64 {
+        record_request(mut reg, "http", "/api/items", 200i64, i, 1i64, 100i64)
+        i += 1i64
+    }
+    let j: i64 = 101i64
+    while j <= 110i64 {
+        record_request(mut reg, "http", "/api/items", 200i64, j, 1i64, 100i64)
+        j += 1i64
+    }
+    assert reg.samples.len() == 10u64
+    assert reg.requests_total == 20u64
+    let rp = route_percentiles(reg, "http", "/api/items")
+    assert rp.count == 10u64
+    assert rp.min_ms == 101i64
+    assert rp.p50_ms == 105i64
+    assert rp.p95_ms == 110i64
+    assert rp.p99_ms == 110i64
+    assert rp.max_ms == 110i64
+}
+
+test "metrics registry tracks 2xx 4xx 5xx db_queries bytes_out active_jobs and error_rate_bps" {
+    let reg = new_metrics_registry(64u64)
+    record_request(mut reg, "http", "/ok", 200i64, 10i64, 2i64, 500i64)
+    record_request(mut reg, "http", "/ok", 201i64, 20i64, 1i64, 250i64)
+    record_request(mut reg, "http", "/bad", 404i64, 5i64, 1i64, 64i64)
+    record_request(mut reg, "http", "/boom", 503i64, 300i64, 3i64, 128i64)
+    set_active_jobs(mut reg, 5i64)
+    inc_active_jobs(mut reg, -2i64)
+    inc_active_jobs(mut reg, -10i64) // clamped to 0
+    assert reg.active_jobs == 0i64
+    set_active_jobs(mut reg, 4i64)
+
+    assert reg.requests_total == 4u64
+    assert reg.status_2xx == 2u64
+    assert reg.status_4xx == 1u64
+    assert reg.status_5xx == 1u64
+    assert reg.db_queries_total == 7u64
+    assert reg.bytes_out_total == 942u64
+    // 1 / 4 = 25% = 2500 bps
+    assert error_rate_bps(reg) == 2500u64
+}
+
+test "render_prometheus_metrics emits valid Prometheus exposition with escaped labels" {
+    let reg = new_metrics_registry(32u64)
+    record_request(mut reg, "http", "/api/v1/\"quoted\"", 200i64, 15i64, 2i64, 256i64)
+    record_request(mut reg, "mcp", "tool.search", 500i64, 85i64, 1i64, 128i64)
+    set_active_jobs(mut reg, 3i64)
+
+    let prom = render_prometheus_metrics(reg)
+    assert prom.contains("# TYPE spine_requests_total counter")
+    assert prom.contains("spine_requests_total 2")
+    assert prom.contains("spine_responses_total{class=\"2xx\"} 1")
+    assert prom.contains("spine_responses_total{class=\"5xx\"} 1")
+    assert prom.contains("spine_db_queries_total 3")
+    assert prom.contains("spine_active_jobs 3")
+    assert prom.contains("spine_error_rate_bps 5000")
+    assert prom.contains("spine_request_duration_ms{quantile=\"0.5\"} 15")
+    assert prom.contains("spine_request_duration_ms{quantile=\"0.99\"} 85")
+    assert prom.contains("spine_route_requests_total{surface=\"http\",route=\"/api/v1/\\\"quoted\\\"\"} 1")
+    assert prom.contains("spine_route_duration_ms{surface=\"mcp\",route=\"tool.search\",quantile=\"0.95\"} 85")
+}
+
+test "render_metrics_json emits structured JSON with global and route latency quantiles" {
+    let reg = new_metrics_registry(32u64)
+    record_wide_event_metrics(mut reg, WideEvent {
+        surface: "http",
+        action: "/health",
+        status_code: 200i64,
+        duration_ms: 12i64,
+        db_queries: 1i64,
+        bytes_out: 90i64,
+    })
+    let body = render_metrics_json(reg)
+    assert body.starts_with("{") && body.ends_with("}")
+    assert body.contains("\"requests_total\":1")
+    assert body.contains("\"status_2xx\":1")
+    assert body.contains("\"p50_ms\":12")
+    assert body.contains("\"p95_ms\":12")
+    assert body.contains("\"p99_ms\":12")
+    assert body.contains("\"route\":\"/health\"")
+}
+
+test "evaluate_slo fires latency and error rate alerts and renders bloodserver alert JSON" {
+    let reg = new_metrics_registry(100u64)
+    let policy = SloPolicy {
+        max_p95_ms: 200i64,
+        max_error_rate_bps: 100u64,
+        max_5xx_count: 2u64,
+    }
+    // Healthy traffic first
+    let i: i64 = 0i64
+    while i < 10i64 {
+        record_request(mut reg, "http", "/fast", 200i64, 50i64, 1i64, 100i64)
+        i += 1i64
+    }
+    let ok_eval = evaluate_slo(reg, policy)
+    assert ok_eval.ok
+    assert ok_eval.alerts.is_empty()
+    let ok_json = render_bloodserver_alert_json(ok_eval, "eddy")
+    assert ok_json.contains("\"schema\":\"bloodserver.alert.v1\"")
+    assert ok_json.contains("\"status\":\"healthy\"")
+
+    // Now inject 3 slow 500s to breach p95, error_rate_bps, and max_5xx_count
+    record_request(mut reg, "http", "/slow", 500i64, 900i64, 5i64, 50i64)
+    record_request(mut reg, "http", "/slow", 502i64, 950i64, 5i64, 50i64)
+    record_request(mut reg, "http", "/slow", 503i64, 990i64, 5i64, 50i64)
+    let bad_eval = evaluate_slo(reg, policy)
+    assert !bad_eval.ok
+    assert bad_eval.alerts.len() == 3u64
+    let alert_json = render_bloodserver_alert_json(bad_eval, "eddy")
+    assert alert_json.contains("\"ok\":false")
+    assert alert_json.contains("\"status\":\"alerting\"")
+    assert alert_json.contains("\"metric\":\"p95_ms\"")
+    assert alert_json.contains("\"metric\":\"error_rate_bps\"")
+    assert alert_json.contains("\"metric\":\"status_5xx\"")
+    assert alert_json.contains("\"alert_count\":3")
+}
+
+test "export_metrics_to_otel bridges to noop local_jsonl and opt-in freewill_http sinks" {
+    provide { std.sys.Host } {
+        let reg = new_metrics_registry(32u64)
+        record_request(mut reg, "http", "/api/work", 200i64, 25i64, 2i64, 512i64)
+        set_active_jobs(mut reg, 2i64)
+
+        let r_noop = export_metrics_to_otel(getzeny.otel.default_noop_sink(), "eddy", reg, 1_735_000_000_000u64)
+        assert r_noop.ok && r_noop.records_written == 0u64
+
+        let tmp = std.r#test.TempDir.with_prefix("spine-observe-otel-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.test.TempDir.path(tmp), "metrics.jsonl")
+        let r_local = export_metrics_to_otel(getzeny.otel.default_local_jsonl_sink(path.clone()), "eddy", reg, 1_735_000_000_000u64)
+        assert r_local.ok && r_local.records_written == 6u64
+        let raw = std.sys.Fs.read_text(path)?
+        assert raw.contains("spine.latency.p95_ms")
+        assert raw.contains("spine.active_jobs")
+
+        let fw_cfg = getzeny.otel.opt_in_freewill_sink("https://otel.example.com/ingest", "FREEWILL_OTEL_TOKEN", true)
+        let r_fw = export_metrics_to_otel(fw_cfg, "eddy", reg, 1_735_000_000_000u64)
+        assert r_fw.ok && r_fw.dry_run && r_fw.sink == "freewill_http"
+        assert r_fw.payload_preview.contains("spine.error_rate_bps")
+    }
+}
+
+test "health_snapshot_json and health_snapshot_db_json combine SLO metrics and errors" {
+    provide { std.sys.Host } {
+        let reg = new_metrics_registry(32u64)
+        record_request(mut reg, "http", "/home", 200i64, 30i64, 1i64, 1024i64)
+        let buf = new_error_ring_buffer(8u64)
+        let _ = record_error_ring(mut buf, TrackedError {
+            code: "WARN_CACHE",
+            message: "cache miss spike",
+            surface: "http",
+            action: "/home",
+            tenant_id: "eddy",
+            last_seen_ms: 100i64,
+        })
+        let snap = health_snapshot_json("eddy", reg, buf, default_slo_policy())
+        assert snap.contains("\"app\":\"eddy\"")
+        assert snap.contains("\"status\":\"healthy\"")
+        assert snap.contains("\"open_unique\":1")
+        assert snap.contains("\"requests_total\":1")
+
+        let db = open_observe_memory_db()?
+        defer bsqlite.Database.close(move db)
+        assert record_error_db(mut db, TrackedError {
+            code: "DB_WARN",
+            message: "slow query",
+            surface: "jobs",
+            action: "sync",
+            tenant_id: "eddy",
+            last_seen_ms: 200i64,
+        }).is_ok()
+        let db_snap = health_snapshot_db_json("eddy", reg, mut db, "eddy", default_slo_policy())
+        assert db_snap.contains("\"app\":\"eddy\"")
+        assert db_snap.contains("\"code\":\"DB_WARN\"")
+        assert db_snap.contains("\"open_unique\":1")
+    }
+}
+
+test "metrics registry O(1) route_index preserves route order, cap, special chars and self-heals" {
+    let reg = new_metrics_registry(16u64)
+    // Special characters and whitespace trimming must not collide or drift.
+    record_request(mut reg, "  http  ", " /a:b|c ", 200i64, 10i64, 1i64, 50i64)
+    record_request(mut reg, "http:a", "b|c", 200i64, 20i64, 1i64, 50i64)
+    record_request(mut reg, "", "", 500i64, 30i64, 1i64, 50i64)
+    record_request(mut reg, "http", "/a:b|c", 200i64, 40i64, 2i64, 75i64)
+
+    assert reg.routes.len() == 3u64
+    assert reg.routes[0u64].surface == "http" && reg.routes[0u64].route == "/a:b|c" && reg.routes[0u64].requests_total == 2u64
+    assert reg.routes[1u64].surface == "http:a" && reg.routes[1u64].route == "b|c" && reg.routes[1u64].requests_total == 1u64
+    assert reg.routes[2u64].surface == "unknown" && reg.routes[2u64].route == "unknown" && reg.routes[2u64].status_5xx == 1u64
+    assert route_percentiles(reg, "http", "/a:b|c").max_ms == 40i64
+    assert route_percentiles(reg, "http:a", "b|c").max_ms == 20i64
+
+    // Fill to max_routes (256) and verify exact order and cap enforcement.
+    let i = 0u64
+    while i < 260u64 {
+        record_request(mut reg, "rpc", "m_${i}", 200i64, (i + 1u64).to_i64(), 0i64, 16i64)
+        i += 1u64
+    }
+    assert reg.routes.len() == DEFAULT_MAX_ROUTES
+    assert reg.routes[3u64].route == "m_0"
+    assert reg.routes[255u64].route == "m_252"
+    assert route_percentiles(reg, "rpc", "m_252").count == 1u64
+    assert route_percentiles(reg, "rpc", "m_253").count == 0u64
+
+    // Direct mutation of reg.routes self-heals on subsequent lookups and inserts.
+    let manual = new_metrics_registry(8u64)
+    manual.routes.push(RouteMetrics {
+        surface: "job",
+        route: "sync",
+        requests_total: 1u64,
+        sample_cap: 8u64,
+        samples: [15i64],
+    })
+    assert route_percentiles(manual, "job", "sync").p50_ms == 15i64
+    record_request(mut manual, "job", "sync", 200i64, 25i64, 1i64, 10i64)
+    assert manual.routes.len() == 1u64
+    assert manual.routes[0u64].requests_total == 2u64
+    assert route_percentiles(manual, "job", "sync").max_ms == 25i64
+}

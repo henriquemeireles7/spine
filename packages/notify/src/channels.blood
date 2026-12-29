@@ -1,0 +1,668 @@
+namespace getzeny.notify
+
+// ---------------------------------------------------------------------------
+// Two-Way Unified Channel Gateway (Types, HMAC, Inbound Email, WhatsApp)
+// ---------------------------------------------------------------------------
+
+pub const WHATSAPP_WINDOW_SECS: i64 = 86_400i64
+priv const META_GRAPH_BASE: str = "https://graph.facebook.com/v21.0"
+priv const MAX_INBOUND_PAYLOAD_BYTES: u64 = 262_144u64
+priv const MAX_SIG_HEADER_LEN: u64 = 512u64
+priv const MAX_ID_LEN: u64 = 128u64
+priv const FIRST_MILLIS_TS: i64 = 100_000_000_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct ChannelMessage {
+    pub project_id: str
+    pub channel: str
+    pub recipient: str
+    pub sender: str = ""
+    pub subject: str = ""
+    pub body_text: str = ""
+    pub template_name: str = ""
+    pub template_lang: str = "en_US"
+    pub reply_to_id: str = ""
+    pub idempotency_key: str = ""
+    pub dry_run: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChannelInboundEvent {
+    pub project_id: str
+    pub channel: str
+    pub provider: str = ""
+    pub external_id: str = ""
+    pub in_reply_to: str = ""
+    pub sender: str
+    pub recipient: str = ""
+    pub subject: str = ""
+    pub text: str
+    pub raw_text: str = ""
+    pub timestamp_s: i64 = 0i64
+    pub auto_action: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Constant-Time HMAC-SHA256 Webhook Verification (Meta / Email / SMS)
+// ---------------------------------------------------------------------------
+
+/// Computes lowercase hex HMAC-SHA256 for webhook signing and test fixtures.
+pub fn compute_hmac_sha256_hex(secret: str, raw_body: str) -> str {
+    let k: [u8] = secret
+    let m: [u8] = raw_body
+    std.enc.hex_32(std.crypto.hmac_sha256(k, m))
+}
+
+/// Builds a Meta-compatible `X-Hub-Signature-256` header (`sha256=<hex>`).
+pub fn sign_meta_signature(app_secret: str, raw_body: str) -> str {
+    "sha256=${compute_hmac_sha256_hex(app_secret, raw_body)}"
+}
+
+/// Constant-time check for Meta `X-Hub-Signature-256: sha256=<64-lower-hex>` (WhatsApp & IG DM).
+pub fn verify_meta_signature(app_secret: str, sig_header: str, raw_body: str) -> bool {
+    if sig_header.len() != 71u64 || raw_body.len() > MAX_INBOUND_PAYLOAD_BYTES { return false }
+    if !sig_header.starts_with("sha256=") { return false }
+    bloodflows.core.verify_hmac_sha256_header(raw_body, sig_header, app_secret, MIN_WEBHOOK_SECRET_LEN)
+}
+
+/// Constant-time HMAC-SHA256 verification for inbound email and SMS webhooks.
+/// Accepts either `sha256=<64-lower-hex>` or raw `<64-lower-hex>`.
+pub fn verify_webhook_hmac(secret: str, sig_header: str, raw_body: str) -> bool {
+    let n = sig_header.len()
+    if n == 0u64 || n > MAX_SIG_HEADER_LEN || raw_body.len() > MAX_INBOUND_PAYLOAD_BYTES {
+        return false
+    }
+    if has_ctl_or_crlf(sig_header) { return false }
+    if (n == 71u64 || n == 64u64) && sig_header.byte(0u64) > 32u8 && sig_header.byte(n - 1u64) > 32u8 {
+        return bloodflows.core.verify_hmac_sha256_header(raw_body, sig_header, secret, MIN_WEBHOOK_SECRET_LEN)
+    }
+    let trimmed = sig_header.trim()
+    if trimmed.len() != 71u64 && trimmed.len() != 64u64 { return false }
+    bloodflows.core.verify_hmac_sha256_header(raw_body, trimmed, secret, MIN_WEBHOOK_SECRET_LEN)
+}
+
+// ---------------------------------------------------------------------------
+// Identifier, Email, Phone & JSON Cursor Helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_safe_ident_byte(b: u8) -> bool {
+    let alnum = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+    alnum || b == 95u8 || b == 45u8 || b == 46u8
+}
+
+priv fn validate_safe_id(raw: str, label: str) -> Result<str, str> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > MAX_ID_LEN || has_ctl_or_crlf(s) || s.contains("..") {
+        return .Err("invalid ${label}")
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_safe_ident_byte(s.byte(i)) {
+            return .Err("${label} contains disallowed characters")
+        }
+        i += 1u64
+    }
+    .Ok(s)
+}
+
+/// Normalizes a phone number into strict E.164 format (`+<7..15 digits>`).
+pub fn normalize_phone_e164(raw: str) -> Result<str, str> {
+    let n = raw.len()
+    if n >= 8u64 && n <= 16u64 && raw.byte(0u64) == 43u8 {
+        let fast_ok = true
+        let f: u64 = 1u64
+        while f < n {
+            let b = raw.byte(f)
+            if b < 48u8 || b > 57u8 { fast_ok = false; break }
+            f += 1u64
+        }
+        if fast_ok { return .Ok(raw.clone()) }
+    }
+    if has_ctl_or_crlf(raw) { return .Err("phone contains control bytes") }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 32u64 {
+        return .Err("invalid phone number length")
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_byte(43u8)
+    let i: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            out.push_byte(b)
+            digits += 1u64
+        } else if (b == 43u8 && i == 0u64) || b == 32u8 || b == 45u8 || b == 40u8 || b == 41u8 || b == 46u8 {
+            // Allowed leading '+' or formatting punctuation
+        } else {
+            return .Err("phone contains invalid characters")
+        }
+        i += 1u64
+    }
+    if digits < 7u64 || digits > 15u64 {
+        return .Err("phone must contain 7 to 15 digits")
+    }
+    try { .Ok(std.bytes.Bytes.into_str(move out)?) } catch { _ => .Err("invalid phone encoding") }
+}
+
+/// Extracts and validates an email address from `"Display Name <a@b.com>"` or `"a@b.com"`.
+pub fn extract_email_address(raw: str) -> Result<str, str> {
+    if has_ctl_or_crlf(raw) { return .Err("email header contains control bytes") }
+    let trimmed = raw.trim()
+    let lt: u64 = 0u64
+    let gt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 60u8 { lt = i + 1u64 }
+        else if b == 62u8 && lt > 0u64 { gt = i; break }
+        i += 1u64
+    }
+    let candidate = if gt > lt { trimmed[lt..gt].clone() } else { trimmed }
+    let norm = normalize_email(candidate)
+    if !is_valid_email(norm) { return .Err("invalid email address") }
+    .Ok(norm)
+}
+
+priv fn normalize_unix_ts(raw_ts: i64, fallback_s: i64) -> i64 {
+    if raw_ts <= 0i64 { return fallback_s }
+    if raw_ts >= FIRST_MILLIS_TS { raw_ts / 1000i64 } else { raw_ts }
+}
+
+priv fn parse_cursor_ts(fc: std.json.Cursor, fallback_s: i64) -> i64 {
+    let raw = try { std.text.from_utf8_lossy(fc.raw()?) } catch { std.json.Bad { .. } => return fallback_s }
+    let n = raw.len()
+    let lo: u64 = 0u64
+    let hi = n
+    while lo < hi && (raw.byte(lo) == 32u8 || raw.byte(lo) == 34u8) { lo += 1u64 }
+    while hi > lo && (raw.byte(hi - 1u64) == 32u8 || raw.byte(hi - 1u64) == 34u8) { hi -= 1u64 }
+    if lo >= hi || (hi - lo) > 18u64 { return fallback_s }
+    let acc: i64 = 0i64
+    let i = lo
+    while i < hi {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return fallback_s }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    normalize_unix_ts(acc, fallback_s)
+}
+
+priv fn cursor_opt_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { cur.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_first_elem(mut cur: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_as_str_or_empty(cur: std.json.Cursor) -> str {
+    try { cur.as_str()? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn cursor_str_field(cur: std.json.Cursor, key: str) -> str {
+    try { cur.str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn json_key_eq(raw: [u8], want: str) -> bool {
+    if raw.len() != want.len() { return false }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] != want.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn resolve_channel_idem(tenant: str, channel: str, recipient: str, body: str, given: str) -> Result<str, str> {
+    let g = given.trim()
+    if !g.is_empty() {
+        if g.len() > 200u64 || has_ctl_or_crlf(g) {
+            return .Err("idempotency_key contains illegal characters or exceeds 200 bytes")
+        }
+        return .Ok(g)
+    }
+    let raw = "${channel}|${tenant}|${recipient}|${body}"
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw).view_of()))
+    .Ok("idem_${channel}_${digest[0u64..24u64]}")
+}
+
+// ---------------------------------------------------------------------------
+// Inbound Email Reply Parser & Zero-Alloc Span Quoted Reply Chain Stripper
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_hws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn span_trim(s: str, start: u64, end: u64) -> (u64, u64) {
+    let lo = start
+    let hi = end
+    while lo < hi && is_ascii_hws(s.byte(lo)) { lo += 1u64 }
+    while hi > lo && is_ascii_hws(s.byte(hi - 1u64)) { hi -= 1u64 }
+    (lo, hi)
+}
+
+priv fn span_starts_with(s: str, lo: u64, hi: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if hi - lo < plen { return false }
+    let i: u64 = 0u64
+    while i < plen {
+        if s.byte(lo + i) != prefix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn span_ends_with(s: str, lo: u64, hi: u64, suffix: str) -> bool {
+    let slen = suffix.len()
+    if hi - lo < slen { return false }
+    let off = hi - slen
+    let i: u64 = 0u64
+    while i < slen {
+        if s.byte(off + i) != suffix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn span_eq(s: str, lo: u64, hi: u64, target: str) -> bool {
+    (hi - lo) == target.len() && span_starts_with(s, lo, hi, target)
+}
+
+priv fn is_underscore_divider_span(s: str, lo: u64, hi: u64) -> bool {
+    if hi - lo < 10u64 { return false }
+    let i = lo
+    while i < hi {
+        if s.byte(i) != 95u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn next_line_span(s: str, pos: u64, n: u64) -> (u64, u64, u64) {
+    let i = pos
+    while i < n {
+        let b = s.byte(i)
+        if b == 10u8 { return (pos, i, i + 1u64) }
+        if b == 13u8 {
+            let nxt = if i + 1u64 < n && s.byte(i + 1u64) == 10u8 { i + 2u64 } else { i + 1u64 }
+            return (pos, i, nxt)
+        }
+        i += 1u64
+    }
+    (pos, n, n)
+}
+
+priv fn is_reply_cutoff_span(s: str, lo: u64, hi: u64, nlo: u64, nhi: u64) -> bool {
+    if span_starts_with(s, lo, hi, "On ") && (span_ends_with(s, lo, hi, "wrote:") || span_ends_with(s, nlo, nhi, "wrote:")) {
+        return true
+    }
+    if span_eq(s, lo, hi, "-----Original Message-----") || span_eq(s, lo, hi, "Begin forwarded message:") {
+        return true
+    }
+    if span_starts_with(s, lo, hi, "---------- Forwarded message") || is_underscore_divider_span(s, lo, hi) {
+        return true
+    }
+    span_starts_with(s, lo, hi, "From:")
+        && (span_starts_with(s, nlo, nhi, "Sent:")
+            || span_starts_with(s, nlo, nhi, "Date:")
+            || span_starts_with(s, nlo, nhi, "Subject:"))
+}
+
+/// Strips quoted email reply chains (`On ... wrote:`, `>` quote lines, forwarded dividers, sigs)
+/// using a single-pass byte-span scanner with minimal allocations.
+pub fn strip_email_quoted_replies(body: str) -> str {
+    let n = body.len()
+    if n == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let started = false
+    let pending_blanks: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let (ls, le, next_pos) = next_line_span(body, pos, n)
+        if span_eq(body, ls, le, "-- ") || span_eq(body, ls, le, "--") { break }
+        let (tlo, thi) = span_trim(body, ls, le)
+        let (nlo, nhi) = if next_pos < n {
+            let (nls, nle, _) = next_line_span(body, next_pos, n)
+            span_trim(body, nls, nle)
+        } else {
+            (0u64, 0u64)
+        }
+        if is_reply_cutoff_span(body, tlo, thi, nlo, nhi) { break }
+        pos = next_pos
+        if tlo < thi && body.byte(tlo) == 62u8 { continue }
+        if tlo == thi {
+            if started { pending_blanks += 1u64 }
+            continue
+        }
+        if started {
+            let b_idx: u64 = 0u64
+            while b_idx <= pending_blanks {
+                out.push_byte(10u8)
+                b_idx += 1u64
+            }
+        }
+        pending_blanks = 0u64
+        out.push_str(body[ls..le])
+        started = true
+    }
+    let res = try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+    res.trim()
+}
+
+priv fn extract_reply_from_header_obj(hc: std.json.Cursor) -> str {
+    let obj = hc
+    while (try { obj.next_field()? } catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "In-Reply-To") || json_key_eq(f.key_raw, "in-reply-to") || json_key_eq(f.key_raw, "in_reply_to") {
+            return cursor_as_str_or_empty(f.value)
+        }
+    }
+    ""
+}
+
+priv fn extract_reply_from_header_item(item: std.json.Cursor) -> str {
+    let name = ""
+    let val = ""
+    let it = item
+    while (try { it.next_field()? } catch { std.json.Bad { .. } => .None }) is .Some(hf) {
+        if json_key_eq(hf.key_raw, "Name") || json_key_eq(hf.key_raw, "name") { name = cursor_as_str_or_empty(hf.value) }
+        else if json_key_eq(hf.key_raw, "Value") || json_key_eq(hf.key_raw, "value") { val = cursor_as_str_or_empty(hf.value) }
+    }
+    if name == "In-Reply-To" || name.lower() == "in-reply-to" { val } else { "" }
+}
+
+priv fn extract_reply_from_headers_cursor(hc: std.json.Cursor) -> str {
+    let kind = try { hc.kind()? } catch { std.json.Bad { .. } => return "" }
+    if kind == std.json.Kind.Object { return extract_reply_from_header_obj(hc) }
+    if kind != std.json.Kind.Array { return "" }
+    let arr = hc
+    while (try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(item) {
+        let found = extract_reply_from_header_item(item)
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+priv fn extract_to_cursor(vc: std.json.Cursor) -> str {
+    let k = try { vc.kind()? } catch { std.json.Bad { .. } => return "" }
+    if k == std.json.Kind.Array {
+        let arr = vc
+        if cursor_first_elem(mut arr) is .Some(first) {
+            return cursor_as_str_or_empty(first)
+        }
+        return ""
+    }
+    cursor_as_str_or_empty(vc)
+}
+
+priv struct ParsedEmailFields {
+    from_raw: str = ""
+    to_raw: str = ""
+    subject: str = ""
+    ext_id: str = ""
+    reply_to: str = ""
+    raw_text: str = ""
+    provider: str = "generic"
+    ts: i64 = 0i64
+}
+
+priv fn apply_email_meta_field(k: [u8], val: std.json.Cursor, has_data: bool, now_s: i64, mut out: ParsedEmailFields) {
+    if json_key_eq(k, "message_id") || json_key_eq(k, "MessageID") || json_key_eq(k, "email_id") {
+        if json_key_eq(k, "MessageID") && !has_data { out.provider = "postmark" }
+        else if json_key_eq(k, "email_id") && !has_data { out.provider = "resend" }
+        if out.ext_id.is_empty() { out.ext_id = cursor_as_str_or_empty(val) }
+    } else if json_key_eq(k, "in_reply_to") || json_key_eq(k, "In-Reply-To") || json_key_eq(k, "InReplyTo") {
+        if out.reply_to.is_empty() { out.reply_to = cursor_as_str_or_empty(val) }
+    } else if json_key_eq(k, "headers") || json_key_eq(k, "Headers") {
+        if out.reply_to.is_empty() { out.reply_to = extract_reply_from_headers_cursor(val) }
+    } else if json_key_eq(k, "timestamp") {
+        out.ts = parse_cursor_ts(val, now_s)
+    }
+}
+
+priv fn apply_email_content_field(k: [u8], val: std.json.Cursor, has_data: bool, now_s: i64, mut out: ParsedEmailFields) {
+    if json_key_eq(k, "from") || json_key_eq(k, "From") || json_key_eq(k, "sender") {
+        if out.from_raw.is_empty() { out.from_raw = cursor_as_str_or_empty(val) }
+    } else if json_key_eq(k, "to") || json_key_eq(k, "To") || json_key_eq(k, "recipient") {
+        if out.to_raw.is_empty() { out.to_raw = extract_to_cursor(val) }
+    } else if json_key_eq(k, "subject") || json_key_eq(k, "Subject") {
+        if out.subject.is_empty() { out.subject = cursor_as_str_or_empty(val) }
+    } else if json_key_eq(k, "text") || json_key_eq(k, "TextBody") || json_key_eq(k, "body") {
+        if out.raw_text.is_empty() { out.raw_text = cursor_as_str_or_empty(val) }
+    } else {
+        apply_email_meta_field(k, val, has_data, now_s, mut out)
+    }
+}
+
+priv fn scan_email_object(obj_cur: std.json.Cursor, has_data: bool, now_s: i64) -> ParsedEmailFields {
+    let out = ParsedEmailFields {
+        provider: if has_data { "resend" } else { "generic" },
+        ts: now_s,
+    }
+    let c = obj_cur
+    while (try { c.next_field()? } catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        apply_email_content_field(f.key_raw, f.value, has_data, now_s, mut out)
+    }
+    out
+}
+
+/// Parses Resend, Postmark, or generic inbound email webhook JSON into a `ChannelInboundEvent`.
+pub fn parse_inbound_email_webhook(
+    project_id: str,
+    payload_json: str,
+    now_s: i64,
+) -> Result<ChannelInboundEvent, str> {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    let trimmed = payload_json.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_INBOUND_PAYLOAD_BYTES {
+        return .Err("inbound email payload empty or exceeds size limit")
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let k = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("invalid inbound email json") }
+    if k != std.json.Kind.Object { return .Err("inbound email payload must be a JSON object") }
+    let (body_cur, has_data) = match cursor_opt_field(cur, "data") {
+        .Some(dc) => (dc, true)
+        .None => (cur, false)
+    }
+    let parsed = scan_email_object(body_cur, has_data, now_s)
+    let sender = extract_email_address(parsed.from_raw)?
+    let recipient = if parsed.to_raw.is_empty() { "" } else { extract_email_address(parsed.to_raw)? }
+    let subject = parsed.subject.trim()
+    if has_ctl_or_crlf(subject) || subject.len() > MAX_SUBJECT_LEN {
+        return .Err("inbound email subject contains control bytes or exceeds limit")
+    }
+    let ext_id = parsed.ext_id.trim()
+    if has_ctl_or_crlf(ext_id) || ext_id.len() > 256u64 {
+        return .Err("inbound email message_id contains control bytes or exceeds limit")
+    }
+    let reply_to = parsed.reply_to.trim()
+    if has_ctl_or_crlf(reply_to) || reply_to.len() > 256u64 {
+        return .Err("inbound email in_reply_to contains control bytes or exceeds limit")
+    }
+    .Ok(ChannelInboundEvent {
+        project_id: tenant,
+        channel: "email",
+        provider: parsed.provider,
+        external_id: ext_id,
+        in_reply_to: reply_to,
+        sender: sender,
+        recipient: recipient,
+        subject: subject,
+        text: strip_email_quoted_replies(parsed.raw_text),
+        raw_text: parsed.raw_text,
+        timestamp_s: parsed.ts,
+        auto_action: "",
+    })
+}
+
+/// Verifies webhook HMAC-SHA256 before parsing inbound email webhook JSON.
+pub fn parse_verified_inbound_email(
+    project_id: str,
+    secret: str,
+    sig_header: str,
+    payload_json: str,
+    now_s: i64,
+) -> Result<ChannelInboundEvent, str> {
+    if !verify_webhook_hmac(secret, sig_header, payload_json) {
+        return .Err("invalid inbound email webhook signature")
+    }
+    parse_inbound_email_webhook(project_id, payload_json, now_s)
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp Business Cloud API Adapter (Strict 24-Hour Window Guard)
+// ---------------------------------------------------------------------------
+
+/// Enforces Meta WhatsApp Business 24-hour customer service window:
+/// free-form replies (`template_name == ""`) are rejected after 86400s.
+pub fn check_whatsapp_window(
+    last_inbound_s: i64,
+    now_s: i64,
+    template_name: str,
+) -> Result<(), str> {
+    if now_s <= 0i64 || last_inbound_s < 0i64 {
+        return .Err("invalid_whatsapp_window_timestamps")
+    }
+    let tpl = template_name.trim()
+    if !tpl.is_empty() {
+        let _ = validate_safe_id(tpl, "whatsapp template_name")?
+        return .Ok(())
+    }
+    if last_inbound_s == 0i64 || now_s < last_inbound_s || (now_s - last_inbound_s) > WHATSAPP_WINDOW_SECS {
+        return .Err("outside_24h_window_template_required")
+    }
+    .Ok(())
+}
+
+priv struct WaMsgFields {
+    recipient: str = ""
+    from_raw: str = ""
+    ext_id: str = ""
+    reply_to: str = ""
+    text_body: str = ""
+    ts: i64 = 0i64
+}
+
+priv fn scan_whatsapp_msg(msg_cur: std.json.Cursor, recipient: str, now_s: i64) -> WaMsgFields {
+    let out = WaMsgFields { recipient: recipient.clone(), ts: now_s }
+    let mc = msg_cur
+    while (try { mc.next_field()? } catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "from") { out.from_raw = cursor_as_str_or_empty(f.value) }
+        else if json_key_eq(f.key_raw, "id") { out.ext_id = cursor_as_str_or_empty(f.value) }
+        else if json_key_eq(f.key_raw, "timestamp") { out.ts = parse_cursor_ts(f.value, now_s) }
+        else if json_key_eq(f.key_raw, "context") { out.reply_to = cursor_str_field(f.value, "id").trim() }
+        else if json_key_eq(f.key_raw, "text") { out.text_body = cursor_str_field(f.value, "body") }
+        else if json_key_eq(f.key_raw, "button") && out.text_body.is_empty() { out.text_body = cursor_str_field(f.value, "text") }
+    }
+    out
+}
+
+priv fn extract_whatsapp_fields(payload_json: str, now_s: i64) -> Result<WaMsgFields, str> {
+    let cur = std.json.Cursor.new(payload_json.trim())
+    let entries = match cursor_opt_field(cur, "entry") { .Some(c) => c, .None => return .Err("whatsapp webhook missing entry array") }
+    let entry = match cursor_first_elem(mut entries) { .Some(c) => c, .None => return .Err("whatsapp webhook entry array is empty") }
+    let changes = match cursor_opt_field(entry, "changes") { .Some(c) => c, .None => return .Err("whatsapp webhook missing changes array") }
+    let change = match cursor_first_elem(mut changes) { .Some(c) => c, .None => return .Err("whatsapp webhook changes array is empty") }
+    let val = match cursor_opt_field(change, "value") { .Some(v) => v, .None => return .Err("whatsapp webhook missing value object") }
+    let recipient = ""
+    let has_msg = false
+    let parsed = WaMsgFields { ts: now_s }
+    let vc = val
+    while (try { vc.next_field()? } catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "metadata") {
+            let disp = cursor_str_field(f.value, "display_phone_number")
+            recipient = if disp.is_empty() { cursor_str_field(f.value, "phone_number_id") } else { disp }
+        } else if json_key_eq(f.key_raw, "messages") {
+            let marr = f.value
+            if cursor_first_elem(mut marr) is .Some(msg) {
+                parsed = scan_whatsapp_msg(msg, recipient.clone(), now_s)
+                has_msg = true
+            }
+        }
+    }
+    if !has_msg { return .Err("whatsapp webhook missing messages array") }
+    if parsed.recipient.is_empty() && !recipient.is_empty() { parsed.recipient = recipient }
+    .Ok(parsed)
+}
+
+/// Verifies `X-Hub-Signature-256` and parses a Meta WhatsApp Business inbound webhook payload.
+pub fn parse_whatsapp_webhook(
+    project_id: str,
+    app_secret: str,
+    sig_header: str,
+    payload_json: str,
+    now_s: i64,
+) -> Result<ChannelInboundEvent, str> {
+    let tenant = getzeny.web_core.require_tenant(project_id)?
+    if !verify_meta_signature(app_secret, sig_header, payload_json) {
+        return .Err("invalid_meta_webhook_signature")
+    }
+    let parsed = extract_whatsapp_fields(payload_json, now_s)?
+    let sender = normalize_phone_e164(parsed.from_raw)?
+    let ext_id = parsed.ext_id.trim()
+    if has_ctl_or_crlf(ext_id) || ext_id.len() > 256u64 { return .Err("invalid whatsapp message id") }
+    .Ok(ChannelInboundEvent {
+        project_id: tenant,
+        channel: "whatsapp",
+        provider: "meta_whatsapp",
+        external_id: ext_id,
+        in_reply_to: parsed.reply_to,
+        sender: sender,
+        recipient: parsed.recipient,
+        subject: "",
+        text: parsed.text_body.trim(),
+        raw_text: parsed.text_body,
+        timestamp_s: parsed.ts,
+        auto_action: "",
+    })
+}
+
+/// Builds an audited WhatsApp Business Cloud API outbound request with strict 24h window guard.
+pub fn build_whatsapp_outbound_request(
+    phone_number_id: str,
+    access_token: str,
+    msg: ChannelMessage,
+    last_inbound_s: i64,
+    now_s: i64,
+) -> Result<getzeny.connectors.OutboundRequest, str> {
+    let tenant = getzeny.web_core.require_tenant(msg.project_id)?
+    if msg.channel.trim().lower() != "whatsapp" { return .Err("channel must be 'whatsapp'") }
+    let pnid = validate_safe_id(phone_number_id, "phone_number_id")?
+    if has_ctl_or_crlf(access_token) { return .Err("access_token contains control bytes") }
+    if !msg.dry_run && access_token.trim().is_empty() {
+        return .Err("live whatsapp send requires non-empty access_token")
+    }
+    let to_e164 = normalize_phone_e164(msg.recipient)?
+    check_whatsapp_window(last_inbound_s, now_s, msg.template_name)?
+    let tpl = msg.template_name.trim()
+    let lang = if msg.template_lang.trim().is_empty() { "en_US" } else { validate_safe_id(msg.template_lang, "template_lang")? }
+    if tpl.is_empty() && msg.body_text.trim().is_empty() {
+        return .Err("whatsapp free-form message requires body_text")
+    }
+    let idem = resolve_channel_idem(tenant, "whatsapp", to_e164, if tpl.is_empty() { msg.body_text } else { tpl }, msg.idempotency_key)?
+    let w = std.json.Writer.with_capacity(256u64 + msg.body_text.len())
+    w.begin_object()
+    w.field_str("messaging_product", "whatsapp")
+    w.field_str("to", to_e164)
+    if !tpl.is_empty() {
+        w.field_str("type", "template")
+        w.key("template")
+        w.begin_object()
+        w.field_str("name", tpl)
+        w.key("language")
+        w.begin_object()
+        w.field_str("code", lang)
+        w.end_object()
+        w.end_object()
+    } else {
+        w.field_str("type", "text")
+        w.key("text")
+        w.begin_object()
+        w.field_bool("preview_url", false)
+        w.field_str("body", msg.body_text)
+        w.end_object()
+    }
+    w.end_object()
+    .Ok(build_json_post_request("${META_GRAPH_BASE}/${pnid}/messages", access_token, idem, w.finish(), msg.dry_run))
+}

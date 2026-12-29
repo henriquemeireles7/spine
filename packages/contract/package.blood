@@ -1,0 +1,7 @@
+Package {
+    name: "getzeny.contract"
+    version: "0.3.0"
+    caps: []
+    test_caps: []
+    deps: []
+}

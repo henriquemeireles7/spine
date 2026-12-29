@@ -1,0 +1,305 @@
+namespace getzeny.auth
+
+pub const API_KEY_TOTAL_LEN: u64 = 61u64
+
+@derive(std.Json, Eq, Show)
+pub struct IssuedApiKey {
+    pub project_id: str
+    pub key_id: str
+    pub workspace_id: str
+    pub key_prefix: str
+    pub raw_key: str
+    pub scopes: str
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApiKeyPrincipal {
+    pub project_id: str
+    pub key_id: str
+    pub workspace_id: str
+    pub key_prefix: str
+    pub scopes: str
+    pub last_used_at: i64
+}
+
+priv fn is_scope_byte(b: u8) -> bool {
+    is_lower_alnum(b) || b == ':' || b == '*' || b == '_' || b == '-'
+}
+
+priv fn is_valid_scope_token(tok: str) -> bool {
+    if tok.is_empty() || tok.len() > 64u64 { return false }
+    for i in 0u64..tok.len() {
+        if !is_scope_byte(tok.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn normalize_scopes(raw: str) -> Result<str, str> {
+    let lower = getzeny.web_core.ascii_lower_str(raw.trim()).replace(" ", ",")
+    let parts = lower.split(",")
+    let kept: Vec<str> = []
+    for p in parts {
+        let tok = p.trim()
+        if tok.is_empty() { continue }
+        if !is_valid_scope_token(tok) {
+            return .Err("Invalid scope token")
+        }
+        if !kept.contains(tok) {
+            kept.push(tok)
+        }
+    }
+    if kept.is_empty() {
+        return .Err("At least one API key scope is required")
+    }
+    .Ok(std.text.join(kept, ","))
+}
+
+priv fn is_lower_hex_range(s: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn trim_ascii_bounds(s: str, start: u64, end: u64) -> (u64, u64) {
+    let lo = start
+    let hi = end
+    while lo < hi && s.byte(lo) <= 32u8 { lo += 1u64 }
+    while hi > lo && s.byte(hi - 1u64) <= 32u8 { hi -= 1u64 }
+    (lo, hi)
+}
+
+priv fn scope_range_matches(granted: str, gs: u64, ge: u64, req: str, rs: u64, re: u64) -> bool {
+    let glen = ge - gs
+    let rlen = re - rs
+    if glen == 0u64 { return false }
+    if glen == 1u64 && granted.byte(gs) == '*' { return true }
+    if glen >= 2u64 && granted.byte(ge - 2u64) == ':' && granted.byte(ge - 1u64) == '*' {
+        let plen = glen - 1u64
+        if rlen < plen { return false }
+        for i in 0u64..plen {
+            if std.text.ascii_lower(granted.byte(gs + i)) != std.text.ascii_lower(req.byte(rs + i)) {
+                return false
+            }
+        }
+        return true
+    }
+    if glen != rlen { return false }
+    for i in 0u64..glen {
+        if std.text.ascii_lower(granted.byte(gs + i)) != std.text.ascii_lower(req.byte(rs + i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn scopes_allow(granted_scopes: str, required_scope: str) -> bool {
+    let (rs, re) = trim_ascii_bounds(required_scope, 0u64, required_scope.len())
+    if rs >= re { return true }
+    let n = granted_scopes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && granted_scopes.byte(end) != ',' { end += 1u64 }
+        let (gs, ge) = trim_ascii_bounds(granted_scopes, pos, end)
+        if gs < ge && scope_range_matches(granted_scopes, gs, ge, required_scope, rs, re) {
+            return true
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    false
+}
+
+priv fn parse_api_key_prefix(raw_key: str) -> Option<str> {
+    let clean = raw_key.trim()
+    if clean.len() != API_KEY_TOTAL_LEN { return .None }
+    if !clean.starts_with("gza_") || clean.byte(12u64) != '_' { return .None }
+    if !is_lower_hex_range(clean, 4u64, 12u64) || !is_lower_hex_range(clean, 13u64, 61u64) {
+        return .None
+    }
+    .Some(clean[0u64..12u64].clone())
+}
+
+pub fn create_api_key(
+    mut db: bsqlite.Database,
+    project_id: str,
+    workspace_id: str,
+    scopes: str,
+    now_s: i64,
+) -> Result<IssuedApiKey, str> needs { std.sys.Fs, std.sys.Random } {
+    let tenant = match require_auth_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let ws = workspace_id.trim()
+    if !is_safe_id(ws) {
+        return .Err("Invalid workspace_id")
+    }
+    let norm_scopes = match normalize_scopes(scopes) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if now_s <= 0i64 {
+        return .Err("Timestamp must be positive")
+    }
+    let id_hex = match random_hex(12u64) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let prefix_hex = match random_hex(4u64) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let secret_hex = match random_hex(24u64) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let key_id = "key_${id_hex}"
+    let key_prefix = "gza_${prefix_hex}"
+    let raw_key = "${key_prefix}_${secret_hex}"
+    let key_hash = sha256_hex(raw_key)
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(key_id),
+        getzeny.web_core.sql_text(ws),
+        getzeny.web_core.sql_text(key_prefix),
+        getzeny.web_core.sql_text(key_hash),
+        getzeny.web_core.sql_text(norm_scopes),
+        getzeny.web_core.sql_int(now_s),
+    ]
+    let sql = "INSERT INTO auth_api_keys (project_id, key_id, workspace_id, key_prefix, key_hash, scopes, revoked_at, last_used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)"
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(_) {
+        return .Err("Failed to persist API key")
+    }
+    .Ok(IssuedApiKey {
+        project_id: tenant,
+        key_id: key_id,
+        workspace_id: ws,
+        key_prefix: key_prefix,
+        raw_key: raw_key,
+        scopes: norm_scopes,
+        created_at: now_s,
+    })
+}
+
+priv struct StoredApiKey {
+    key_id: str
+    workspace_id: str
+    scopes: str
+    revoked_at: i64
+    last_used_at: i64
+}
+
+priv fn find_matching_api_key(
+    mut db: bsqlite.Database,
+    project_id: str,
+    key_prefix: str,
+    candidate_hash: str,
+) -> Option<StoredApiKey> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_text(project_id),
+        getzeny.web_core.sql_text(key_prefix),
+    ]
+    let sql = "SELECT key_id, workspace_id, key_hash, scopes, revoked_at, last_used_at FROM auth_api_keys WHERE project_id = ? AND key_prefix = ?"
+    let qres = try db.query_params(sql, params)
+    if qres is .Ok(rs) {
+        let matched: Option<StoredApiKey> = .None
+        for row in rs.rows {
+            let stored_hash = getzeny.web_core.row_str(row, 2u64)
+            if getzeny.web_core.constant_time_eq(stored_hash, candidate_hash) {
+                matched = .Some(StoredApiKey {
+                    key_id: getzeny.web_core.row_str(row, 0u64),
+                    workspace_id: getzeny.web_core.row_str(row, 1u64),
+                    scopes: getzeny.web_core.row_str(row, 3u64),
+                    revoked_at: getzeny.web_core.row_i64(row, 4u64),
+                    last_used_at: getzeny.web_core.row_i64(row, 5u64),
+                })
+            }
+        }
+        return matched
+    }
+    .None
+}
+
+pub fn verify_api_key(
+    mut db: bsqlite.Database,
+    project_id: str,
+    raw_key: str,
+    required_scope: str,
+    now_s: i64,
+) -> Result<ApiKeyPrincipal, str> needs { std.sys.Fs } {
+    let tenant = match require_auth_tenant(project_id) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let clean_key = raw_key.trim()
+    let key_prefix = match parse_api_key_prefix(clean_key) {
+        .Some(p) => p
+        .None => return .Err("Invalid API key format")
+    }
+    let candidate_hash = sha256_hex(clean_key)
+    let matched = match find_matching_api_key(mut db, tenant, key_prefix, candidate_hash) {
+        .Some(k) => k
+        .None => return .Err("Invalid API key")
+    }
+    if matched.revoked_at != 0i64 {
+        return .Err("API key has been revoked")
+    }
+    if !scopes_allow(matched.scopes, required_scope) {
+        return .Err("API key lacks required scope")
+    }
+    if matched.last_used_at != now_s {
+        let up: Vec<bsqlite.OwnedVal> = [
+            getzeny.web_core.sql_int(now_s),
+            getzeny.web_core.sql_text(tenant),
+            getzeny.web_core.sql_text(matched.key_id),
+        ]
+        let _ = try db.exec_params("UPDATE auth_api_keys SET last_used_at = ? WHERE project_id = ? AND key_id = ?", up)
+    }
+    .Ok(ApiKeyPrincipal {
+        project_id: tenant,
+        key_id: matched.key_id,
+        workspace_id: matched.workspace_id,
+        key_prefix: key_prefix,
+        scopes: matched.scopes,
+        last_used_at: now_s,
+    })
+}
+
+pub fn revoke_api_key(
+    mut db: bsqlite.Database,
+    project_id: str,
+    key_id: str,
+    now_s: i64,
+) -> bool needs { std.sys.Fs } {
+    if now_s <= 0i64 { return false }
+    let tenant = match require_auth_tenant(project_id) {
+        .Ok(t) => t
+        .Err(_) => return false
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        getzeny.web_core.sql_int(now_s),
+        getzeny.web_core.sql_text(tenant),
+        getzeny.web_core.sql_text(key_id.trim()),
+    ]
+    let sql = "UPDATE auth_api_keys SET revoked_at = ? WHERE project_id = ? AND key_id = ? AND revoked_at = 0"
+    let res: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(n) => n > 0i64
+        .Err(_) => false
+    }
+}

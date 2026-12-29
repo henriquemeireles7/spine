@@ -1,0 +1,137 @@
+namespace getzeny.web_core
+
+// Ten-rounds hardening regression tests for async request parking, extra-fd collision guards,
+// extreme i64/u64 timeout overflow safety, zero config defaults, and 100-continue smuggling.
+
+priv fn probe_smuggled_expect_and_http10(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+    // 1. Bare LF smuggling Transfer-Encoding before Expect: 100-continue -> MUST get 400 (never 100 Continue).
+    let c_smug = try { std.sys.Net.connect(addr, .None)? } catch { _ => return false }
+    let _ = try std.sys.Net.send(c_smug, std.bytes.of_str("POST /echo HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nX-A: b\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").view_of())
+    let r_smug = try { v3_text(v3_recv_all(c_smug)?) } catch { _ => "" }
+    std.sys.Net.close_quiet(move c_smug)
+
+    // 2. HTTP/1.0 with Expect: 100-continue -> RFC 9110 §10.1.1 MUST NOT send 100 Continue.
+    let c_10 = try { std.sys.Net.connect(addr, .None)? } catch { _ => return false }
+    let _ = try std.sys.Net.send(c_10, std.bytes.of_str("POST /echo HTTP/1.0\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n").view_of())
+    std.time.sleep(std.time.millis(30i64))
+    let _ = try std.sys.Net.send(c_10, std.bytes.of_str("test").view_of())
+    let r_10 = try { v3_text(v3_recv_all(c_10)?) } catch { _ => "" }
+    std.sys.Net.close_quiet(move c_10)
+
+    r_smug.starts_with("HTTP/1.1 400 Bad Request\r\n") && !r_smug.contains("100 Continue")
+        && r_10.starts_with("HTTP/1.1 200 OK\r\n") && !r_10.contains("100 Continue") && r_10.contains("test")
+}
+
+test "ten-rounds: polled_park guards fd collisions, extreme timeouts, zero configs, and smuggled 100-continue" {
+    provide { std.sys.Host } {
+        let fds_before = open_fd_count()
+        {
+            let dir = std.r#test.TempDir.with_prefix("wc-tr-guards")?
+            let root = dir.path()
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = open_wal_db(std.path.join(root, "tr.db"))?
+            defer bsqlite.Database.close(move db)
+            init_pkv(mut db)?
+
+            let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+            let listener = bound.0
+            let port = bound.1
+            defer std.sys.Net.close_quiet(move listener)
+            let lraw = listener.borrow().raw_fd()
+            let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+            // Test 1: register_extra_fd rejects negative fd, listener fd, and active client fd,
+            // plus extreme i64::MAX timeouts and zero caps do not panic.
+            let c1 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c1)
+            std.sys.Net.send(c1, std.bytes.of_str("GET /guard HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+
+            let i64_max: i64 = 9_223_372_036_854_775_807i64
+            let cfg = PolledServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                read_timeout_ms: i64_max,
+                idle_max_ms: i64_max,
+                write_timeout_ms: i64_max,
+                sse_tick_ms: i64_max,
+                park_timeout_ms: -5i64,
+                max_parked: 0u64,
+                max_extra_fds: 0u64,
+                max_requests: 1u64,
+                tick_interval_ms: i64_max,
+                security: default_security_policy(),
+            }
+            let served = provide { std.sys.Poll.Live } {
+                serve_polled_async_listener_db(
+                    listener,
+                    mut db,
+                    cfg,
+                    { mut hdb, _req, mut ctx =>
+                        let neg_ok = ctx.register_extra_fd(-1i32, 1u64, .Read)
+                        let lis_ok = ctx.register_extra_fd(lraw, 2u64, .Read)
+                        let cli_ok = ctx.register_extra_fd(ctx.st.active_handler_raw, 3u64, .Read)
+                        // Force park token wraparound to 1u64 after parking token 1u64 -> must not collide.
+                        let t1 = ctx.alloc_park_token()
+                        ctx.st.next_park_token = 18_446_744_073_709_551_615u64
+                        let _t_max = ctx.alloc_park_token()
+                        ctx.set_next_park_timeout_ms(i64_max)
+                        park_db_set(mut hdb, "guard_ok", if !neg_ok && !lis_ok && !cli_ok { 1i64 } else { 0i64 })
+                        park_db_set(mut hdb, "t1", t1.to_i64())
+                        outcome_park(t1)
+                    },
+                    { mut hdb, _evs, mut ctx =>
+                        let t1 = park_db_get(mut hdb, "t1").to_u64()
+                        if t1 > 0u64 && ctx.is_parked(t1) {
+                            let next_tok = ctx.alloc_park_token()
+                            let set_ok = ctx.set_park_timeout_ms(t1, i64_max)
+                            park_db_set(mut hdb, "wrap_ok", if next_tok != t1 && set_ok { 1i64 } else { 0i64 })
+                            let _ = ctx.complete_parked(t1, json_response(200u16, "{\"guarded\":true}"))
+                        }
+                    },
+                    { _hdb, _s => sse_tick_done() },
+                )
+            }
+            assert served == .Ok(1u64)
+            assert park_db_get(mut db, "guard_ok") == 1i64
+            assert park_db_get(mut db, "wrap_ok") == 1i64
+            let r1 = v3_text(v3_recv_all(c1)?)
+            assert r1.starts_with("HTTP/1.1 200 OK\r\n") && r1.contains("{\"guarded\":true}")
+
+            // Test 2: smuggled bare LF before Expect: 100-continue and HTTP/1.0 Expect: 100-continue.
+            let b2 = bind_tcp_listener("127.0.0.1", 0u16)?
+            let l2 = b2.0
+            let p2 = b2.1
+            defer std.sys.Net.close_quiet(move l2)
+            let cfg2 = PolledServerConfig {
+                host: "127.0.0.1",
+                port: p2,
+                read_timeout_ms: 2_000i64,
+                idle_max_ms: 2_000i64,
+                max_requests: 2u64,
+                security: default_security_policy(),
+            }
+            let (s2, ok2) = provide { std.tasks.PoolTasks } {
+                scope {
+                    let t = fork { probe_smuggled_expect_and_http10(p2) }
+                    let s2 = provide { std.sys.Poll.Live } {
+                        serve_polled_async_listener_db(
+                            l2,
+                            mut db,
+                            cfg2,
+                            { _hdb, req, mut _ctx => outcome_reply(json_response(200u16, req.body)) },
+                            { _hdb, _evs, mut _ctx => () },
+                            { _hdb, _s => sse_tick_done() },
+                        )
+                    }
+                    let ok2 = std.tasks.Task.join_ok(move t)
+                    (s2, ok2)
+                }
+            }
+            assert s2 == .Ok(2u64)
+            assert ok2
+        }
+        assert open_fd_count() == fds_before
+    }
+}

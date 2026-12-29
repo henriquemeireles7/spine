@@ -1,0 +1,27 @@
+namespace starter_app
+
+// Speed round 1: static page bytes are built once at boot. The cache must never change what a
+// caller sees, and live numbers on the dashboard must still move.
+
+test "boot page cache serves the same bytes as a fresh render and keeps live counts" {
+    provide { std.sys.Host } {
+        let db = open_starter_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fresh = default_starter_config()
+        let primed = prime_static_pages(default_starter_config())
+        assert !primed.page_cache.dash_head.is_empty()
+        for p in ["/", "/api/openapi.json", "/api/agent-map.json"] {
+            let a = handle_request(mut db, fresh, make_req("GET", p, "", ""))
+            let b = handle_request(mut db, primed, make_req("GET", p, "", ""))
+            assert a.status == 200u16
+            assert a.body == b.body
+            assert a.content_type == b.content_type
+        }
+        let before = handle_request(mut db, primed, make_req("GET", "/", "", "")).body
+        let up = handle_request(mut db, primed, make_member_req(primed, "POST", "/api/storage/put", "", "{\"filename\":\"a.txt\",\"content\":\"hi\"}"))
+        assert up.status == 201u16
+        let after = handle_request(mut db, primed, make_req("GET", "/", "", "")).body
+        assert before != after
+        assert after == handle_request(mut db, fresh, make_req("GET", "/", "", "")).body
+    }
+}

@@ -1,0 +1,368 @@
+namespace getzeny.macos_shell
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateManifest {
+    pub app_name: str
+    pub current_version: str
+    pub target_version: str
+    pub artifact_url: str
+    pub artifact_path: str
+    pub target_binary_path: str
+    pub expected_sha256: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdatePlan {
+    pub ok: bool
+    pub dry_run: bool
+    pub needs_update: bool
+    pub verified_sha256: str
+    pub staging_path: str
+    pub backup_path: str
+    pub steps: Vec<str>
+    pub error: str
+}
+
+/// Computes lowercase hex SHA-256 digest of a byte slice using native std.crypto.sha256.
+pub fn sha256_hex_bytes(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// Returns true iff hex is a 64-character hexadecimal SHA-256 string (zero allocations).
+pub fn is_valid_sha256_hex(hex: str) -> bool {
+    if hex.len() != 64u64 { return false }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if !std.text.is_ascii_hexdigit(hex.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8) + 10u8 }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8) + 10u8 }
+    255u8
+}
+
+/// Zero-allocation constant-time SHA-256 verification of artifact_bytes against expected_hex (fail-closed).
+pub fn verify_update_sha256(artifact_bytes: [u8], expected_hex: str) -> bool {
+    let n = expected_hex.len()
+    let start: u64 = 0u64
+    while start < n && expected_hex.byte(start) <= 32u8 { start += 1u64 }
+    let stop: u64 = n
+    while stop > start && expected_hex.byte(stop - 1u64) <= 32u8 { stop -= 1u64 }
+    if stop - start != 64u64 { return false }
+    let digest = std.crypto.sha256(artifact_bytes)
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let hi = hex_nibble(expected_hex.byte(start + (i * 2u64)))
+        let lo = hex_nibble(expected_hex.byte(start + (i * 2u64) + 1u64))
+        if hi == 255u8 || lo == 255u8 { return false }
+        let want = (hi << 4u8) | lo
+        diff = diff | (digest[i] ^ want)
+        i += 1u64
+    }
+    diff == 0u8
+}
+
+priv fn strip_build_metadata(ver: str) -> str {
+    let raw: [u8] = ver
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 43u8 { return ver[0u64..i].clone() }
+        i += 1u64
+    }
+    ver.clone()
+}
+
+priv fn split_semver_core_and_pre(ver: str) -> (str, str) {
+    let t = ver.trim()
+    let no_v = if t.starts_with("v") && t.len() > 1u64 { t[1u64..t.len()].clone() } else { t.clone() }
+    let clean = strip_build_metadata(no_v)
+    let raw: [u8] = clean
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 45u8 {
+            return (clean[0u64..i].clone(), clean[(i + 1u64)..raw.len()].clone())
+        }
+        i += 1u64
+    }
+    (clean, "")
+}
+
+priv fn parse_semver_parts(core: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for seg in core.split(".") {
+        let digits = ""
+        for b in std.bytes.of_str(seg) {
+            if std.text.is_ascii_digit(b) { digits.push_byte(b) } else { break }
+        }
+        let n = if digits.is_empty() { 0u64 } else {
+            try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        }
+        out.push(n)
+    }
+    out
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn compare_prerelease_ident(a: str, b: str) -> i32 {
+    if a == b { return 0i32 }
+    let a_num = is_all_ascii_digits(a)
+    let b_num = is_all_ascii_digits(b)
+    if a_num && b_num {
+        let an = try { std.num.parse_u64(a)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        let bn = try { std.num.parse_u64(b)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        return if an > bn { 1i32 } else if an < bn { -1i32 } else { 0i32 }
+    }
+    if a_num != b_num {
+        return if a_num { -1i32 } else { 1i32 }
+    }
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb { return if ba > bb { 1i32 } else { -1i32 } }
+        i += 1u64
+    }
+    if a.len() > b.len() { 1i32 } else { -1i32 }
+}
+
+priv fn prerelease_is_newer(target_pre: str, current_pre: str) -> bool {
+    if target_pre.is_empty() && current_pre.is_empty() { return false }
+    if target_pre.is_empty() { return true }
+    if current_pre.is_empty() { return false }
+    let ap: Vec<str> = []
+    for s in target_pre.split(".") { ap.push(s.clone()) }
+    let bp: Vec<str> = []
+    for s in current_pre.split(".") { bp.push(s.clone()) }
+    let min_n = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+    let i: u64 = 0u64
+    while i < min_n {
+        let cmp = compare_prerelease_ident(ap[i], bp[i])
+        if cmp != 0i32 { return cmp > 0i32 }
+        i += 1u64
+    }
+    ap.len() > bp.len()
+}
+
+/// Returns true when target version is strictly newer than current version (SemVer 2.0.0).
+pub fn version_is_newer(target: str, current: str) -> bool {
+    let (a_core, a_pre) = split_semver_core_and_pre(target)
+    let (b_core, b_pre) = split_semver_core_and_pre(current)
+    let a = parse_semver_parts(a_core)
+    let b = parse_semver_parts(b_core)
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let x = if i < a.len() { a[i] } else { 0u64 }
+        let y = if i < b.len() { b[i] } else { 0u64 }
+        if x != y { return x > y }
+        i += 1u64
+    }
+    prerelease_is_newer(a_pre, b_pre)
+}
+
+priv fn is_hex_octet_literal(seg: str) -> bool {
+    if seg.len() < 3u64 || seg.byte(0u64) != 48u8 || seg.byte(1u64) != 120u8 { return false }
+    let i: u64 = 2u64
+    while i < seg.len() {
+        if !std.text.is_ascii_hexdigit(seg.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_private_ipv4_octets(o0: u64, o1: u64) -> bool {
+    if o0 == 0u64 || o0 == 10u64 || o0 == 127u64 { return true }
+    if o0 == 169u64 && o1 == 254u64 { return true }
+    if o0 == 192u64 && o1 == 168u64 { return true }
+    if o0 == 172u64 && o1 >= 16u64 && o1 <= 31u64 { return true }
+    o0 == 100u64 && o1 >= 64u64 && o1 <= 127u64
+}
+
+priv fn is_private_or_noncanonical_ipv4(h: str) -> bool {
+    let segs: Vec<str> = []
+    for s in h.split(".") { segs.push(s.clone()) }
+    if segs.is_empty() { return true }
+    let has_noncanonical = false
+    for seg in segs {
+        if seg.is_empty() { return true }
+        if is_hex_octet_literal(seg) {
+            has_noncanonical = true
+            continue
+        }
+        if !is_all_ascii_digits(seg) { return false }
+        if seg.len() > 1u64 && seg.byte(0u64) == 48u8 {
+            has_noncanonical = true
+        }
+    }
+    if has_noncanonical || segs.len() != 4u64 { return true }
+    let octs: Vec<u64> = []
+    for seg in segs {
+        let v = try { std.num.parse_u64(seg)? } catch { std.Malformed { .. } | std.Overflow { .. } => return true }
+        if v > 255u64 { return true }
+        octs.push(v)
+    }
+    is_private_ipv4_octets(octs[0u64], octs[1u64])
+}
+
+priv fn is_private_ipv6_bracketed(h: str) -> bool {
+    let close_opt: Option<u64> = try { .Some(h.find("]")?) } catch { NotFound { .. } => .None }
+    let inner = match close_opt {
+        .Some(idx) => if idx > 1u64 { h[1u64..idx].clone() } else { return true }
+        .None => return true
+    }
+    if inner == "::1" || inner == "::" || inner.starts_with("fe80:") || inner.starts_with("fc") || inner.starts_with("fd") {
+        return true
+    }
+    // Block IPv4-mapped / IPv4-compatible IPv6 (e.g. [::ffff:127.0.0.1], [0:0:0:0:0:ffff:...], [::ffff:7f00:1])
+    inner.starts_with("::ffff:") || inner.contains(":ffff:") || inner.contains(".")
+}
+
+priv fn is_private_or_loopback_host(host: str) -> bool {
+    let h = host.lower()
+    while h.ends_with(".") && h.len() > 1u64 {
+        h = h[0u64..(h.len() - 1u64)].clone()
+    }
+    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") {
+        return true
+    }
+    if h.starts_with("[") {
+        return is_private_ipv6_bracketed(h)
+    }
+    is_private_or_noncanonical_ipv4(h)
+}
+
+priv fn is_safe_https_url(url: str) -> bool {
+    if url.is_empty() { return true }
+    if !url.starts_with("https://") || url.len() <= 8u64 { return false }
+    let i: u64 = 0u64
+    while i < url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 92u8 || b == 60u8 || b == 62u8 { return false }
+        i += 1u64
+    }
+    let auth_end = url.len()
+    let j: u64 = 8u64
+    while j < url.len() {
+        let b = url.byte(j)
+        if b == 47u8 || b == 63u8 || b == 35u8 { auth_end = j; break }
+        if b == 64u8 { return false }
+        j += 1u64
+    }
+    if auth_end <= 8u64 { return false }
+    let host_port = url[8u64..auth_end]
+    let colon_opt: Option<u64> = try { .Some(host_port.find(":")?) } catch { NotFound { .. } => .None }
+    let host = if host_port.starts_with("[") {
+        host_port.clone()
+    } else {
+        match colon_opt {
+            .Some(c) => host_port[0u64..c].clone()
+            .None => host_port.clone()
+        }
+    }
+    if host.is_empty() || !host.contains(".") || is_private_or_loopback_host(host) {
+        return false
+    }
+    true
+}
+
+priv fn validate_manifest(m: UpdateManifest) -> Result<(), str> {
+    if !is_safe_app_name(m.app_name) { return .Err("invalid app_name in update manifest") }
+    if !is_safe_version(m.current_version) { return .Err("invalid current_version in update manifest") }
+    if !is_safe_version(m.target_version) { return .Err("invalid target_version in update manifest") }
+    if !is_safe_https_url(m.artifact_url) { return .Err("artifact_url must use https:// without control chars") }
+    if !is_safe_fs_path(m.artifact_path) { return .Err("unsafe artifact_path: path traversal rejected") }
+    if !is_safe_fs_path(m.target_binary_path) { return .Err("unsafe target_binary_path: path traversal rejected") }
+    if m.artifact_path.trim() == m.target_binary_path.trim() {
+        return .Err("artifact_path and target_binary_path must differ")
+    }
+    if !is_valid_sha256_hex(m.expected_sha256.trim()) { return .Err("invalid expected_sha256 format") }
+    .Ok(())
+}
+
+priv fn apply_atomic_swap(
+    artifact_bytes: Vec<u8>,
+    target_path: str,
+    staging_path: str,
+    backup_path: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let wrote_stage = try { std.sys.Fs.write(staging_path, artifact_bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote_stage { return .Err("failed to write staging artifact to ${staging_path}") }
+
+    if !chmod_exec(staging_path) {
+        let _rm = try std.sys.Fs.remove(staging_path)
+        return .Err("failed to set executable permissions on ${staging_path}")
+    }
+
+    let had_target = try { std.sys.Fs.exists(target_path)? } catch { std.sys.IoError { .. } => false }
+    if had_target {
+        let backed_up = try { std.sys.Fs.copy_file(target_path, backup_path)?; true } catch { std.sys.IoError { .. } => false }
+        if !backed_up {
+            let _rm = try std.sys.Fs.remove(staging_path)
+            return .Err("failed to create rollback backup at ${backup_path}")
+        }
+    }
+    let swapped = try { std.sys.Fs.rename(staging_path, target_path)?; true } catch { std.sys.IoError { .. } => false }
+    if !swapped {
+        let _rm = try std.sys.Fs.remove(staging_path)
+        return .Err("atomic rename failed: ${staging_path} -> ${target_path}")
+    }
+    .Ok(())
+}
+
+/// Plans (and optionally applies when dry_run=false) a SHA-256-verified atomic binary update.
+/// Fail-closed on invalid paths, insecure URLs, missing artifacts, or checksum mismatches.
+pub fn plan_atomic_update(spec: UpdateManifest, dry_run: bool) -> Result<UpdatePlan, str> needs { std.sys.Fs, std.sys.Process } {
+    validate_manifest(spec)?
+    let artifact_bytes = try {
+        std.sys.Fs.read(spec.artifact_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot read artifact at ${spec.artifact_path}")
+    }
+    if !verify_update_sha256(artifact_bytes.view_of(), spec.expected_sha256) {
+        return .Err("sha256 checksum mismatch for ${spec.artifact_path}; update aborted")
+    }
+    let verified_hex = sha256_hex_bytes(artifact_bytes.view_of())
+    let needs_up = version_is_newer(spec.target_version, spec.current_version)
+    let staging_path = "${spec.target_binary_path}.staging.${spec.target_version}"
+    let backup_path = "${spec.target_binary_path}.bak.${spec.current_version}"
+    let steps: Vec<str> = [
+        "verify sha256=${verified_hex}",
+        "stage verified bytes to ${staging_path}",
+        "chmod 0755 ${staging_path}",
+        "backup current binary to ${backup_path}",
+        "atomic rename ${staging_path} -> ${spec.target_binary_path}",
+    ]
+    if !dry_run && needs_up {
+        apply_atomic_swap(artifact_bytes, spec.target_binary_path, staging_path, backup_path)?
+    }
+    .Ok(UpdatePlan {
+        ok: true,
+        dry_run: dry_run,
+        needs_update: needs_up,
+        verified_sha256: verified_hex,
+        staging_path: staging_path,
+        backup_path: backup_path,
+        steps: steps,
+        error: "",
+    })
+}
+
+/// Safe dry-run default wrapper around plan_atomic_update.
+pub fn plan_atomic_update_default(spec: UpdateManifest) -> Result<UpdatePlan, str> needs { std.sys.Fs, std.sys.Process } {
+    plan_atomic_update(spec, true)
+}

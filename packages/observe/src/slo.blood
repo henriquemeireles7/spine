@@ -1,0 +1,198 @@
+/// SLO Policy Evaluation, `bloodserver` Alert Payloads, and Pluggable OTel Export Bridge.
+namespace getzeny.observe
+
+/// Configurable Service Level Objective thresholds.
+@derive(std.Json, Eq, Show)
+pub struct SloPolicy {
+    pub max_p95_ms: i64 = 500i64
+    pub max_error_rate_bps: u64 = 100u64
+    pub max_5xx_count: u64 = 10u64
+}
+
+/// Individual SLO breach alert.
+@derive(std.Json, Eq, Show)
+pub struct SloAlert {
+    pub metric: str
+    pub severity: str
+    pub actual: i64
+    pub threshold: i64
+    pub message: str
+}
+
+/// Result of evaluating a `MetricsRegistry` against an `SloPolicy`.
+@derive(std.Json, Eq, Show)
+pub struct SloEvaluation {
+    pub ok: bool
+    pub p50_ms: i64
+    pub p95_ms: i64
+    pub p99_ms: i64
+    pub error_rate_bps: u64
+    pub status_5xx: u64
+    pub alerts: Vec<SloAlert>
+}
+
+/// Returns sensible default SLO thresholds (p95 <= 500ms, error rate <= 1.00%, 5xx <= 10).
+pub fn default_slo_policy() -> SloPolicy {
+    SloPolicy {
+        max_p95_ms: 500i64,
+        max_error_rate_bps: 100u64,
+        max_5xx_count: 10u64,
+    }
+}
+
+/// Evaluates live metrics against `policy` and returns all breached SLO alerts.
+pub fn evaluate_slo(reg: MetricsRegistry, policy: SloPolicy) -> SloEvaluation {
+    let p = registry_percentiles(reg)
+    let bps = error_rate_bps(reg)
+    let alerts: Vec<SloAlert> = []
+
+    if policy.max_p95_ms > 0i64 && p.count > 0u64 && p.p95_ms > policy.max_p95_ms {
+        let sev = if p.p95_ms >= policy.max_p95_ms * 2i64 { "critical" } else { "warning" }
+        alerts.push(SloAlert {
+            metric: "p95_ms",
+            severity: sev,
+            actual: p.p95_ms,
+            threshold: policy.max_p95_ms,
+            message: "p95 latency ${p.p95_ms}ms exceeded SLO limit ${policy.max_p95_ms}ms",
+        })
+    }
+    if reg.requests_total > 0u64 && bps > policy.max_error_rate_bps {
+        alerts.push(SloAlert {
+            metric: "error_rate_bps",
+            severity: "critical",
+            actual: bps.to_i64(),
+            threshold: policy.max_error_rate_bps.to_i64(),
+            message: "5xx error rate ${bps}bps exceeded SLO limit ${policy.max_error_rate_bps}bps",
+        })
+    }
+    if reg.status_5xx > policy.max_5xx_count {
+        alerts.push(SloAlert {
+            metric: "status_5xx",
+            severity: "critical",
+            actual: reg.status_5xx.to_i64(),
+            threshold: policy.max_5xx_count.to_i64(),
+            message: "5xx count ${reg.status_5xx} exceeded SLO limit ${policy.max_5xx_count}",
+        })
+    }
+    SloEvaluation {
+        ok: alerts.is_empty(),
+        p50_ms: p.p50_ms,
+        p95_ms: p.p95_ms,
+        p99_ms: p.p99_ms,
+        error_rate_bps: bps,
+        status_5xx: reg.status_5xx,
+        alerts: alerts,
+    }
+}
+
+priv fn push_slo_alert_json(mut out: std.bytes.Bytes, a: SloAlert) {
+    out.push_str("{\"metric\":\"")
+    getzeny.otel.push_json_escaped(mut out, a.metric)
+    out.push_str("\",\"severity\":\"")
+    getzeny.otel.push_json_escaped(mut out, a.severity)
+    out.push_str("\",\"actual\":")
+    push_i64_ascii(mut out, a.actual)
+    out.push_str(",\"threshold\":")
+    push_i64_ascii(mut out, a.threshold)
+    out.push_str(",\"message\":\"")
+    getzeny.otel.push_json_escaped(mut out, a.message)
+    out.push_str("\"}")
+}
+
+/// Renders a structured `bloodserver` alert payload JSON from an `SloEvaluation`.
+pub fn render_bloodserver_alert_json(eval: SloEvaluation, app_name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64 + eval.alerts.len() * 160u64)
+    out.push_str("{\"schema\":\"bloodserver.alert.v1\",\"app\":\"")
+    getzeny.otel.push_json_escaped(mut out, app_name.trim())
+    out.push_str("\",\"ok\":")
+    out.push_str(if eval.ok { "true" } else { "false" })
+    out.push_str(",\"status\":\"")
+    out.push_str(if eval.ok { "healthy" } else { "alerting" })
+    out.push_str("\",\"p50_ms\":")
+    push_i64_ascii(mut out, eval.p50_ms)
+    out.push_str(",\"p95_ms\":")
+    push_i64_ascii(mut out, eval.p95_ms)
+    out.push_str(",\"p99_ms\":")
+    push_i64_ascii(mut out, eval.p99_ms)
+    out.push_str(",\"error_rate_bps\":")
+    out.push_u64(eval.error_rate_bps)
+    out.push_str(",\"status_5xx\":")
+    out.push_u64(eval.status_5xx)
+    out.push_str(",\"alert_count\":")
+    out.push_u64(eval.alerts.len())
+    out.push_str(",\"alerts\":[")
+    let i: u64 = 0u64
+    while i < eval.alerts.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_slo_alert_json(mut out, eval.alerts[i])
+        i += 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{}" }
+}
+
+/// Pluggable OTel bridge exporting current registry metrics through any `getzeny.otel.OtelSinkConfig`
+/// (`.Noop`, `.LocalJsonl`, or opt-in `.FreewillHttp`).
+pub fn export_metrics_to_otel(
+    cfg: getzeny.otel.OtelSinkConfig,
+    project_id: str,
+    reg: MetricsRegistry,
+    timestamp_ms: u64,
+) -> getzeny.otel.OtelSinkReceipt needs { std.sys.Fs } {
+    let p = registry_percentiles(reg)
+    let bps = error_rate_bps(reg)
+    let pid = project_id.trim()
+    let lines: Vec<str> = [
+        getzeny.otel.format_metric_jsonl(getzeny.otel.OtelMetric {
+            project_id: pid.clone(),
+            name: "spine.latency.p50_ms",
+            value: p.p50_ms.to_f64(),
+            unit: "ms",
+            timestamp_ms: timestamp_ms,
+            tags: "scope=global",
+        }),
+        getzeny.otel.format_metric_jsonl(getzeny.otel.OtelMetric {
+            project_id: pid.clone(),
+            name: "spine.latency.p95_ms",
+            value: p.p95_ms.to_f64(),
+            unit: "ms",
+            timestamp_ms: timestamp_ms,
+            tags: "scope=global",
+        }),
+        getzeny.otel.format_metric_jsonl(getzeny.otel.OtelMetric {
+            project_id: pid.clone(),
+            name: "spine.latency.p99_ms",
+            value: p.p99_ms.to_f64(),
+            unit: "ms",
+            timestamp_ms: timestamp_ms,
+            tags: "scope=global",
+        }),
+        getzeny.otel.format_metric_jsonl(getzeny.otel.OtelMetric {
+            project_id: pid.clone(),
+            name: "spine.requests.total",
+            value: reg.requests_total.to_f64(),
+            unit: "count",
+            timestamp_ms: timestamp_ms,
+            tags: "scope=global",
+        }),
+        getzeny.otel.format_metric_jsonl(getzeny.otel.OtelMetric {
+            project_id: pid.clone(),
+            name: "spine.error_rate_bps",
+            value: bps.to_f64(),
+            unit: "bps",
+            timestamp_ms: timestamp_ms,
+            tags: "scope=global",
+        }),
+        getzeny.otel.format_metric_jsonl(getzeny.otel.OtelMetric {
+            project_id: pid,
+            name: "spine.active_jobs",
+            value: reg.active_jobs.to_f64(),
+            unit: "count",
+            timestamp_ms: timestamp_ms,
+            tags: "scope=global",
+        }),
+    ]
+    getzeny.otel.emit_via_sink(cfg, lines)
+}

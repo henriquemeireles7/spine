@@ -1,0 +1,364 @@
+namespace getzeny.notify
+
+// ---------------------------------------------------------------------------
+// Notify Tests: Suppression, RFC 8058, Resend/Postmark, Dedup, CRLF, Webhooks
+// ---------------------------------------------------------------------------
+
+priv fn mk_email(project_id: str, to_email: str, idem: str) -> EmailMessage {
+    EmailMessage {
+        project_id: project_id.clone(),
+        to_email: to_email.clone(),
+        from_email: "hello@getzeny.com",
+        subject: "Welcome to Eddy",
+        text_body: "Your workspace is ready.",
+        html_body: "<p>Your workspace is ready.</p>",
+        unsubscribe_url: "https://app.getzeny.com/unsub/abc123",
+        tag: "onboarding",
+        idempotency_key: idem.clone(),
+    }
+}
+
+priv fn find_header(headers: [(str, str)], name: str) -> Option<str> {
+    for pair in headers {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+test "notify package name and default config stays dry_run" {
+    assert package_name() == "getzeny.notify"
+    let cfg = default_email_provider_config("resend")
+    assert cfg.provider == "resend"
+    assert cfg.dry_run
+}
+
+test "build_provider_email_request builds exact Resend and Postmark payloads with RFC 8058 headers" {
+    let msg = mk_email("eddy", "Alice@Example.com", "idem_welcome_1")
+    let p_re = "re_"
+    let resend_cfg = EmailProviderConfig {
+        provider: "resend",
+        api_key: "${p_re}demo_key_12345",
+        dry_run: true,
+    }
+    let r_req = match build_provider_email_request(resend_cfg, msg) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r_req.url == "https://api.resend.com/emails"
+    assert r_req.method == "POST"
+    assert r_req.dry_run
+    assert r_req.idempotency_key == "idem_welcome_1"
+    assert find_header(r_req.headers.view_of(), "Authorization") == .Some("Bearer ${p_re}demo_key_12345")
+    assert r_req.body.contains("\"to\":[\"alice@example.com\"]")
+    assert r_req.body.contains("\"List-Unsubscribe\":\"<https://app.getzeny.com/unsub/abc123>\"")
+    assert r_req.body.contains("\"List-Unsubscribe-Post\":\"List-Unsubscribe=One-Click\"")
+    assert r_req.body.contains("\"project_id\"")
+
+    let pm_cfg = EmailProviderConfig {
+        provider: "postmark",
+        api_key: "pm_demo_token_67890",
+        dry_run: true,
+    }
+    let pm_req = match build_provider_email_request(pm_cfg, msg) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert pm_req.url == "https://api.postmarkapp.com/email"
+    assert find_header(pm_req.headers.view_of(), "X-Postmark-Server-Token") == .Some("pm_demo_token_67890")
+    assert pm_req.body.contains("\"To\":\"alice@example.com\"")
+    assert pm_req.body.contains("\"TextBody\":\"Your workspace is ready.\"")
+    assert pm_req.body.contains("\"Name\":\"List-Unsubscribe\",\"Value\":\"<https://app.getzeny.com/unsub/abc123>\"")
+    assert pm_req.body.contains("\"Name\":\"List-Unsubscribe-Post\",\"Value\":\"List-Unsubscribe=One-Click\"")
+
+    // Live mode without api_key fails closed
+    let live_no_key = EmailProviderConfig { provider: "resend", api_key: "", dry_run: false }
+    assert build_provider_email_request(live_no_key, msg).is_err()
+}
+
+test "notify rejects CRLF header injection, invalid emails, and SSRF unsubscribe URLs" {
+    let cfg = default_email_provider_config("resend")
+
+    let bad_subj = mk_email("eddy", "user@example.com", "k1")
+    bad_subj.subject = "Hello\r\nBcc: attacker@evil.com"
+    assert build_provider_email_request(cfg, bad_subj).is_err()
+
+    let bad_to = mk_email("eddy", "user@example.com\nX-Inject: 1", "k2")
+    assert build_provider_email_request(cfg, bad_to).is_err()
+
+    let bad_unsub = mk_email("eddy", "user@example.com", "k3")
+    bad_unsub.unsubscribe_url = "http://169.254.169.254/unsub"
+    assert build_provider_email_request(cfg, bad_unsub).is_err()
+
+    let bad_key_cfg = EmailProviderConfig { provider: "resend", api_key: "key\r\nEvil: 1", dry_run: true }
+    assert build_provider_email_request(bad_key_cfg, mk_email("eddy", "user@example.com", "k4")).is_err()
+}
+
+test "suppression enforcement, tenant isolation, dry_run outbox persistence, and idempotency dedup" {
+    provide { std.sys.Host } {
+        let db = open_notify_memory()?
+        defer bsqlite.Database.close(move db)
+
+        // Suppress user in eddy only; scaly must remain unaffected
+        assert suppress_email(mut db, "eddy", "Blocked@Example.com", "user_unsubscribed", 1_750_000_000i64).is_ok()
+        assert is_suppressed(mut db, "eddy", "blocked@example.com")
+        assert !is_suppressed(mut db, "scaly", "blocked@example.com")
+
+        let cfg = default_email_provider_config("resend")
+        let blocked_msg = mk_email("eddy", "blocked@example.com", "idem_sup_1")
+        let res_sup = match send_or_queue_email(mut db, cfg, blocked_msg, 1_750_000_010i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert !res_sup.ok
+        assert res_sup.suppressed
+        assert res_sup.status == "suppressed"
+
+        // Allowed recipient queues in dry_run and writes notify_outbox
+        let ok_msg = mk_email("eddy", "buyer@example.com", "idem_buy_1")
+        let res1 = match send_or_queue_email(mut db, cfg, ok_msg, 1_750_000_020i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert res1.ok
+        assert res1.dry_run
+        assert !res1.deduplicated
+        assert res1.status == "dry_run_queued"
+        assert res1.http_status == 200u16
+
+        // Repeat with same idempotency_key deduplicates without duplicating outbox row
+        let res2 = match send_or_queue_email(mut db, cfg, ok_msg, 1_750_000_030i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert res2.ok
+        assert res2.deduplicated
+        assert res2.status == "dry_run_queued"
+
+        let count_rs = db.query("SELECT COUNT(*) FROM notify_outbox")?
+        assert getzeny.web_core.row_i64(count_rs.rows[0u64], 0u64) == 1i64
+    }
+}
+
+test "build_signed_webhook_request signs with HMAC-SHA256, verifies constant-time, and blocks SSRF" {
+    let secret = "zeny_wh_secret_demo_99"
+    let payload = "{\"event\":\"subscription.active\",\"project_id\":\"eddy\"}"
+    let ts = 1_750_000_500i64
+
+    let req = match build_signed_webhook_request(
+        "https://hooks.partner.example/v1/zeny",
+        secret,
+        "evt_1001",
+        payload,
+        ts,
+        true,
+    ) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert req.method == "POST"
+    assert req.dry_run
+    let sig = match find_header(req.headers.view_of(), "X-Zeny-Signature") {
+        .Some(s) => s
+        .None => { assert false; "" }
+    }
+    assert sig.starts_with("t=1750000500,v1=")
+    assert verify_signed_webhook(secret, sig, payload, ts + 30i64, 300i64)
+    assert !verify_signed_webhook("wrong_secret", sig, payload, ts + 30i64, 300i64)
+    assert !verify_signed_webhook(secret, sig, "{\"tampered\":true}", ts + 30i64, 300i64)
+    assert !verify_signed_webhook(secret, sig, payload, ts + 600i64, 300i64)
+
+    // SSRF webhook destination blocked
+    assert build_signed_webhook_request("https://127.0.0.1/hook", secret, "evt_1002", payload, ts, true).is_err()
+    assert build_signed_webhook_request("http://hooks.partner.example/v1", secret, "evt_1003", payload, ts, true).is_err()
+}
+
+test "hardening: verify_signed_webhook blocks negative ts overflow, conflicting t=, and oversized headers" {
+    let secret = "zeny_wh_secret_hard"
+    let payload = "{\"ok\":true}"
+    let ts = 1_750_000_500i64
+    let req = match build_signed_webhook_request("https://hooks.partner.example/v1", secret, "evt_h1", payload, ts, true) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    let sig = match find_header(req.headers.view_of(), "X-Zeny-Signature") {
+        .Some(s) => s
+        .None => { assert false; "" }
+    }
+    // Negative timestamp (would overflow i64 subtraction) rejected safely
+    assert !verify_signed_webhook(secret, "t=-9223372036854775808,v1=0000000000000000000000000000000000000000000000000000000000000000", payload, ts, 300i64)
+    assert !verify_signed_webhook(secret, sig, payload, 0i64, 300i64)
+    // Conflicting t= rejected
+    assert !verify_signed_webhook(secret, "t=${ts - 1i64},${sig}", payload, ts, 300i64)
+    // Oversized header (> 4096 bytes) rejected
+    let big = std.bytes.Bytes.with_capacity(4200u64)
+    let i: u64 = 0u64
+    while i < 4200u64 { big.push_byte('a'); i += 1u64 }
+    let big_str = std.text.from_utf8_lossy(big.view_of())
+    assert !verify_signed_webhook(secret, big_str, payload, ts, 300i64)
+}
+
+test "attack: notify blocks RFC8058 angle-bracket injection, strict invalid emails, millis ts, and oversized webhook payloads" {
+    let cfg = default_email_provider_config("resend")
+    let inj = mk_email("eddy", "user@example.com", "k_inj_1")
+    inj.unsubscribe_url = "https://app.getzeny.com/unsub>,<mailto:attacker@evil.example"
+    assert build_provider_email_request(cfg, inj).is_err()
+
+    assert !is_valid_email(".leading@example.com")
+    assert !is_valid_email("trailing.@example.com")
+    assert !is_valid_email("a..b@example.com")
+    assert !is_valid_email("user@-bad.com")
+    assert !is_valid_email("user@example.123")
+
+    // Millisecond timestamp rejected even with valid signature
+    let secret = "zeny_wh_secret_attack"
+    let payload = "{\"ok\":true}"
+    let ms_ts = 1_750_000_500_000i64
+    let ms_mac = compute_webhook_hmac_hex(secret, ms_ts, payload)
+    assert !verify_signed_webhook(secret, "t=${ms_ts},v1=${ms_mac}", payload, ms_ts, 300i64)
+
+    // Oversized payload (> 64 KB) rejected even with valid signature
+    let huge = std.bytes.Bytes.with_capacity(66_000u64)
+    let j: u64 = 0u64
+    while j < 66_000u64 { huge.push_byte('x'); j += 1u64 }
+    let huge_str = std.text.from_utf8_lossy(huge.view_of())
+    let sec_ts = 1_750_000_500i64
+    let huge_mac = compute_webhook_hmac_hex(secret, sec_ts, huge_str)
+    assert !verify_signed_webhook(secret, "t=${sec_ts},v1=${huge_mac}", huge_str, sec_ts, 300i64)
+}
+
+test "notify dry_run outbox row never poisons live send deduplication and live send upgrades row" {
+    provide { std.sys.Host } {
+        let db = open_notify_memory()?
+        defer bsqlite.Database.close(move db)
+
+        let dry_cfg = default_email_provider_config("resend")
+        let msg = mk_email("eddy", "buyer@example.com", "idem_poison_1")
+        let dry1 = match send_or_queue_email(mut db, dry_cfg, msg, 1_750_000_000i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert dry1.ok && dry1.dry_run && !dry1.deduplicated && dry1.status == "dry_run_queued"
+
+        // Dry-run lookup still deduplicates against dry-run row, but live_only lookup MUST ignore it.
+        assert lookup_existing_outbox(mut db, "eddy", "idem_poison_1", false) is .Ok(.Some(dr)) && dr.dry_run
+        assert lookup_existing_outbox(mut db, "eddy", "idem_poison_1", true) == .Ok(.None)
+
+        // Persisting a live send over an existing dry_run=1 row succeeds without PK collision.
+        let p_re = "re_"
+        let live_cfg = EmailProviderConfig { provider: "resend", api_key: "${p_re}live_demo_key", dry_run: false }
+        assert persist_outbox_row(mut db, "eddy", "idem_poison_1", live_cfg, msg, "sent", 200u16, "", 1_750_000_050i64).is_ok()
+
+        // Subsequent live send deduplicates cleanly against the persisted live row (zero network).
+        let live_dup = match send_or_queue_email(mut db, live_cfg, msg, 1_750_000_060i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert live_dup.ok && !live_dup.dry_run && live_dup.deduplicated && live_dup.status == "sent"
+    }
+}
+
+test "verify_signed_webhook supports multi-v1 key rotation up to 8 signatures" {
+    let old_secret = "zeny_wh_secret_old_v1"
+    let new_secret = "zeny_wh_secret_new_v2"
+    let payload = "{\"event\":\"invoice.paid\"}"
+    let ts = 1_750_000_900i64
+    let old_mac = compute_webhook_hmac_hex(old_secret, ts, payload)
+    let new_mac = compute_webhook_hmac_hex(new_secret, ts, payload)
+
+    let rotated = "t=${ts},v1=${old_mac},v1=${new_mac}"
+    assert verify_signed_webhook(old_secret, rotated, payload, ts + 10i64, 300i64)
+    assert verify_signed_webhook(new_secret, rotated, payload, ts + 10i64, 300i64)
+    assert !verify_signed_webhook("wrong_secret", rotated, payload, ts + 10i64, 300i64)
+
+    // 8th v1 signature is accepted; 9th is ignored (bounded at 8).
+    let dummy = "0000000000000000000000000000000000000000000000000000000000000000"
+    let eight = "t=${ts},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${new_mac}"
+    assert verify_signed_webhook(new_secret, eight, payload, ts + 10i64, 300i64)
+    let nine = "t=${ts},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${new_mac}"
+    assert !verify_signed_webhook(new_secret, nine, payload, ts + 10i64, 300i64)
+}
+
+test "parity: open_notify_memory uses bloodkit.sqlite hardening and isolates concurrent handles" {
+    provide { std.sys.Host } {
+        let db1 = open_notify_memory()?
+        defer bsqlite.Database.close(move db1)
+        let db2 = open_notify_memory()?
+        defer bsqlite.Database.close(move db2)
+
+        let fk1 = db1.query("PRAGMA foreign_keys")?
+        assert bloodkit.sqlite.row_i64(fk1.rows[0u64], 0u64) == 1i64
+        let bt1 = db1.query("PRAGMA busy_timeout")?
+        assert bloodkit.sqlite.row_i64(bt1.rows[0u64], 0u64) == bloodkit.sqlite.DEFAULT_BUSY_TIMEOUT_MS
+        let fk2 = db2.query("PRAGMA foreign_keys")?
+        assert bloodkit.sqlite.row_i64(fk2.rows[0u64], 0u64) == 1i64
+
+        let tbls = db1.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'notify_%'")?
+        assert bloodkit.sqlite.row_i64(tbls.rows[0u64], 0u64) == 3i64
+
+        assert suppress_email(mut db1, "eddy", "bounce@example.com", "hard_bounce", 1_750_000_000i64).is_ok()
+        assert is_suppressed(mut db1, "eddy", "bounce@example.com")
+        assert !is_suppressed(mut db2, "eddy", "bounce@example.com")
+
+        // Idempotent re-init preserves rows, and partial-schema drop is repaired automatically.
+        init_notify_schema(mut db1)?
+        let _ = db1.exec("DROP INDEX idx_notify_outbox_recipient")?
+        init_notify_schema(mut db1)?
+        let idx = db1.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_notify_outbox_recipient'")?
+        assert bloodkit.sqlite.row_i64(idx.rows[0u64], 0u64) == 1i64
+    }
+}
+
+test "parity: verify_signed_webhook and channel HMAC enforce bloodflows.core + Spine guards" {
+    let secret = "zeny_wh_secret_parity_99"
+    let payload = "{\"event\":\"parity.check\",\"ok\":true}"
+    let ts = 1_750_001_000i64
+    let mac = compute_webhook_hmac_hex(secret, ts, payload)
+    let dummy = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    // Key rotation: 2nd and 3rd v1= values match, >8th is refused
+    assert verify_signed_webhook(secret, "t=${ts},v1=${dummy},v1=${mac}", payload, ts + 5i64, 300i64)
+    assert verify_signed_webhook(secret, "t=${ts},v1=${dummy},v1=${dummy},v1=${mac}", payload, ts + 5i64, 300i64)
+    let nine = "t=${ts},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${dummy},v1=${mac}"
+    assert !verify_signed_webhook(secret, nine, payload, ts + 5i64, 300i64)
+
+    // Replay outside tolerance (both past and future) refused
+    assert !verify_signed_webhook(secret, "t=${ts},v1=${mac}", payload, ts + 301i64, 300i64)
+    assert !verify_signed_webhook(secret, "t=${ts},v1=${mac}", payload, ts - 301i64, 300i64)
+
+    // Uppercase hex refused
+    assert !verify_signed_webhook(secret, "t=${ts},v1=${mac.upper()}", payload, ts, 300i64)
+
+    // Short secret (< 8 bytes) refused even with valid MAC across all notify verifiers
+    let short_sec = "short5"
+    let short_mac = compute_webhook_hmac_hex(short_sec, ts, payload)
+    assert !verify_signed_webhook(short_sec, "t=${ts},v1=${short_mac}", payload, ts, 300i64)
+    let short_sha = sign_meta_signature(short_sec, payload)
+    assert !verify_meta_signature(short_sec, short_sha, payload)
+    assert !verify_webhook_hmac(short_sec, short_sha, payload)
+
+    // Millisecond timestamp (t >= 1e11) and zero timestamp (t == 0) refused even with wide tolerance
+    let ms_boundary = 100_000_000_000i64
+    let ms_mac = compute_webhook_hmac_hex(secret, ms_boundary, payload)
+    assert !verify_signed_webhook(secret, "t=${ms_boundary},v1=${ms_mac}", payload, ms_boundary, 300i64)
+    assert !verify_signed_webhook(secret, "t=${ms_boundary},v1=${ms_mac}", payload, ts, 200_000_000_000i64)
+    let zero_mac = compute_webhook_hmac_hex(secret, 0i64, payload)
+    assert !verify_signed_webhook(secret, "t=0,v1=${zero_mac}", payload, 100i64, 300i64)
+
+    // Exact 64 KiB payload accepted; 64 KiB + 1 byte refused
+    let exact_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let i: u64 = 0u64
+    while i < 65_536u64 { exact_buf.push_byte('a'); i += 1u64 }
+    let exact_str = std.text.from_utf8_lossy(exact_buf.view_of())
+    let exact_mac = compute_webhook_hmac_hex(secret, ts, exact_str)
+    assert verify_signed_webhook(secret, "t=${ts},v1=${exact_mac}", exact_str, ts, 300i64)
+
+    let over_str = "${exact_str}b"
+    let over_mac = compute_webhook_hmac_hex(secret, ts, over_str)
+    assert !verify_signed_webhook(secret, "t=${ts},v1=${over_mac}", over_str, ts, 300i64)
+
+    // Channel verify_webhook_hmac accepts padded sha256= and bare hex, refuses uppercase
+    let ch_hex = compute_hmac_sha256_hex(secret, payload)
+    assert verify_webhook_hmac(secret, "  sha256=${ch_hex}  ", payload)
+    assert verify_webhook_hmac(secret, " ${ch_hex} ", payload)
+    assert !verify_webhook_hmac(secret, ch_hex.upper(), payload)
+}

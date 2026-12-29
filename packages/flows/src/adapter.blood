@@ -1,0 +1,250 @@
+/// Ergonomic Spine SQLite + UI adapter facade delegating directly to `bloodflows.adapters`.
+namespace getzeny.flows
+
+/// Default maximum `drain_outbox` ticks between background `PASSIVE` WAL
+/// checkpoints (~1,000 frames / ~4 MiB at typical outbox cadence, 10x below
+/// SQLite's 10,000-frame autocheckpoint) so the WAL stays bounded without
+/// forcing an `fsync()` on every single drain call.
+pub const DEFAULT_CHECKPOINT_EVERY_DRAINS: u64 = 256u64
+
+/// Thin wrapper around `bloodflows.adapters.SqliteWorkflowStore` for Spine apps.
+pub struct SpineFlowStore {
+    pub store: bloodflows.adapters.SqliteWorkflowStore
+    pub is_wal: bool = false
+    pub drains_since_checkpoint: u64 = 0u64
+    pub checkpoint_every_drains: u64 = DEFAULT_CHECKPOINT_EVERY_DRAINS
+}
+
+/// Opens (and migrates) a SQLite WAL workflow store via `bloodflows.adapters`.
+pub fn SpineFlowStore.open_wal(
+    path: str,
+) -> SpineFlowStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodflows.core.WorkflowError } {
+    let s = bloodflows.adapters.SqliteWorkflowStore.open_wal(path)?
+    SpineFlowStore {
+        store: move s,
+        is_wal: true,
+    }
+}
+
+/// Opens (and migrates) an in-memory SQLite workflow store for tests and ephemerals.
+pub fn SpineFlowStore.open_memory() -> SpineFlowStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodflows.core.WorkflowError } {
+    let s = bloodflows.adapters.SqliteWorkflowStore.open_memory()?
+    SpineFlowStore { store: move s }
+}
+
+/// Closes the underlying SQLite workflow store cleanly.
+pub fn SpineFlowStore.close(move s: SpineFlowStore) needs { std.sys.Fs } {
+    let SpineFlowStore { store, .. } = move s
+    bloodflows.adapters.SqliteWorkflowStore.close(move store)
+}
+
+/// Creates an idempotent workflow instance transactionally via `bloodflows.adapters`.
+pub fn SpineFlowStore.create_instance(
+    mut s: SpineFlowStore,
+    compiled: bloodflows.core.CompiledWorkflow,
+    req: bloodflows.core.CreateInstanceRequest,
+) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.adapters.sqlite_create_workflow_instance(compiled, mut s.store, req)?
+}
+
+/// Executes an idempotent, transactional workflow transition + outbox enqueue via `bloodflows.adapters`.
+pub fn SpineFlowStore.transition(
+    mut s: SpineFlowStore,
+    compiled: bloodflows.core.CompiledWorkflow,
+    req: bloodflows.core.TransitionRequest,
+) -> bloodflows.core.TransitionResult needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.adapters.sqlite_transition_workflow(compiled, mut s.store, req)?
+}
+
+/// Reads an instance and settles any elapsed deadline transitions via `bloodflows.adapters`.
+pub fn SpineFlowStore.read_and_settle(
+    mut s: SpineFlowStore,
+    compiled: bloodflows.core.CompiledWorkflow,
+    project_id: str,
+    instance_id: str,
+    now_ms: i64,
+) -> Option<bloodflows.core.WorkflowInstance> needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.adapters.sqlite_read_and_settle_instance(compiled, mut s.store, project_id, instance_id, now_ms)?
+}
+
+/// Places or releases a hold on a workflow instance transactionally.
+pub fn SpineFlowStore.set_hold(
+    mut s: SpineFlowStore,
+    compiled: bloodflows.core.CompiledWorkflow,
+    req: bloodflows.core.HoldRequest,
+) -> bloodflows.core.WorkflowInstance needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    bloodflows.adapters.sqlite_set_workflow_hold(compiled, mut s.store, req)?
+}
+
+/// Lists audit trail events for a workflow instance.
+pub fn SpineFlowStore.list_events(
+    mut s: SpineFlowStore,
+    query: bloodflows.core.ListEventsQuery,
+) -> Vec<bloodflows.core.WorkflowEvent> needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    s.store.list_events(query)?
+}
+
+priv fn maybe_checkpoint_after_drain(mut s: SpineFlowStore) needs { std.sys.Fs } {
+    if !s.is_wal || s.checkpoint_every_drains == 0u64 {
+        return
+    }
+    s.drains_since_checkpoint += 1u64
+    if s.drains_since_checkpoint >= s.checkpoint_every_drains {
+        s.drains_since_checkpoint = 0u64
+        let _ = try s.store.checkpoint()
+    }
+}
+
+/// Copies committed WAL frames back into the database file without blocking writers (`PASSIVE`).
+/// Call from a background tick off the request path so requests never pay for WAL checkpoints.
+pub fn SpineFlowStore.checkpoint(
+    mut s: SpineFlowStore,
+) -> i64 needs { std.sys.Fs } fails { bloodflows.core.WorkflowError } {
+    s.drains_since_checkpoint = 0u64
+    s.store.checkpoint()?
+}
+
+/// Drains due transactional outbox items via the caller's delivery closure,
+/// then runs a cadence-gated `PASSIVE` WAL checkpoint off the request path
+/// (every `checkpoint_every_drains` ticks on WAL stores, default 256) so the
+/// WAL stays small without forcing an `fsync()` on every single drain.
+pub fn SpineFlowStore.drain_outbox(
+    mut s: SpineFlowStore,
+    project_id: str,
+    now_ms: i64,
+    limit: u64,
+    base_backoff_ms: i64,
+    allow_test_mode: bool,
+    deliver: bloodflows.core.WorkflowOutboxItem -> Result<(), str>,
+) -> bloodflows.core.OutboxDeliveryOutcome needs { std.sys.Fs, std.sys.Clock } fails { bloodflows.core.WorkflowError } {
+    let outcome = bloodflows.adapters.sqlite_drain_workflow_outbox(
+        mut s.store,
+        project_id,
+        now_ms,
+        limit,
+        base_backoff_ms,
+        allow_test_mode,
+        deliver,
+    )?
+    maybe_checkpoint_after_drain(mut s)
+    outcome
+}
+
+/// Builds an approval-panel UI view model via `bloodflows.adapters`.
+pub fn approval_panel_model(
+    compiled: bloodflows.core.CompiledWorkflow,
+    instance: bloodflows.core.WorkflowInstance,
+    actor_id: str,
+    actor_role: str,
+    now_ms: i64,
+) -> bloodflows.adapters.ApprovalPanelViewModel {
+    bloodflows.adapters.to_approval_panel_model(compiled, instance, actor_id, actor_role, now_ms)
+}
+
+/// Builds a stepper UI view model via `bloodflows.adapters`.
+pub fn stepper_model(
+    compiled: bloodflows.core.CompiledWorkflow,
+    instance: bloodflows.core.WorkflowInstance,
+    events: [bloodflows.core.WorkflowEvent],
+) -> bloodflows.adapters.StepperViewModel {
+    bloodflows.adapters.to_stepper_model(compiled, instance, events)
+}
+
+/// Builds a timeline UI view model via `bloodflows.adapters`.
+pub fn timeline_model(
+    instance: bloodflows.core.WorkflowInstance,
+    events: [bloodflows.core.WorkflowEvent],
+) -> bloodflows.adapters.TimelineViewModel {
+    bloodflows.adapters.to_timeline_model(instance, events)
+}
+
+/// Builds an inbox card UI view model via `bloodflows.adapters`.
+pub fn inbox_card_model(
+    compiled: bloodflows.core.CompiledWorkflow,
+    instance: bloodflows.core.WorkflowInstance,
+    actor_id: str,
+    actor_role: str,
+    now_ms: i64,
+) -> bloodflows.adapters.WorkflowInboxCard {
+    bloodflows.adapters.to_workflow_inbox_card(compiled, instance, actor_id, actor_role, now_ms)
+}
+
+priv fn push_flow_html_escaped(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    let copied: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b <= 62u8 && (b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8) {
+            if i > copied {
+                out.push_bytes(raw[copied..i])
+            }
+            match b {
+                38u8 => out.push_str("&amp;")
+                60u8 => out.push_str("&lt;")
+                62u8 => out.push_str("&gt;")
+                34u8 => out.push_str("&quot;")
+                _ => out.push_str("&#39;")
+            }
+            i += 1u64
+            copied = i
+        } else {
+            i += 1u64
+        }
+    }
+    if copied < n {
+        out.push_bytes(raw[copied..n])
+    }
+}
+
+priv fn flow_bytes_to_str(move out: std.bytes.Bytes) -> str {
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Renders an accessible HTML status badge for a workflow approval status + state label.
+pub fn render_status_badge_html(status: bloodflows.adapters.ApprovalStatus, state: str) -> str {
+    let tone = match status {
+        .Approved => "success"
+        .Rejected => "danger"
+        .Waiting => "warning"
+    }
+    let out = std.bytes.Bytes.with_capacity(96u64 + state.len())
+    out.push_str("<span class=\"bui-badge spine-flow-badge\" data-tone=\"")
+    out.push_str(tone)
+    out.push_str("\">")
+    push_flow_html_escaped(mut out, state)
+    out.push_str("</span>")
+    flow_bytes_to_str(move out)
+}
+
+/// Renders an accessible, XSS-escaped HTML timeline list from a `bloodflows.adapters.TimelineViewModel`.
+pub fn render_timeline_html(model: bloodflows.adapters.TimelineViewModel) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + model.entries.len() * 160u64)
+    out.push_str("<ol class=\"spine-flow-timeline\" data-workflow=\"")
+    push_flow_html_escaped(mut out, model.workflow_id)
+    out.push_str("\" data-instance=\"")
+    push_flow_html_escaped(mut out, model.instance_id)
+    out.push_str("\">")
+    for e in model.entries {
+        out.push_str("<li class=\"spine-flow-event\" data-seq=\"")
+        out.push_u64(e.seq.to_u64())
+        out.push_str("\"><strong class=\"spine-flow-action\">")
+        push_flow_html_escaped(mut out, e.action)
+        out.push_str("</strong> <span class=\"spine-flow-state\">")
+        push_flow_html_escaped(mut out, e.to_state)
+        out.push_str("</span> <span class=\"spine-flow-actor\">")
+        push_flow_html_escaped(mut out, e.actor_id)
+        out.push_str("</span>")
+        if e.note is .Some(note) {
+            if !note.is_empty() {
+                out.push_str(" <span class=\"spine-flow-note\">")
+                push_flow_html_escaped(mut out, note)
+                out.push_str("</span>")
+            }
+        }
+        out.push_str("</li>")
+    }
+    out.push_str("</ol>")
+    flow_bytes_to_str(move out)
+}

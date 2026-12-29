@@ -1,0 +1,565 @@
+namespace getzeny.notify
+
+// ---------------------------------------------------------------------------
+// Two-Way Channel Gateway, Bounce Circuit Breaker & Deliverability Tests
+// ---------------------------------------------------------------------------
+
+test "meta and generic HMAC-SHA256 verification accepts valid and rejects forged signatures" {
+    let secret = "meta_app_secret_test_42"
+    let body = "{\"object\":\"whatsapp_business_account\",\"entry\":[]}"
+    let good_meta = sign_meta_signature(secret, body)
+    assert good_meta.starts_with("sha256=")
+    assert good_meta.len() == 71u64
+    assert verify_meta_signature(secret, good_meta, body)
+    assert verify_webhook_hmac(secret, good_meta, body)
+
+    let raw_hex = compute_hmac_sha256_hex(secret, body)
+    assert raw_hex.len() == 64u64
+    assert verify_webhook_hmac(secret, raw_hex, body)
+
+    // Forged / tampered / uppercase / wrong-secret / CRLF rejected
+    assert !verify_meta_signature("wrong_secret", good_meta, body)
+    assert !verify_meta_signature(secret, good_meta, "{\"tampered\":1}")
+    assert !verify_meta_signature(secret, raw_hex, body)
+    assert !verify_meta_signature(secret, "sha256=${raw_hex.upper()}", body)
+    assert !verify_meta_signature(secret, "sha256=0000", body)
+    assert !verify_webhook_hmac(secret, "${raw_hex}\r\nX-Inject: 1", body)
+    assert !verify_webhook_hmac("", good_meta, body)
+}
+
+test "inbound email parser handles Resend/Postmark/generic payloads, strips quoted chains, blocks injection" {
+    let resend_json = "{\"type\":\"email.received\",\"data\":{\"email_id\":\"em_101\",\"from\":\"Alice Smith <Alice@Example.com>\",\"to\":[\"support@getzeny.com\"],\"subject\":\"Re: Billing question\",\"headers\":{\"In-Reply-To\":\"<msg_orig_1@getzeny.com>\"},\"text\":\"Yes, please switch us to annual.\\r\\n\\r\\n> Old quoted line\\r\\nOn Mon, Dec 28, 2026 at 10:00 AM Support <support@getzeny.com> wrote:\\r\\n> Thanks for reaching out!\",\"timestamp\":1750001000}}"
+    let ev = match parse_inbound_email_webhook("eddy", resend_json, 1_750_000_000i64) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert ev.channel == "email"
+    assert ev.provider == "resend"
+    assert ev.sender == "alice@example.com"
+    assert ev.recipient == "support@getzeny.com"
+    assert ev.external_id == "em_101"
+    assert ev.in_reply_to == "<msg_orig_1@getzeny.com>"
+    assert ev.text == "Yes, please switch us to annual."
+    assert ev.timestamp_s == 1_750_001_000i64
+
+    // Postmark format with Headers array and wrapped 2-line On ... wrote: + signature
+    let pm_json = "{\"MessageID\":\"pm_202\",\"From\":\"Bob <bob@acme.io>\",\"To\":\"help@getzeny.com\",\"Subject\":\"Re: Setup\",\"Headers\":[{\"Name\":\"In-Reply-To\",\"Value\":\"<pm_root@getzeny.com>\"}],\"TextBody\":\"Line one\\nLine two\\n\\nOn Tue, Dec 29, 2026 at 09:00 AM\\nTeam <help@getzeny.com> wrote:\\n> Previous message\"}"
+    let pm_ev = match parse_inbound_email_webhook("eddy", pm_json, 1_750_002_000i64) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert pm_ev.provider == "postmark"
+    assert pm_ev.in_reply_to == "<pm_root@getzeny.com>"
+    assert pm_ev.text == "Line one\nLine two"
+
+    // Verified email webhook wrapper rejects forged signature and accepts valid HMAC
+    let secret = "email_wh_sec_99"
+    let sig = sign_meta_signature(secret, pm_json)
+    assert parse_verified_inbound_email("eddy", secret, sig, pm_json, 1_750_002_000i64).is_ok()
+    assert parse_verified_inbound_email("eddy", secret, "sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", pm_json, 1_750_002_000i64).is_err()
+
+    // Signature delimiter and Outlook divider stripped cleanly
+    assert strip_email_quoted_replies("Hello there!\n-- \nAlice\nCEO") == "Hello there!"
+    assert strip_email_quoted_replies("Got it.\n-----Original Message-----\nFrom: someone") == "Got it."
+
+    // CRLF header injection in subject rejected
+    let evil_json = "{\"from\":\"a@b.com\",\"to\":\"c@d.com\",\"subject\":\"Hi\\r\\nBcc: evil@attacker.com\",\"text\":\"ok\"}"
+    assert parse_inbound_email_webhook("eddy", evil_json, 1_750_000_000i64).is_err()
+}
+
+test "WhatsApp 24h window guard blocks free-form after 24h01s, allows template, verifies Meta HMAC" {
+    let secret = "wa_meta_secret_123"
+    let payload = "{\"object\":\"whatsapp_business_account\",\"entry\":[{\"id\":\"WABA1\",\"changes\":[{\"value\":{\"metadata\":{\"display_phone_number\":\"+15550001111\",\"phone_number_id\":\"987654321\"},\"messages\":[{\"from\":\"15551234567\",\"id\":\"wamid.HBgM1\",\"timestamp\":\"1750000000\",\"type\":\"text\",\"context\":{\"id\":\"wamid.prev0\"},\"text\":{\"body\":\"Hey, can I upgrade?\"}}]}}]}]}"
+    let sig = sign_meta_signature(secret, payload)
+
+    // Forged signature fails closed
+    assert parse_whatsapp_webhook("eddy", secret, "sha256=1111111111111111111111111111111111111111111111111111111111111111", payload, 1_750_000_010i64).is_err()
+
+    let ev = match parse_whatsapp_webhook("eddy", secret, sig, payload, 1_750_000_010i64) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert ev.channel == "whatsapp"
+    assert ev.sender == "+15551234567"
+    assert ev.external_id == "wamid.HBgM1"
+    assert ev.in_reply_to == "wamid.prev0"
+    assert ev.text == "Hey, can I upgrade?"
+
+    let last_in = 1_750_000_000i64
+    // Exactly 24h00s (86400s): free-form allowed
+    assert check_whatsapp_window(last_in, last_in + 86_400i64, "").is_ok()
+    // 24h01s (86401s): free-form BLOCKED with explicit error code
+    let blocked = check_whatsapp_window(last_in, last_in + 86_401i64, "")
+    assert blocked == .Err("outside_24h_window_template_required")
+    // 24h01s with approved template: ALLOWED
+    assert check_whatsapp_window(last_in, last_in + 86_401i64, "order_update_v1").is_ok()
+
+    // Outbound request builder enforces the window and defaults dry_run=true
+    let free_msg = ChannelMessage {
+        project_id: "eddy",
+        channel: "whatsapp",
+        recipient: "+1 (555) 123-4567",
+        body_text: "Sure, here is your upgrade link.",
+    }
+    let ok_req = match build_whatsapp_outbound_request("987654321", "tok_demo", free_msg, last_in, last_in + 3600i64) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert ok_req.dry_run
+    assert ok_req.url == "https://graph.facebook.com/v21.0/987654321/messages"
+    assert ok_req.body.contains("\"type\":\"text\"")
+    assert ok_req.body.contains("\"+15551234567\"")
+
+    // Blocked after 24h01s
+    let err_req = build_whatsapp_outbound_request("987654321", "tok_demo", free_msg, last_in, last_in + 86_401i64)
+    assert err_req == .Err("outside_24h_window_template_required")
+
+    // Template succeeds after 24h01s
+    let tpl_msg = ChannelMessage {
+        project_id: "eddy",
+        channel: "whatsapp",
+        recipient: "+15551234567",
+        template_name: "followup_checkin",
+        template_lang: "en_US",
+    }
+    let tpl_req = match build_whatsapp_outbound_request("987654321", "tok_demo", tpl_msg, last_in, last_in + 90_000i64) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert tpl_req.body.contains("\"type\":\"template\"")
+    assert tpl_req.body.contains("\"name\":\"followup_checkin\"")
+
+    // Header injection in token rejected
+    assert build_whatsapp_outbound_request("987654321", "tok\r\nEvil: 1", tpl_msg, last_in, last_in + 10i64).is_err()
+}
+
+test "Instagram / Meta DM adapter verifies X-Hub-Signature-256 and builds dry_run outbound" {
+    let secret = "ig_app_secret_77"
+    let payload = "{\"object\":\"instagram\",\"entry\":[{\"id\":\"ig_page_1\",\"messaging\":[{\"sender\":{\"id\":\"ig_user_555\"},\"recipient\":{\"id\":\"ig_biz_999\"},\"timestamp\":1750005000000,\"message\":{\"mid\":\"m_abc123\",\"text\":\"Love this tool!\",\"reply_to\":{\"mid\":\"m_root_0\"}}}]}]}"
+    let sig = sign_meta_signature(secret, payload)
+
+    assert parse_ig_dm_webhook("eddy", secret, "sha256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", payload, 1_750_005_001i64).is_err()
+
+    let ev = match parse_ig_dm_webhook("eddy", secret, sig, payload, 1_750_005_001i64) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert ev.channel == "ig_dm"
+    assert ev.sender == "ig_user_555"
+    assert ev.recipient == "ig_biz_999"
+    assert ev.external_id == "m_abc123"
+    assert ev.in_reply_to == "m_root_0"
+    assert ev.timestamp_s == 1_750_005_000i64
+    assert ev.text == "Love this tool!"
+
+    let msg = ChannelMessage {
+        project_id: "eddy",
+        channel: "ig_dm",
+        recipient: "ig_user_555",
+        body_text: "Thanks for reaching out!",
+    }
+    let req = match build_ig_dm_outbound_request("ig_biz_999", "ig_tok_demo", msg) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert req.dry_run
+    assert req.url == "https://graph.facebook.com/v21.0/ig_biz_999/messages"
+    assert req.body.contains("\"id\":\"ig_user_555\"")
+    assert req.body.contains("Thanks for reaching out!")
+}
+
+test "SMS adapter auto-suppresses STOP keywords, flags HELP, and isolates tenants" {
+    provide { std.sys.Host } {
+        let db = open_notify_memory()?
+        defer bsqlite.Database.close(move db)
+
+        // Twilio form-urlencoded STOP (mixed case + punctuation)
+        let stop_form = "MessageSid=SM1001&From=%2B15552223333&To=%2B15559990000&Body=stop!"
+        let ev_stop = match parse_inbound_sms_webhook(mut db, "eddy", stop_form, 1_750_010_000i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert ev_stop.channel == "sms"
+        assert ev_stop.sender == "+15552223333"
+        assert ev_stop.auto_action == "suppressed_stop"
+        assert is_channel_suppressed(mut db, "eddy", "sms", "+15552223333")
+        assert !is_channel_suppressed(mut db, "scaly", "sms", "+15552223333")
+
+        // Outbound SMS to suppressed recipient is blocked in eddy, allowed in scaly
+        let out_eddy = ChannelMessage {
+            project_id: "eddy",
+            channel: "sms",
+            sender: "+15559990000",
+            recipient: "+15552223333",
+            body_text: "Checking in",
+        }
+        assert build_checked_sms_outbound_request(mut db, "twilio", "AC12345", "tok", out_eddy) == .Err("sms_recipient_suppressed")
+
+        let out_scaly = ChannelMessage {
+            project_id: "scaly",
+            channel: "sms",
+            sender: "+15559990000",
+            recipient: "+15552223333",
+            body_text: "Checking in",
+        }
+        let req_scaly = match build_checked_sms_outbound_request(mut db, "telnyx", "", "tok", out_scaly) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert req_scaly.dry_run
+        assert req_scaly.url == "https://api.telnyx.com/v2/messages"
+
+        // Telnyx JSON HELP keyword
+        let telnyx_help = "{\"data\":{\"event_type\":\"message.received\",\"payload\":{\"id\":\"tel_9\",\"from\":{\"phone_number\":\"+15554445555\"},\"to\":[{\"phone_number\":\"+15559990000\"}],\"text\":\"  Help? \"}}}"
+        let ev_help = match parse_inbound_sms_webhook(mut db, "eddy", telnyx_help, 1_750_010_010i64) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert ev_help.provider == "telnyx"
+        assert ev_help.auto_action == "help_reply_requested"
+        assert !is_channel_suppressed(mut db, "eddy", "sms", "+15554445555")
+        let help_txt = build_sms_help_reply("Eddy", "help@eddy.app")
+        assert help_txt.contains("Reply STOP to unsubscribe")
+
+        // All required STOP synonyms recognized
+        assert is_sms_stop_keyword("UNSUBSCRIBE")
+        assert is_sms_stop_keyword("Cancel")
+        assert is_sms_stop_keyword("end.")
+        assert is_sms_stop_keyword("QUIT")
+        assert !is_sms_stop_keyword("please don't stop sending tips")
+    }
+}
+
+test "bounce and spam-complaint circuit breaker suppresses addresses and trips at >=0.1% rate" {
+    provide { std.sys.Host } {
+        let db = open_notify_memory()?
+        defer bsqlite.Database.close(move db)
+
+        // Seed 1000 sent emails -> healthy
+        let h0 = match record_campaign_sent(mut db, "eddy", "camp_launch_1", 1000i64, 1_750_020_000i64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        assert h0.status == "healthy"
+        assert h0.sent_count == 1000i64
+
+        // Soft bounce tracked without permanent suppression
+        let h_soft = match ingest_delivery_feedback(mut db, "eddy", "camp_launch_1", "temp@example.com", "soft_bounce", 1_750_020_010i64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        assert h_soft.soft_bounces == 1i64
+        assert !h_soft.recipient_suppressed
+        assert !is_suppressed(mut db, "eddy", "temp@example.com")
+
+        // Hard bounce auto-suppresses recipient in notify_suppressions
+        let h_hard = match ingest_delivery_feedback(mut db, "eddy", "camp_launch_1", "dead@example.com", "hard_bounce", 1_750_020_020i64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        assert h_hard.hard_bounces == 1i64
+        assert h_hard.recipient_suppressed
+        assert is_suppressed(mut db, "eddy", "dead@example.com")
+        assert h_hard.status == "healthy"
+
+        // 1 spam complaint on 1000 sent == 0.1% (10 bps) -> trips paused_spam circuit breaker!
+        let h_spam = match ingest_delivery_feedback(mut db, "eddy", "camp_launch_1", "mad@example.com", "spam_complaint", 1_750_020_030i64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        assert h_spam.spam_complaints == 1i64
+        assert h_spam.complaint_rate_bps == 10i64
+        assert h_spam.recipient_suppressed
+        assert is_suppressed(mut db, "eddy", "mad@example.com")
+        assert h_spam.status == "paused_spam"
+        assert is_campaign_paused(mut db, "eddy", "camp_launch_1")
+
+        // Separate campaign with 2000 sent and 1 complaint (5 bps < 10 bps) stays healthy,
+        // then 2nd complaint trips the hard cap (complaints >= 2)
+        let _ = record_campaign_sent(mut db, "eddy", "camp_big", 2000i64, 1_750_020_040i64)
+        let h_b1 = match ingest_delivery_feedback(mut db, "eddy", "camp_big", "c1@example.com", "spam_complaint", 1_750_020_050i64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        assert h_b1.status == "healthy"
+        assert h_b1.complaint_rate_bps == 5i64
+
+        let h_b2 = match ingest_delivery_feedback(mut db, "eddy", "camp_big", "c2@example.com", "spam_complaint", 1_750_020_060i64) {
+            .Ok(h) => h
+            .Err(_) => { assert false; return }
+        }
+        assert h_b2.status == "paused_spam"
+    }
+}
+
+test "freewill CRM event payload builder produces valid redacted JSON and blocks SSRF" {
+    let p_sk = "sk_live_"
+    let evt = ChannelInboundEvent {
+        project_id: "eddy",
+        channel: "email",
+        provider: "resend",
+        external_id: "em_999",
+        in_reply_to: "<orig@getzeny.com>",
+        sender: "buyer@example.com",
+        recipient: "support@getzeny.com",
+        subject: "Re: API key",
+        text: "Oops leaked ${p_sk}1234567890abcdef12345678 in chat",
+        raw_text: "raw",
+        timestamp_s: 1_750_030_000i64,
+        auto_action: "",
+    }
+    let json = build_freewill_crm_event_json(evt)
+    assert !json.contains("${p_sk}1234567890abcdef12345678")
+    let cur = std.json.Cursor.new(json)
+    let schema = try { cur.str_or("schema", "")? } catch { std.json.Bad { .. } => "" }
+    let ch = try { cur.str_or("channel", "")? } catch { std.json.Bad { .. } => "" }
+    assert schema == "crm.message.v1"
+    assert ch == "email"
+
+    let req = match build_freewill_crm_request("https://crm.getzeny.com/", "fw_tok_demo", evt, true) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert req.url == "https://crm.getzeny.com/api/crm/messages"
+    assert req.dry_run
+
+    // SSRF target blocked
+    assert build_freewill_crm_request("http://127.0.0.1:9000", "fw_tok_demo", evt, true).is_err()
+}
+
+test "deliverability validators check SPF/DKIM/DMARC, reject +all and >10 lookups, compute warmup curve" {
+    // SPF +all rejected
+    let bad_spf = validate_spf_record("v=spf1 include:_spf.google.com +all")
+    assert !bad_spf.valid
+    assert bad_spf.score == 0i64
+
+    // SPF > 10 DNS lookups rejected
+    let deep_spf = validate_spf_record("v=spf1 include:a.com include:b.com include:c.com include:d.com include:e.com include:f.com include:g.com include:h.com include:i.com include:j.com include:k.com -all")
+    assert !deep_spf.valid
+    assert deep_spf.lookup_count == 11u64
+
+    // Clean SPF -all scored 100
+    let ok_spf = validate_spf_record("v=spf1 include:_spf.resend.com include:_spf.google.com -all")
+    assert ok_spf.valid
+    assert ok_spf.score == 100i64
+    assert ok_spf.lookup_count == 2u64
+
+    // DKIM revoked (empty p=) rejected; valid ed25519 accepted
+    assert !validate_dkim_record("v=DKIM1; k=rsa; p=").valid
+    let ok_dkim = validate_dkim_record("v=DKIM1; k=ed25519; p=MCowBQYDK2VwAyEAb3F5c2VjdXJlZWRrZXk0NTY3ODkwMTIzNDU2Nzg=")
+    assert ok_dkim.valid
+    assert ok_dkim.has_public_key
+    assert ok_dkim.score == 100i64
+
+    // DMARC p=reject with rua= scored 100; p=none warns; invalid policy rejected
+    let ok_dmarc = validate_dmarc_record("v=DMARC1; p=reject; sp=reject; pct=100; rua=mailto:dmarc@getzeny.com")
+    assert ok_dmarc.valid
+    assert ok_dmarc.policy == "reject"
+    assert ok_dmarc.score == 100i64
+    assert ok_dmarc.warnings.is_empty()
+
+    let none_dmarc = validate_dmarc_record("v=DMARC1; p=none; rua=mailto:dmarc@getzeny.com")
+    assert none_dmarc.valid
+    assert none_dmarc.score == 50i64
+    assert !none_dmarc.warnings.is_empty()
+    assert !validate_dmarc_record("v=DMARC1; p=explode").valid
+
+    // CRLF injection rejected across validators
+    assert !validate_spf_record("v=spf1 -all\r\nX: 1").valid
+    assert !validate_dkim_record("v=DKIM1; p=abc\n").valid
+    assert !validate_dmarc_record("v=DMARC1; p=reject\r").valid
+
+    // Combined report
+    let report = evaluate_deliverability(
+        "GetZeny.com",
+        "v=spf1 include:_spf.resend.com -all",
+        "v=DKIM1; k=ed25519; p=MCowBQYDK2VwAyEAb3F5c2VjdXJlZWRrZXk0NTY3ODkwMTIzNDU2Nzg=",
+        "v=DMARC1; p=reject; rua=mailto:dmarc@getzeny.com",
+    )
+    assert report.ready
+    assert report.score == 100i64
+    assert report.domain == "getzeny.com"
+
+    // Warmup ramp curve is monotonically non-decreasing
+    assert warmup_daily_limit(0u64) == 0u64
+    assert warmup_daily_limit(1u64) == 50u64
+    assert warmup_daily_limit(5u64) == 150u64
+    assert warmup_daily_limit(10u64) == 500u64
+    assert warmup_daily_limit(30u64) == 15_000u64
+    assert warmup_daily_limit(60u64) == 100_000u64
+    let d: u64 = 1u64
+    while d <= 70u64 {
+        assert warmup_daily_limit(d) >= warmup_daily_limit(d - 1u64)
+        d += 1u64
+    }
+}
+
+test "hardening: hostile inputs, path traversal, clock skew, malformed JSON, and oversized webhooks rejected" {
+    // Path traversal blocked on Graph API phone_number_id, IG account id, Twilio account_sid, template_name
+    let wa_msg = ChannelMessage {
+        project_id: "eddy",
+        channel: "whatsapp",
+        recipient: "+15551234567",
+        body_text: "hello",
+    }
+    assert build_whatsapp_outbound_request("../evil", "tok", wa_msg, 1_750_000_000i64, 1_750_000_010i64).is_err()
+    assert check_whatsapp_window(1_750_000_000i64, 1_750_000_010i64, "../bad_tpl").is_err()
+    // Clock skew (now < last_inbound) & zero timestamps blocked for free-form
+    assert check_whatsapp_window(1_750_000_100i64, 1_750_000_000i64, "") == .Err("outside_24h_window_template_required")
+    assert check_whatsapp_window(0i64, 1_750_000_000i64, "") == .Err("outside_24h_window_template_required")
+    assert check_whatsapp_window(-1i64, 1_750_000_000i64, "tpl_ok").is_err()
+
+    let ig_msg = ChannelMessage {
+        project_id: "eddy",
+        channel: "ig_dm",
+        recipient: "user_1",
+        body_text: "hi",
+    }
+    assert build_ig_dm_outbound_request("biz..evil", "tok", ig_msg).is_err()
+    let sms_msg = ChannelMessage {
+        project_id: "eddy",
+        channel: "sms",
+        sender: "+15550001111",
+        recipient: "+15552223333",
+        body_text: "hi",
+    }
+    assert build_sms_outbound_request("twilio", "..evil", "tok", sms_msg).is_err()
+
+    // Malformed / non-object JSON rejected cleanly across parsers
+    assert parse_inbound_email_webhook("eddy", "[]", 1_750_000_000i64).is_err()
+    assert parse_inbound_email_webhook("eddy", "{broken", 1_750_000_000i64).is_err()
+    let secret = "sec_hostile_1"
+    let bad_wa = "{\"entry\":[]}"
+    assert parse_whatsapp_webhook("eddy", secret, sign_meta_signature(secret, bad_wa), bad_wa, 1_750_000_000i64).is_err()
+    assert parse_ig_dm_webhook("eddy", secret, sign_meta_signature(secret, bad_wa), bad_wa, 1_750_000_000i64).is_err()
+
+    // Strict email validation preserved for hostile addresses
+    assert !is_valid_email(".leading@example.com")
+    assert !is_valid_email("trailing.@example.com")
+    assert !is_valid_email("a..b@example.com")
+    assert !is_valid_email("user@-bad.com")
+    assert !is_valid_email("user@example.123")
+    assert is_valid_email("Alice+tag@Sub.Example.COM")
+
+    // Oversized payload (> 262144 bytes) rejected by HMAC verifier
+    let big = std.bytes.Bytes.with_capacity(263_000u64)
+    let i: u64 = 0u64
+    while i < 263_000u64 { big.push_byte('a'); i += 1u64 }
+    let big_str = std.text.from_utf8_lossy(big.view_of())
+    assert !verify_meta_signature(secret, sign_meta_signature(secret, big_str), big_str)
+    assert !verify_webhook_hmac(secret, sign_meta_signature(secret, big_str), big_str)
+
+    // Campaign ID path traversal & non-positive counts rejected
+    provide { std.sys.Host } {
+        let db = open_notify_memory()?
+        defer bsqlite.Database.close(move db)
+        assert record_campaign_sent(mut db, "eddy", "../camp", 10i64, 1_750_000_000i64).is_err()
+        assert record_campaign_sent(mut db, "eddy", "camp_ok", 0i64, 1_750_000_000i64).is_err()
+        assert ingest_delivery_feedback(mut db, "eddy", "camp_ok", "user@example.com", "unknown_kind", 1_750_000_000i64).is_err()
+    }
+}
+
+priv fn median5(mut vals: Vec<u64>) -> u64 {
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let j = i + 1u64
+        while j < vals.len() {
+            if vals[j] < vals[i] {
+                let tmp = vals[i]
+                vals[i] = vals[j]
+                vals[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    vals[vals.len() / 2u64]
+}
+
+test "bench channels webhook parse hmac strip and feedback circuit breaker" {
+    provide { std.sys.Host } {
+        let email_secret = "bench_email_secret_2026"
+        let email_body = "{\"type\":\"email.received\",\"data\":{\"email_id\":\"em_bench_1\",\"from\":\"Alice Smith <Alice@Example.com>\",\"to\":[\"support@getzeny.com\"],\"subject\":\"Re: Annual plan upgrade\",\"headers\":{\"In-Reply-To\":\"<root_1@getzeny.com>\"},\"text\":\"Sounds great, please upgrade our team to annual!\\r\\nLet us know when the invoice lands.\\r\\n\\r\\nOn Mon, Dec 28, 2026 at 10:00 AM Support <support@getzeny.com> wrote:\\r\\n> Hi Alice, ready to upgrade?\\r\\n> Best,\\r\\n> Team\",\"timestamp\":1750001000}}"
+        let email_sig = sign_meta_signature(email_secret, email_body)
+
+        let wa_secret = "bench_wa_secret_2026"
+        let wa_body = "{\"object\":\"whatsapp_business_account\",\"entry\":[{\"id\":\"WABA1\",\"changes\":[{\"value\":{\"metadata\":{\"display_phone_number\":\"+15550001111\",\"phone_number_id\":\"987654321\"},\"messages\":[{\"from\":\"15551234567\",\"id\":\"wamid.bench1\",\"timestamp\":\"1750000000\",\"type\":\"text\",\"context\":{\"id\":\"wamid.prev0\"},\"text\":{\"body\":\"Hey, can I upgrade my subscription?\"}}]}}]}]}"
+        let wa_sig = sign_meta_signature(wa_secret, wa_body)
+
+        let reply_raw = "Sounds great, please upgrade our team to annual!\r\nLet us know when the invoice lands.\r\n\r\n> Prior quote 1\r\nOn Mon, Dec 28, 2026 at 10:00 AM Support <support@getzeny.com> wrote:\r\n> Hi Alice, ready to upgrade?\r\n> Best,\r\n> Team"
+
+        let db = open_notify_memory()?
+        defer bsqlite.Database.close(move db)
+        let _ = suppress_channel_recipient(mut db, "eddy", "sms", "+15552223333", "sms_stop_keyword", 1_750_000_000i64)
+        let _ = record_campaign_sent(mut db, "eddy", "camp_bench", 50_000i64, 1_750_000_000i64)
+
+        // Warmup
+        let w: u64 = 0u64
+        while w < 100u64 {
+            assert parse_verified_inbound_email("eddy", email_secret, email_sig, email_body, 1_750_001_000i64).is_ok()
+            assert parse_whatsapp_webhook("eddy", wa_secret, wa_sig, wa_body, 1_750_001_000i64).is_ok()
+            assert !strip_email_quoted_replies(reply_raw).is_empty()
+            w += 1u64
+        }
+
+        let iters = 2_000u64
+        let email_trials: Vec<u64> = []
+        let wa_trials: Vec<u64> = []
+        let strip_trials: Vec<u64> = []
+        let db_trials: Vec<u64> = []
+        let trial: u64 = 0u64
+        while trial < 5u64 {
+            let t0 = std.sys.Clock.now()
+            let i: u64 = 0u64
+            let ok_c: u64 = 0u64
+            while i < iters {
+                if parse_verified_inbound_email("eddy", email_secret, email_sig, email_body, 1_750_001_000i64).is_ok() { ok_c += 1u64 }
+                i += 1u64
+            }
+            email_trials.push((std.sys.Clock.now() - t0) / iters)
+            assert ok_c == iters
+
+            let t1 = std.sys.Clock.now()
+            let j: u64 = 0u64
+            let ok_w: u64 = 0u64
+            while j < iters {
+                if parse_whatsapp_webhook("eddy", wa_secret, wa_sig, wa_body, 1_750_001_000i64).is_ok() { ok_w += 1u64 }
+                j += 1u64
+            }
+            wa_trials.push((std.sys.Clock.now() - t1) / iters)
+            assert ok_w == iters
+
+            let t2 = std.sys.Clock.now()
+            let k: u64 = 0u64
+            let ok_s: u64 = 0u64
+            while k < iters {
+                if strip_email_quoted_replies(reply_raw).len() > 10u64 { ok_s += 1u64 }
+                k += 1u64
+            }
+            strip_trials.push((std.sys.Clock.now() - t2) / iters)
+            assert ok_s == iters
+
+            let db_iters = 1_000u64
+            let t3 = std.sys.Clock.now()
+            let m: u64 = 0u64
+            let ok_d: u64 = 0u64
+            while m < db_iters {
+                if is_channel_suppressed(mut db, "eddy", "sms", "+15552223333")
+                    && ingest_delivery_feedback(mut db, "eddy", "camp_bench", "user@example.com", "sent", 1_750_001_000i64).is_ok()
+                {
+                    ok_d += 1u64
+                }
+                m += 1u64
+            }
+            db_trials.push((std.sys.Clock.now() - t3) / db_iters)
+            assert ok_d == db_iters
+            trial += 1u64
+        }
+
+        let med_email = median5(mut email_trials)
+        let med_wa = median5(mut wa_trials)
+        let med_strip = median5(mut strip_trials)
+        let med_db = median5(mut db_trials)
+        std.sys.Stdio.eprintln("BENCH_CHANNELS email_ns=${med_email} wa_ns=${med_wa} strip_ns=${med_strip} db_feedback_ns=${med_db}")
+    }
+}

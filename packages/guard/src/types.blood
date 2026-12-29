@@ -1,0 +1,586 @@
+/// Compile-time safety primitives: branded IDs, Redacted secrets, TenantScope, MoneyGate, and SpineError.
+namespace getzeny.guard
+
+// ---------------------------------------------------------------------------
+// SpineError — Structured, Secret-Safe Error Envelope
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum SpineErrorKind {
+    Validation,
+    Auth,
+    Forbidden,
+    NotFound,
+    Conflict,
+    MoneyGate,
+    Architecture,
+    Internal,
+}
+
+pub fn error_kind_key(kind: SpineErrorKind) -> str {
+    match kind {
+        .Validation => "validation"
+        .Auth => "auth"
+        .Forbidden => "forbidden"
+        .NotFound => "not_found"
+        .Conflict => "conflict"
+        .MoneyGate => "money_gate"
+        .Architecture => "architecture"
+        .Internal => "internal"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SpineError {
+    pub code: str
+    pub kind: SpineErrorKind
+    pub http_status: u16
+    pub user_message: str
+    pub trace_id: str = ""
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+pub fn SpineError.new(
+    code: str,
+    kind: SpineErrorKind,
+    http_status: u16,
+    user_message: str,
+    violation: str,
+    why: str,
+    fix: str,
+) -> SpineError {
+    SpineError {
+        code: code.clone(),
+        kind: kind,
+        http_status: http_status,
+        user_message: user_message.clone(),
+        trace_id: "",
+        violation: violation.clone(),
+        why: why.clone(),
+        fix: fix.clone(),
+    }
+}
+
+pub fn SpineError.with_trace_id(err: SpineError, trace_id: str) -> SpineError {
+    SpineError {
+        code: err.code.clone(),
+        kind: err.kind,
+        http_status: err.http_status,
+        user_message: err.user_message.clone(),
+        trace_id: trace_id.clone(),
+        violation: err.violation.clone(),
+        why: err.why.clone(),
+        fix: err.fix.clone(),
+    }
+}
+
+/// Serializes `SpineError` to JSON while scrubbing any accidental secret patterns.
+pub fn SpineError.to_json(err: SpineError) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", err.code)
+    w.field_str("kind", error_kind_key(err.kind))
+    w.field_i64("http_status", err.http_status.to_i64())
+    w.field_str("user_message", scrub_secrets(err.user_message))
+    w.field_str("trace_id", err.trace_id)
+    w.field_str("violation", scrub_secrets(err.violation))
+    w.field_str("why", scrub_secrets(err.why))
+    w.field_str("fix", scrub_secrets(err.fix))
+    w.end_object()
+    w.finish()
+}
+
+/// Formats a CLI-friendly VIOLATION / WHY / FIX diagnostic with secret scrubbing.
+pub fn SpineError.to_cli_diagnostic(err: SpineError) -> str {
+    let trace_line = if err.trace_id.is_empty() { "" } else { "\nTRACE: ${err.trace_id}" }
+    "CODE: ${err.code} (${error_kind_key(err.kind)}, HTTP ${std.text.show(err.http_status)})${trace_line}\nVIOLATION: ${scrub_secrets(err.violation)}\nWHY: ${scrub_secrets(err.why)}\nFIX: ${scrub_secrets(err.fix)}"
+}
+
+// ---------------------------------------------------------------------------
+// Branded Types (Fail-Closed Constructors)
+// ---------------------------------------------------------------------------
+
+priv fn guard_is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn guard_is_id_byte(b: u8, allow_colon: bool) -> bool {
+    guard_is_alnum(b) || b == '_' || b == '-' || b == '.' || (allow_colon && b == ':')
+}
+
+priv fn guard_is_canonical_id(s: str, allow_colon: bool) -> bool {
+    if s.is_empty() || s.len() > 128u64 || !guard_is_alnum(s.byte(0u64)) {
+        return false
+    }
+    for i in 0u64..s.len() {
+        if !guard_is_id_byte(s.byte(i), allow_colon) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn guard_validate_id(raw: str, label: str, code: str, allow_colon: bool) -> str fails { SpineError } {
+    let s = raw.trim()
+    if !guard_is_canonical_id(s, allow_colon) {
+        fail SpineError.new(
+            code,
+            .Validation,
+            400u16,
+            "Invalid ${label}.",
+            "${label} must be 1..=128 ASCII identifier characters matching [A-Za-z0-9][A-Za-z0-9_.-]*.",
+            "Unvalidated identifiers risk tenant confusion, SQL injection, or broken audit traces.",
+            "Pass a canonical non-empty ${label} matching [A-Za-z0-9][A-Za-z0-9_.-]*.",
+        )
+    }
+    s
+}
+
+@derive(Eq, Show)
+pub struct TenantId {
+    pub value: str
+}
+
+pub fn TenantId.new(raw: str) -> TenantId fails { SpineError } {
+    TenantId { value: guard_validate_id(raw, "tenant_id", "INVALID_TENANT_ID", false)? }
+}
+
+pub fn TenantId.as_str(t: TenantId) -> str {
+    t.value.clone()
+}
+
+@derive(Eq, Show)
+pub struct UserId {
+    pub value: str
+}
+
+pub fn UserId.new(raw: str) -> UserId fails { SpineError } {
+    UserId { value: guard_validate_id(raw, "user_id", "INVALID_USER_ID", false)? }
+}
+
+pub fn UserId.as_str(u: UserId) -> str {
+    u.value.clone()
+}
+
+@derive(Eq, Show)
+pub struct RequestId {
+    pub value: str
+}
+
+pub fn RequestId.new(raw: str) -> RequestId fails { SpineError } {
+    RequestId { value: guard_validate_id(raw, "request_id", "INVALID_REQUEST_ID", true)? }
+}
+
+pub fn RequestId.as_str(r: RequestId) -> str {
+    r.value.clone()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cents {
+    pub value: i64
+}
+
+pub fn Cents.zero() -> Cents {
+    Cents { value: 0i64 }
+}
+
+pub fn Cents.new(amount: i64) -> Cents fails { SpineError } {
+    if amount < 0i64 {
+        fail SpineError.new(
+            "INVALID_CENTS",
+            .Validation,
+            400u16,
+            "Amount must be non-negative.",
+            "Cents cannot be negative.",
+            "Negative currency amounts can invert billing checks or bypass spend caps.",
+            "Pass a non-negative integer amount in minor currency units (>= 0).",
+        )
+    }
+    Cents { value: amount }
+}
+
+pub fn Cents.as_i64(c: Cents) -> i64 {
+    c.value
+}
+
+priv const CENTS_I64_MAX: i64 = 9223372036854775807i64
+
+pub fn Cents.add(a: Cents, b: Cents) -> Cents fails { SpineError } {
+    if a.value < 0i64 || b.value < 0i64 {
+        fail SpineError.new(
+            "INVALID_CENTS",
+            .Validation,
+            400u16,
+            "Amount must be non-negative.",
+            "Negative cents operand rejected.",
+            "Money arithmetic fails closed on negative values.",
+            "Construct operands via Cents.new(amount >= 0).",
+        )
+    }
+    if a.value > CENTS_I64_MAX - b.value {
+        fail SpineError.new(
+            "CENTS_OVERFLOW",
+            .Validation,
+            400u16,
+            "Amount overflow.",
+            "Cents addition overflowed i64 maximum.",
+            "Overflowing money arithmetic can wrap positive totals into negative values and bypass spend caps.",
+            "Keep summed amounts within 0..=9223372036854775807 cents.",
+        )
+    }
+    Cents { value: a.value + b.value }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Millis {
+    pub value: i64
+}
+
+pub fn Millis.new(ms: i64) -> Millis fails { SpineError } {
+    if ms < 0i64 {
+        fail SpineError.new(
+            "INVALID_MILLIS",
+            .Validation,
+            400u16,
+            "Timestamp or duration must be non-negative.",
+            "Millis cannot be negative.",
+            "Negative timestamps break TTL expiry, backoff, and monotonic ordering.",
+            "Pass a non-negative millisecond value (>= 0).",
+        )
+    }
+    Millis { value: ms }
+}
+
+pub fn Millis.as_i64(m: Millis) -> i64 {
+    m.value
+}
+
+@derive(Eq, Show)
+pub struct SafePath {
+    pub value: str
+}
+
+priv fn guard_path_has_bad_segment(s: str) -> bool {
+    let n = s.len()
+    let pos = 0u64
+    while pos < n {
+        let slash = pos
+        while slash < n && s.byte(slash) != '/' {
+            slash += 1u64
+        }
+        let seg_len = slash - pos
+        if seg_len == 0u64 { return true }
+        if seg_len == 2u64 && s.byte(pos) == '.' && s.byte(pos + 1u64) == '.' { return true }
+        if seg_len == 1u64 && s.byte(pos) == '.' { return true }
+        pos = if slash < n { slash + 1u64 } else { n }
+    }
+    false
+}
+
+priv fn guard_path_has_bad_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 || b == '\\' || b == ':' { return true }
+    }
+    false
+}
+
+pub fn SafePath.new(raw: str) -> SafePath fails { SpineError } {
+    let s = raw.trim()
+    let bad_prefix = s.is_empty() || s.byte(0u64) == '/' || s.byte(0u64) == '~'
+    if bad_prefix || s.byte(s.len() - 1u64) == '/' || guard_path_has_bad_byte(s) || guard_path_has_bad_segment(s) {
+        fail SpineError.new(
+            "UNSAFE_PATH",
+            .Validation,
+            400u16,
+            "Invalid relative path.",
+            "SafePath rejected absolute, traversal, empty, or control-character path.",
+            "Path traversal or absolute paths can escape sandboxed storage directories.",
+            "Provide a normalized relative path like 'uploads/report.json' without '..', leading '/', or backslashes.",
+        )
+    }
+    SafePath { value: s }
+}
+
+pub fn SafePath.as_str(p: SafePath) -> str {
+    p.value.clone()
+}
+
+// ---------------------------------------------------------------------------
+// TenantScope — Fail-Closed Multi-Tenant Proof Token
+// ---------------------------------------------------------------------------
+
+/// Proof token minted ONLY by `verify_tenant_scope`; `verified` field is private.
+@derive(Eq, Show)
+pub struct TenantScope {
+    pub tenant_id: TenantId
+    pub actor_id: UserId
+    pub role: str
+    verified: bool
+}
+
+/// Mints a verified `TenantScope`, failing closed if session is unverified or IDs/role are invalid.
+pub fn verify_tenant_scope(
+    tenant_id: str,
+    actor_id: str,
+    role: str,
+    session_verified: bool,
+) -> TenantScope fails { SpineError } {
+    if !session_verified {
+        fail SpineError.new(
+            "TENANT_SESSION_UNVERIFIED",
+            .Auth,
+            401u16,
+            "Authentication required.",
+            "Cannot mint TenantScope for an unverified session.",
+            "Every tenant-scoped query requires a cryptographically verified session.",
+            "Verify the caller's session token before calling verify_tenant_scope.",
+        )
+    }
+    let tid = TenantId.new(tenant_id)?
+    let uid = UserId.new(actor_id)?
+    let clean_role = guard_validate_id(role, "role", "INVALID_ROLE", false)?
+    TenantScope {
+        tenant_id: tid,
+        actor_id: uid,
+        role: clean_role,
+        verified: true,
+    }
+}
+
+pub fn TenantScope.is_verified(scope: TenantScope) -> bool {
+    scope.verified
+}
+
+/// Fails closed unless `row_tenant_id` matches the verified `TenantScope` and `tenant_id` remains canonical.
+pub fn TenantScope.assert_row_tenant(scope: TenantScope, row_tenant_id: str) fails { SpineError } {
+    if !scope.verified {
+        fail SpineError.new(
+            "TENANT_SCOPE_UNVERIFIED",
+            .Auth,
+            401u16,
+            "Access denied.",
+            "TenantScope is not verified.",
+            "Unverified scopes cannot authorize row access.",
+            "Mint TenantScope through verify_tenant_scope with session_verified=true.",
+        )
+    }
+    if !guard_is_canonical_id(scope.tenant_id.value, false) {
+        fail SpineError.new(
+            "INVALID_TENANT_ID",
+            .Validation,
+            400u16,
+            "Access denied.",
+            "TenantScope tenant_id failed canonical identifier re-validation.",
+            "Mutated or non-canonical tenant IDs fail closed to prevent SQL injection or tenant confusion.",
+            "Mint TenantScope via verify_tenant_scope and never mutate tenant_id.value.",
+        )
+    }
+    if row_tenant_id.trim() != scope.tenant_id.value {
+        fail SpineError.new(
+            "CROSS_TENANT_ACCESS",
+            .Forbidden,
+            403u16,
+            "Access denied.",
+            "Row tenant does not match authenticated TenantScope.",
+            "Cross-tenant row reads and writes are strictly forbidden.",
+            "Filter queries with scope.scoped_where_clause() and verify tenant ownership.",
+        )
+    }
+}
+
+/// Emits a SQL-safe tenant filter clause (`1 = 0` fail-closed if unverified or mutated to invalid syntax).
+pub fn TenantScope.scoped_where_clause(scope: TenantScope) -> str {
+    if !scope.verified || !guard_is_canonical_id(scope.tenant_id.value, false) {
+        return "1 = 0"
+    }
+    "tenant_id = '${scope.tenant_id.value}'"
+}
+
+// ---------------------------------------------------------------------------
+// FounderApprovalToken + MoneyGate — Fail-Closed Spend Authorization
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MoneyMode {
+    DryRun,
+    Test,
+    Live,
+}
+
+@derive(Eq, Show)
+pub struct FounderApprovalToken {
+    pub token_id: str
+    pub scope: str
+    pub max_cents: i64
+    pub approved_by: str
+    pub expires_at_ms: i64 = 0i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct MoneyGate {
+    pub mode: MoneyMode = .DryRun
+    pub test_only: bool = true
+}
+
+pub fn MoneyGate.default() -> MoneyGate {
+    MoneyGate { mode: .DryRun, test_only: true }
+}
+
+pub fn MoneyGate.test_mode() -> MoneyGate {
+    MoneyGate { mode: .Test, test_only: true }
+}
+
+pub fn MoneyGate.live_mode() -> MoneyGate {
+    MoneyGate { mode: .Live, test_only: false }
+}
+
+@derive(Eq, Show)
+pub struct SpendAuthorization {
+    pub authorized: bool
+    pub mode: MoneyMode
+    pub amount_cents: i64
+    pub action_scope: str
+    pub approval_token_id: str
+}
+
+priv fn validate_spend_token(
+    amount: Cents,
+    req_scope: str,
+    tok: FounderApprovalToken,
+) fails { SpineError } {
+    if tok.token_id.trim().is_empty() || tok.approved_by.trim().is_empty() || tok.max_cents <= 0i64 || tok.expires_at_ms < 0i64 {
+        fail SpineError.new(
+            "MONEY_INVALID_TOKEN",
+            .MoneyGate,
+            403u16,
+            "Invalid founder approval token.",
+            "FounderApprovalToken has missing fields, non-positive max_cents, or negative expires_at_ms.",
+            "Malformed approval tokens fail closed.",
+            "Issue a complete FounderApprovalToken with non-empty token_id, approved_by, max_cents > 0, and expires_at_ms >= 0.",
+        )
+    }
+    if tok.scope.trim() != req_scope {
+        fail SpineError.new(
+            "MONEY_SCOPE_MISMATCH",
+            .MoneyGate,
+            403u16,
+            "Approval token scope does not match this action.",
+            "Token scope '${tok.scope}' does not match requested scope '${req_scope}'.",
+            "Approval tokens are strictly single-scope to prevent confused-deputy spend.",
+            "Obtain a FounderApprovalToken explicitly scoped to '${req_scope}'.",
+        )
+    }
+    if amount.value > tok.max_cents {
+        fail SpineError.new(
+            "MONEY_CAP_EXCEEDED",
+            .MoneyGate,
+            403u16,
+            "Requested amount exceeds approved spend cap.",
+            "Requested ${std.text.show(amount.value)} cents exceeds token max_cents ${std.text.show(tok.max_cents)}.",
+            "Spend cannot exceed the founder's approved ceiling.",
+            "Reduce spend to <= ${std.text.show(tok.max_cents)} cents or request a higher cap approval.",
+        )
+    }
+}
+
+/// Fails closed unless `token_opt` carries a valid founder approval matching `action_scope`
+/// and covering `amount.value <= token.max_cents`, and refuses `.Live` when `gate.test_only` is true.
+pub fn authorize_spend(
+    gate: MoneyGate,
+    amount: Cents,
+    action_scope: str,
+    token_opt: Option<FounderApprovalToken>,
+) -> SpendAuthorization fails { SpineError } {
+    if gate.test_only && gate.mode == .Live {
+        fail SpineError.new(
+            "MONEY_GATE_LOCKED",
+            .MoneyGate,
+            403u16,
+            "Live spend is locked while MoneyGate is in test_only mode.",
+            "MoneyGate rejected Live mode because test_only is true.",
+            "test_only gates fail closed against live charges until explicitly switched via MoneyGate.live_mode().",
+            "Use MoneyGate.live_mode() only after founder approval for live billing.",
+        )
+    }
+    if amount.value < 0i64 {
+        fail SpineError.new(
+            "MONEY_INVALID_AMOUNT",
+            .MoneyGate,
+            400u16,
+            "Invalid spend amount.",
+            "Negative spend amount rejected by MoneyGate.",
+            "Spend amounts must be validated non-negative Cents.",
+            "Pass a valid Cents value constructed via Cents.new(amount >= 0).",
+        )
+    }
+    let req_scope = action_scope.trim()
+    if req_scope.is_empty() {
+        fail SpineError.new(
+            "MONEY_EMPTY_SCOPE",
+            .MoneyGate,
+            400u16,
+            "Missing money action scope.",
+            "authorize_spend called with an empty action_scope.",
+            "Every financial action must bind to an explicit approval scope.",
+            "Specify a concrete scope such as 'ads.budget' or 'refund.issue'.",
+        )
+    }
+    let .Some(tok) = token_opt else {
+        fail SpineError.new(
+            "MONEY_APPROVAL_REQUIRED",
+            .MoneyGate,
+            403u16,
+            "Founder approval is required before spending money.",
+            "MoneyGate blocked unapproved spend for scope '${req_scope}'.",
+            "All spending, refunds, payouts, and live price changes require an explicit FounderApprovalToken.",
+            "Request approval in Founder To-Do and pass the signed FounderApprovalToken.",
+        )
+    }
+    validate_spend_token(amount, req_scope, tok)?
+    SpendAuthorization {
+        authorized: true,
+        mode: gate.mode,
+        amount_cents: amount.value,
+        action_scope: req_scope,
+        approval_token_id: tok.token_id.trim(),
+    }
+}
+
+/// Time-bounded variant of `authorize_spend` that additionally enforces
+/// `tok.expires_at_ms > 0i64 && now_ms >= 0i64 && now_ms < tok.expires_at_ms`.
+pub fn authorize_spend_at(
+    gate: MoneyGate,
+    amount: Cents,
+    action_scope: str,
+    token_opt: Option<FounderApprovalToken>,
+    now_ms: i64,
+) -> SpendAuthorization fails { SpineError } {
+    let auth = authorize_spend(gate, amount, action_scope, token_opt)?
+    let .Some(tok) = token_opt else {
+        fail SpineError.new(
+            "MONEY_APPROVAL_REQUIRED",
+            .MoneyGate,
+            403u16,
+            "Founder approval is required before spending money.",
+            "MoneyGate blocked unapproved spend.",
+            "Every financial action requires an explicit FounderApprovalToken.",
+            "Pass a valid non-expired FounderApprovalToken.",
+        )
+    }
+    if tok.expires_at_ms <= 0i64 || now_ms < 0i64 || now_ms >= tok.expires_at_ms {
+        fail SpineError.new(
+            "MONEY_TOKEN_EXPIRED",
+            .MoneyGate,
+            403u16,
+            "Founder approval token has expired or lacks an expiry timestamp.",
+            "FounderApprovalToken '${tok.token_id}' is not valid at now_ms=${std.text.show(now_ms)} (expires_at_ms=${std.text.show(tok.expires_at_ms)}).",
+            "Time-bounded spend checks fail closed when expires_at_ms <= 0 or now_ms >= expires_at_ms.",
+            "Mint a fresh FounderApprovalToken with expires_at_ms > now_ms.",
+        )
+    }
+    auth
+}

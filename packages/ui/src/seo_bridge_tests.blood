@@ -1,0 +1,369 @@
+namespace getzeny.ui
+
+test "bloodui bridge exposes version, presets, CSS, and WCAG AA verification" {
+    assert bloodui_version() == "0.1.0"
+    assert bloodui_preset_for_app("paper") == .Paper
+    assert bloodui_preset_for_app("eddy") == .Obsidian
+    assert bloodui_preset_for_app("stucky") == .Forest
+    assert bloodui_preset_for_app("unknown") == .Paper
+
+    assert verify_bloodui_preset_aa(.Paper)?
+    assert verify_bloodui_preset_aa(.Obsidian)?
+    assert verify_bloodui_preset_aa(.Forest)?
+
+    let ratio = bloodui_contrast_ratio("#171923", "#FAF8F4")?
+    assert ratio > 15.0
+
+    let css = render_bloodui_theme_css_by_name("obsidian")
+    assert css.contains("--bui-bg:")
+    assert css.contains("--bui-accent:")
+}
+
+test "bloodui bridge renders core primitives and site sections without duplication" {
+    let badge = render_bloodui_badge("Live", .Success)
+    assert badge.contains("Live")
+    assert badge.contains("data-tone=\"success\"")
+
+    let btn = render_bloodui_button(bloodui.core.ButtonProps {
+        label: "Deploy now",
+        variant: .Primary,
+    })
+    assert btn.contains("Deploy now")
+    assert btn.contains("<button")
+
+    let hero = render_bloodui_hero(bloodui.site.HeroProps {
+        eyebrow: "Spine Framework",
+        title: "One binary. Zero bloat.",
+        subtitle: "Built on bloodui and bloodflows.",
+        primary_cta_label: "Read docs",
+        primary_cta_href: "/docs",
+    })
+    assert hero.contains("One binary. Zero bloat.")
+    assert hero.contains("/docs")
+
+    let pricing = render_bloodui_pricing(bloodui.site.PricingGridProps {
+        heading: "Simple pricing",
+        tiers: [
+            bloodui.site.PricingTier {
+                id: "starter",
+                name: "Starter",
+                price_total: "$0/mo",
+                summary: "Static edge deploy",
+                features: ["Unlimited pages"],
+            },
+        ],
+    })
+    assert pricing.contains("Simple pricing")
+    assert pricing.contains("$0/mo")
+
+    let post = render_bloodui_blog_post(bloodui.site.PostEntry {
+        slug: "launch",
+        title: "Launching Spine v0.2",
+        date: "2026-12-28",
+        summary: "Composing Layer 2 bricks.",
+        body_html: "<p>Hello world</p>",
+    })
+    assert post.contains("Launching Spine v0.2")
+
+    let docs = render_bloodui_docs_page(bloodui.site.DocsShellProps {
+        title: "Quickstart",
+        content_html: "<p>Run spine new</p>",
+    })
+    assert docs.contains("Quickstart")
+
+    let page = render_bloodui_site_page(
+        bloodui.site.SiteMeta {
+            site_name: "Spine",
+            base_url: "https://spine.example.com",
+            title: "Home",
+            description: "Full-stack Blood framework built on MIT bricks.",
+            canonical_path: "/",
+            preset: .Paper,
+        },
+        bloodui.site.NavbarProps { brand: "Spine" },
+        hero,
+        bloodui.site.LegalFooterProps { brand: "Spine" },
+    )
+    assert page.contains("<!doctype html>") || page.contains("<!DOCTYPE html>")
+    assert page.contains("One binary. Zero bloat.")
+    assert page.contains("https://spine.example.com/")
+}
+
+test "seo kit renders sitemap, robots, and safe JSON-LD for SoftwareApplication and Article" {
+    let xml = render_sitemap_xml([
+        bloodui.site.SitemapEntry { loc: "https://spine.example.com/", lastmod: "2026-12-28" },
+        bloodui.site.SitemapEntry { loc: "javascript:alert(1)" },
+    ])
+    assert xml.contains("<loc>https://spine.example.com/</loc>")
+    assert !xml.contains("javascript:")
+
+    let robots = render_robots_txt(bloodui.site.RobotsConfig {
+        user_agent: "*",
+        allow_paths: ["/"],
+        disallow_paths: ["/admin"],
+        sitemap_url: "https://spine.example.com/sitemap.xml",
+    })
+    assert robots.contains("User-agent: *")
+    assert robots.contains("Disallow: /admin")
+    assert robots.contains("Sitemap: https://spine.example.com/sitemap.xml")
+
+    let app_ld = render_json_ld_software_app(SoftwareAppJsonLd {
+        name: "Spine </script><script>alert(1)</script>",
+        description: "Single-binary Blood framework",
+        url: "https://spine.example.com",
+        author: "getzeny",
+        price: "0",
+        price_currency: "USD",
+    })
+    assert app_ld.contains("\"@type\":\"SoftwareApplication\"")
+    assert app_ld.contains("\\u003c/script\\u003e")
+    assert !app_ld.contains("</script><script>")
+    assert app_ld.contains("\"priceCurrency\":\"USD\"")
+
+    let art_ld = render_json_ld_article(ArticleJsonLd {
+        headline: "Why Single Binaries Win",
+        description: "Fast startup and low memory footprint.",
+        url: "https://spine.example.com/blog/single-binaries",
+        author: "Henry",
+        date_published: "2026-12-28",
+        date_modified: "2026-12-28",
+        publisher: "Spine",
+    })
+    assert art_ld.contains("\"@type\":\"Article\"")
+    assert art_ld.contains("\"dateModified\":\"2026-12-28\"")
+    assert art_ld.contains("\"publisher\":{\"@type\":\"Organization\",\"name\":\"Spine\"}")
+}
+
+test "audit_page_seo passes clean page and reports structured findings for defects" {
+    let good = audit_page_seo(SeoPageInput {
+        title: "Spine — Full-Stack Blood Framework",
+        description: "Build fast single-binary sites, SaaS tools, and desktop apps in pure Blood with zero Node bloat.",
+        canonical_url: "https://spine.example.com/",
+        og_title: "Spine — Full-Stack Blood Framework",
+        og_description: "Single-binary full-stack Blood framework.",
+        og_image: "https://spine.example.com/og.png",
+        robots: "index,follow",
+        html: "<main><h1>Spine Framework</h1><img src=\"/hero.png\" alt=\"Spine dashboard\"/></main>",
+    })
+    assert good.ok
+    assert good.error_count == 0u64
+    assert good.warning_count == 0u64
+    assert good.score == 100u64
+    assert good.findings.is_empty()
+
+    let bad = audit_page_seo(SeoPageInput {
+        title: "",
+        description: "Too short",
+        canonical_url: "/relative-only",
+        og_title: "",
+        og_description: "",
+        og_image: "javascript:evil()",
+        robots: "noindex,nofollow",
+        html: "<main><h2>No H1</h2><img src=\"/a.png\"><img src=\"/b.png\" alt=\"ok\"></main>",
+    })
+    assert !bad.ok
+    assert bad.error_count >= 4u64
+    assert bad.warning_count >= 3u64
+    assert bad.score < 50u64
+    let saw_h1 = false
+    let saw_img = false
+    let saw_canonical = false
+    for f in bad.findings {
+        assert !f.violation.is_empty()
+        assert !f.why.is_empty()
+        assert !f.fix.is_empty()
+        if f.code == "seo.h1.missing" { saw_h1 = true }
+        if f.code == "seo.img.missing_alt" { saw_img = true }
+        if f.code == "seo.canonical.invalid" { saw_canonical = true }
+    }
+    assert saw_h1
+    assert saw_img
+    assert saw_canonical
+}
+
+test "attack: audit_page_seo catches data-alt spoofing on img tags without real alt attribute" {
+    let spoof = audit_page_seo(SeoPageInput {
+        title: "Spine Accessibility Audit Page",
+        description: "Verify that data-alt or custom attributes cannot bypass WCAG missing alt detection.",
+        canonical_url: "https://spine.example.com/a11y",
+        og_title: "Spine A11y",
+        og_description: "WCAG check",
+        robots: "index,follow",
+        html: "<main><H1>Heading</H1><IMG src=\"/hero.png\" data-alt=\"spoofed\" xalt=\"fake\"></main>",
+    })
+    assert !spoof.ok
+    assert spoof.error_count == 1u64
+    assert spoof.findings[0u64].code == "seo.img.missing_alt"
+}
+
+test "seo kit re-exports bloodui.site render_rss_xml, render_atom_feed, and escape_xml" {
+    assert escape_xml("Tom & Jerry <\"quotes\"> 'ok'") == "Tom &amp; Jerry &lt;&quot;quotes&quot;&gt; &apos;ok&apos;"
+
+    let ch = bloodui.site.RssChannel {
+        title: "Indy & Creators <Blog>",
+        link: "https://indy.example.com",
+        description: "Creator notes & essays",
+        language: "en",
+        last_build_date_iso: "2026-12-28",
+        self_url: "https://indy.example.com/rss.xml",
+    }
+    let items: Vec<bloodui.site.RssItem> = [
+        bloodui.site.RssItem {
+            title: "First <Post> & Notes",
+            link: "https://indy.example.com/blog/first",
+            guid: "https://indy.example.com/blog/first",
+            pub_date_iso: "2026-12-28",
+            description: "Plain summary with <tag> & \"quotes\".",
+            categories: ["creators"],
+        },
+        bloodui.site.RssItem {
+            title: "Unsafe Link",
+            link: "javascript:alert(1)",
+            description: "Should not leak javascript scheme.",
+        },
+    ]
+
+    let rss = render_rss_xml(ch, items.view_of())
+    assert rss.contains("<rss version=\"2.0\"")
+    assert rss.contains("Indy &amp; Creators &lt;Blog&gt;")
+    assert rss.contains("First &lt;Post&gt; &amp; Notes")
+    assert rss.contains("https://indy.example.com/blog/first")
+    assert !rss.contains("javascript:")
+
+    let atom = render_atom_feed(ch, items.view_of())
+    assert atom.contains("<feed xmlns=\"http://www.w3.org/2005/Atom\"")
+    assert atom.contains("First &lt;Post&gt; &amp; Notes")
+    assert !atom.contains("javascript:")
+}
+
+priv fn old_is_absolute_http_url(url: str) -> bool {
+    let low = url.trim().lower()
+    (low.starts_with("https://") && low.len() > 8u64)
+        || (low.starts_with("http://") && low.len() > 7u64)
+}
+
+priv fn old_robots_has_noindex(robots: str) -> bool {
+    let low = robots.trim().lower()
+    !low.is_empty() && low.contains("noindex")
+}
+
+priv fn old_two_pass_html_counts(html: str) -> (u64, u64) {
+    let raw: [u8] = html
+    let n = raw.len()
+    let h1: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if raw[i] == 60u8
+            && seo_ascii_lower(raw[i + 1u64]) == 104u8
+            && raw[i + 2u64] == 49u8
+            && is_tag_delim(raw[i + 3u64])
+        {
+            h1 += 1u64
+            i += 3u64
+        } else {
+            i += 1u64
+        }
+    }
+    let missing: u64 = 0u64
+    let j: u64 = 0u64
+    while j + 4u64 < n {
+        let is_img = raw[j] == 60u8
+            && seo_ascii_lower(raw[j + 1u64]) == 105u8
+            && seo_ascii_lower(raw[j + 2u64]) == 109u8
+            && seo_ascii_lower(raw[j + 3u64]) == 103u8
+            && is_tag_delim(raw[j + 4u64])
+        if is_img {
+            let end = find_tag_end(raw, j + 4u64)
+            if !tag_has_alt_attr(raw, j + 4u64, end) {
+                missing += 1u64
+            }
+            j = if end < n { end + 1u64 } else { n }
+        } else {
+            j += 1u64
+        }
+    }
+    (h1, missing)
+}
+
+test "bench seo audit R1 zero-alloc URL/robots and R2 single-pass HTML scan A/B" {
+    provide { std.sys.Host } {
+        // Parity checks first
+        assert is_absolute_http_url("  HTTPS://Spine.Example.com/page ") == old_is_absolute_http_url("  HTTPS://Spine.Example.com/page ")
+        assert is_absolute_http_url("http://a") == old_is_absolute_http_url("http://a")
+        assert is_absolute_http_url("https://") == old_is_absolute_http_url("https://")
+        assert contains_ascii_ci("index, NOINDEX, follow", "noindex") == old_robots_has_noindex("index, NOINDEX, follow")
+        assert contains_ascii_ci("index, follow", "noindex") == old_robots_has_noindex("index, follow")
+
+        // R1 interleaved A/B: URL + robots check (zero-alloc vs .lower())
+        let r1_iters = 5_000u64
+        let r1_old: Vec<u64> = []
+        let r1_new: Vec<u64> = []
+        let t = 0u64
+        while t < 5u64 {
+            let acc: u64 = 0u64
+            let a0 = std.sys.Clock.now()
+            let i = 0u64
+            while i < r1_iters {
+                if old_is_absolute_http_url("https://spine.example.com/docs/guides/getting-started") { acc += 1u64 }
+                if old_robots_has_noindex("index, follow, max-snippet:-1, max-image-preview:large") { acc += 1u64 }
+                i += 1u64
+            }
+            let d_old = (std.sys.Clock.now() - a0) / r1_iters
+            let b0 = std.sys.Clock.now()
+            let j = 0u64
+            while j < r1_iters {
+                if is_absolute_http_url("https://spine.example.com/docs/guides/getting-started") { acc += 1u64 }
+                if contains_ascii_ci("index, follow, max-snippet:-1, max-image-preview:large", "noindex") { acc += 1u64 }
+                j += 1u64
+            }
+            let d_new = (std.sys.Clock.now() - b0) / r1_iters
+            assert acc > 0u64
+            r1_old.push(d_old)
+            r1_new.push(d_new)
+            t += 1u64
+        }
+        std.sys.Stdio.eprintln("BENCH_SEO_R1_AB old_ns=${r1_old[0u64]},${r1_old[1u64]},${r1_old[2u64]},${r1_old[3u64]},${r1_old[4u64]} new_ns=${r1_new[0u64]},${r1_new[1u64]},${r1_new[2u64]},${r1_new[3u64]},${r1_new[4u64]}")
+
+        // R2 interleaved A/B: 16 KB HTML document single-pass vs two-pass scan
+        let buf = std.bytes.Bytes.with_capacity(18_000u64)
+        buf.push_str("<main><h1>Spine Framework Documentation</h1>")
+        let k = 0u64
+        while k < 96u64 {
+            buf.push_str("<section><p>Single-binary Blood apps ship fast with deterministic SQLite WAL storage and zero Node runtime overhead.</p><img src=\"/static/pic.png\" alt=\"Illustration\"></section>")
+            k += 1u64
+        }
+        buf.push_str("<img src=\"/static/missing.png\"></main>")
+        let html = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "" }
+        assert scan_html_seo_counts(html) == old_two_pass_html_counts(html)
+        assert scan_html_seo_counts(html) == (1u64, 1u64)
+
+        let r2_iters = 500u64
+        let r2_old: Vec<u64> = []
+        let r2_new: Vec<u64> = []
+        let u = 0u64
+        while u < 5u64 {
+            let acc2: u64 = 0u64
+            let a0 = std.sys.Clock.now()
+            let i = 0u64
+            while i < r2_iters {
+                let (h, m) = old_two_pass_html_counts(html)
+                acc2 += h + m
+                i += 1u64
+            }
+            let d_old = (std.sys.Clock.now() - a0) / r2_iters
+            let b0 = std.sys.Clock.now()
+            let j = 0u64
+            while j < r2_iters {
+                let (h, m) = scan_html_seo_counts(html)
+                acc2 += h + m
+                j += 1u64
+            }
+            let d_new = (std.sys.Clock.now() - b0) / r2_iters
+            assert acc2 > 0u64
+            r2_old.push(d_old)
+            r2_new.push(d_new)
+            u += 1u64
+        }
+        std.sys.Stdio.eprintln("BENCH_SEO_R2_AB old_ns=${r2_old[0u64]},${r2_old[1u64]},${r2_old[2u64]},${r2_old[3u64]},${r2_old[4u64]} new_ns=${r2_new[0u64]},${r2_new[1u64]},${r2_new[2u64]},${r2_new[3u64]},${r2_new[4u64]}")
+    }
+}

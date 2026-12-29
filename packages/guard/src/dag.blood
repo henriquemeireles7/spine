@@ -1,0 +1,459 @@
+/// Strict 5-tier one-way import DAG verifier for Spine applications and packages.
+/// Enforces: Contracts(0) -> Domain(1) -> Data(2) -> Surfaces(3) -> App(4), plus Generated,
+/// zero cycles (3-color DFS), zero cross-surface sibling imports, zero Live wiring outside App,
+/// and zero host capabilities in Contracts/Domain.
+namespace getzeny.guard
+
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    Contracts,
+    Domain,
+    Data,
+    Surfaces,
+    App,
+    Generated,
+}
+
+/// Returns numeric tier order (0..4 for core tiers, 2 for Generated).
+pub fn tier_rank(t: Tier) -> i32 {
+    match t {
+        .Contracts => 0i32
+        .Domain => 1i32
+        .Data => 2i32
+        .Surfaces => 3i32
+        .App => 4i32
+        .Generated => 2i32
+    }
+}
+
+pub fn tier_name(t: Tier) -> str {
+    match t {
+        .Contracts => "Contracts(0)"
+        .Domain => "Domain(1)"
+        .Data => "Data(2)"
+        .Surfaces => "Surfaces(3)"
+        .App => "App(4)"
+        .Generated => "Generated"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ModuleSpec {
+    pub name: str
+    pub tier: Tier
+    pub surface_group: str = ""
+    pub caps: Vec<str> = []
+    pub source: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ImportEdge {
+    pub from_module: str
+    pub to_module: str
+    pub line: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DagViolation {
+    pub rule: str
+    pub from_module: str
+    pub to_module: str
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+@derive(Eq, Show)
+pub struct DagReport {
+    pub ok: bool
+    pub module_count: u64
+    pub edge_count: u64
+    pub violations: Vec<DagViolation>
+}
+
+// ---------------------------------------------------------------------------
+// Source Import & Live-Wiring Parser
+// ---------------------------------------------------------------------------
+
+priv fn dag_skip_quoted(code: str, quote_pos: u64) -> u64 {
+    let n = code.len()
+    let i = quote_pos + 1u64
+    while i < n {
+        let b = code.byte(i)
+        if b == '\\' {
+            i += 2u64
+            continue
+        }
+        if b == '"' {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn dag_strip_line_comment(line: str) -> str {
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == '"' {
+            i = dag_skip_quoted(line, i)
+            continue
+        }
+        if b == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+            return line[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn dag_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+priv fn dag_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn dag_extract_import_target(rest: str) -> str {
+    let trimmed = rest.trim()
+    let end = 0u64
+    while end < trimmed.len() && dag_is_ident_char(trimmed.byte(end)) {
+        end += 1u64
+    }
+    if end == 0u64 { return "" }
+    let out = trimmed[0u64..end].clone()
+    while !out.is_empty() && out.byte(out.len() - 1u64) == '.' {
+        out = out[0u64..(out.len() - 1u64)].clone()
+    }
+    out
+}
+
+priv fn dag_live_cand_at(code: str, i: u64, plen: u64) -> (Option<str>, u64) {
+    let n = code.len()
+    let left_ok = i == 0u64 || !dag_is_ident_char(code.byte(i - 1u64))
+    let j = i + plen
+    while j < n && dag_is_ident_char(code.byte(j)) {
+        j += 1u64
+    }
+    if left_ok {
+        let cand = code[i..j].clone()
+        if cand.ends_with(".Live") && cand.len() > plen + 5u64 {
+            return (.Some(cand), j)
+        }
+    }
+    (.None, j)
+}
+
+priv fn dag_find_live_target(code: str) -> Option<str> {
+    let prefix = "std.sys."
+    let n = code.len()
+    let plen = prefix.len()
+    if n < plen + 6u64 { return .None }
+    let i = 0u64
+    while i < n {
+        if code.byte(i) == '"' {
+            i = dag_skip_quoted(code, i)
+            continue
+        }
+        if i + plen < n && guard_match_exact_at(code, i, prefix) {
+            let (hit, next_i) = dag_live_cand_at(code, i, plen)
+            if hit is .Some(_) { return hit }
+            i = next_i
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn dag_has_edge(edges: [ImportEdge], from_mod: str, to_mod: str) -> bool {
+    for e in edges {
+        if e.from_module == from_mod && e.to_module == to_mod { return true }
+    }
+    false
+}
+
+priv fn dag_push_unique_edge(mut edges: Vec<ImportEdge>, from_mod: str, to_mod: str, line: u64) {
+    if to_mod.is_empty() || dag_has_edge(edges.view_of(), from_mod, to_mod) { return }
+    edges.push(ImportEdge { from_module: from_mod.clone(), to_module: to_mod.clone(), line: line })
+}
+
+priv fn dag_parse_dep_name(trimmed: str) -> str {
+    if !trimmed.starts_with("Dep ") && !trimmed.starts_with("Dep{") { return "" }
+    let marker = "name: \""
+    let n = trimmed.len()
+    let mlen = marker.len()
+    let i = 0u64
+    while i + mlen < n {
+        if guard_match_exact_at(trimmed, i, marker) {
+            let start = i + mlen
+            let end = start
+            while end < n && trimmed.byte(end) != '"' {
+                end += 1u64
+            }
+            return trimmed[start..end].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn dag_match_import_kw(code: str, i: u64) -> u64 {
+    let n = code.len()
+    if i > 0u64 && dag_is_ident_char(code.byte(i - 1u64)) { return 0u64 }
+    if i + 7u64 <= n && guard_match_exact_at(code, i, "import") && dag_is_ws(code.byte(i + 6u64)) {
+        return 6u64
+    }
+    if i + 4u64 <= n && guard_match_exact_at(code, i, "use") && dag_is_ws(code.byte(i + 3u64)) {
+        return 3u64
+    }
+    0u64
+}
+
+priv fn dag_scan_line_imports(
+    module_path: str,
+    code: str,
+    line_no: u64,
+    mut edges: Vec<ImportEdge>,
+) {
+    let n = code.len()
+    let i = 0u64
+    while i < n {
+        if code.byte(i) == '"' {
+            i = dag_skip_quoted(code, i)
+            continue
+        }
+        let kw_len = dag_match_import_kw(code, i)
+        if kw_len > 0u64 {
+            let target = dag_extract_import_target(code[(i + kw_len)..n].clone())
+            dag_push_unique_edge(mut edges, module_path, target, line_no)
+            i += kw_len
+            continue
+        }
+        i += 1u64
+    }
+}
+
+/// Parses Blood source (or package.blood) lines into normalized `ImportEdge` entries.
+/// Recognizes `import <mod>`, `pub import <mod>`, `use <mod>` (including tabs and inline
+/// statements), `Dep { name: "<mod>" }`, and `std.sys.<Service>.Live` wiring references.
+pub fn parse_blood_source_imports(module_path: str, source: str) -> Vec<ImportEdge> {
+    let edges: Vec<ImportEdge> = []
+    let n = source.len()
+    let pos = 0u64
+    let line_no = 1u64
+    while pos < n {
+        let nl = pos
+        while nl < n && source.byte(nl) != '\n' {
+            nl += 1u64
+        }
+        let code = dag_strip_line_comment(source[pos..nl].clone())
+        let trimmed = code.trim()
+        dag_scan_line_imports(module_path, code, line_no, mut edges)
+        let dep = dag_parse_dep_name(trimmed)
+        if !dep.is_empty() {
+            dag_push_unique_edge(mut edges, module_path, dep, line_no)
+        }
+        if dag_find_live_target(code) is .Some(live_ref) {
+            dag_push_unique_edge(mut edges, module_path, live_ref, line_no)
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+        line_no += 1u64
+    }
+    edges
+}
+
+// ---------------------------------------------------------------------------
+// Strict 5-Tier DAG Rule Checks + 3-Color DFS Cycle Detector
+// ---------------------------------------------------------------------------
+
+priv fn dag_find_module(modules: [ModuleSpec], name: str) -> Option<u64> {
+    for i in 0u64..modules.len() {
+        if modules[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dag_is_live_ref(target: str) -> bool {
+    target.starts_with("std.sys.") && target.ends_with(".Live")
+}
+
+priv fn dag_check_module_hygiene(m: ModuleSpec, mut violations: Vec<DagViolation>) {
+    let is_pure_tier = m.tier == .Contracts || m.tier == .Domain
+    if is_pure_tier && !m.caps.is_empty() {
+        violations.push(DagViolation {
+            rule: "TIER_CAPS_FORBIDDEN",
+            from_module: m.name.clone(),
+            to_module: m.caps[0u64].clone(),
+            violation: "Module '${m.name}' in ${tier_name(m.tier)} declares non-empty host capabilities.",
+            why: "Contracts (Tier 0) and Domain (Tier 1) must be 100% pure with caps: [] for deterministic testing and zero-grant reuse.",
+            fix: "Remove host capabilities from '${m.name}' and move I/O effects to Tier 2 (Data) or Tier 4 (App).",
+        })
+    }
+    if m.tier != .App && !m.source.is_empty() {
+        let parsed = parse_blood_source_imports(m.name, m.source)
+        for e in parsed {
+            if dag_is_live_ref(e.to_module) {
+                violations.push(DagViolation {
+                    rule: "LIVE_WIRING_OUTSIDE_APP",
+                    from_module: m.name.clone(),
+                    to_module: e.to_module.clone(),
+                    violation: "Module '${m.name}' (${tier_name(m.tier)}) wires '${e.to_module}' outside Tier 4 (App).",
+                    why: "Only the composition root (Tier 4 App) may bind concrete std.sys.*.Live host providers.",
+                    fix: "Accept capabilities via `needs { ... }` in '${m.name}' and wire Live providers only in Tier 4 App.",
+                })
+            }
+        }
+    }
+}
+
+priv fn dag_check_edge_rules(
+    modules: [ModuleSpec],
+    edge: ImportEdge,
+    mut violations: Vec<DagViolation>,
+) {
+    let .Some(fi) = dag_find_module(modules, edge.from_module) else { return }
+    let from_mod = modules[fi]
+    if dag_is_live_ref(edge.to_module) {
+        if from_mod.tier != .App {
+            violations.push(DagViolation {
+                rule: "LIVE_WIRING_OUTSIDE_APP",
+                from_module: edge.from_module.clone(),
+                to_module: edge.to_module.clone(),
+                violation: "Module '${edge.from_module}' (${tier_name(from_mod.tier)}) wires '${edge.to_module}' outside Tier 4 (App).",
+                why: "Live host capability providers break hermetic tests and external .Git package reuse when wired below Tier 4.",
+                fix: "Move '${edge.to_module}' wiring into Tier 4 (App) entrypoint.",
+            })
+        }
+        return
+    }
+    let .Some(ti) = dag_find_module(modules, edge.to_module) else { return }
+    let to_mod = modules[ti]
+    dag_check_tier_direction(from_mod, to_mod, mut violations)
+    dag_check_cross_surface(from_mod, to_mod, mut violations)
+}
+
+priv fn dag_check_tier_direction(from_mod: ModuleSpec, to_mod: ModuleSpec, mut violations: Vec<DagViolation>) {
+    if (from_mod.tier == .Contracts || from_mod.tier == .Domain) && to_mod.tier == .Generated {
+        violations.push(DagViolation {
+            rule: "GENERATED_IMPORTED_BY_CORE",
+            from_module: from_mod.name.clone(),
+            to_module: to_mod.name.clone(),
+            violation: "Core module '${from_mod.name}' (${tier_name(from_mod.tier)}) imports Generated module '${to_mod.name}'.",
+            why: "Generated code sits between Contracts and Surfaces and must never be imported by Contracts or Domain.",
+            fix: "Define hand-authored types in Contracts/Domain and let Generated modules depend on Contracts instead.",
+        })
+        return
+    }
+    if from_mod.tier == .Generated && (to_mod.tier == .Surfaces || to_mod.tier == .App) {
+        violations.push(DagViolation {
+            rule: "UPWARD_IMPORT",
+            from_module: from_mod.name.clone(),
+            to_module: to_mod.name.clone(),
+            violation: "Generated module '${from_mod.name}' imports higher-tier module '${to_mod.name}' (${tier_name(to_mod.tier)}).",
+            why: "Generated modules may only depend on lower tiers (Contracts/Domain/Data), never Surfaces or App.",
+            fix: "Move shared definitions to Contracts(0) so both Generated and Surfaces can depend downward.",
+        })
+        return
+    }
+    if from_mod.tier != .Generated && to_mod.tier != .Generated && tier_rank(from_mod.tier) < tier_rank(to_mod.tier) {
+        violations.push(DagViolation {
+            rule: "UPWARD_IMPORT",
+            from_module: from_mod.name.clone(),
+            to_module: to_mod.name.clone(),
+            violation: "Upward import from '${from_mod.name}' (${tier_name(from_mod.tier)}) to '${to_mod.name}' (${tier_name(to_mod.tier)}).",
+            why: "Spine enforces a strict one-way DAG where lower tiers never depend on higher tiers.",
+            fix: "Invert the dependency by extracting a shared interface into ${tier_name(from_mod.tier)} or Contracts(0).",
+        })
+    }
+}
+
+priv fn dag_check_cross_surface(from_mod: ModuleSpec, to_mod: ModuleSpec, mut violations: Vec<DagViolation>) {
+    if from_mod.tier != .Surfaces || to_mod.tier != .Surfaces || from_mod.name == to_mod.name {
+        return
+    }
+    let from_grp = if from_mod.surface_group.is_empty() { from_mod.name.clone() } else { from_mod.surface_group.clone() }
+    let to_grp = if to_mod.surface_group.is_empty() { to_mod.name.clone() } else { to_mod.surface_group.clone() }
+    if from_grp != to_grp {
+        violations.push(DagViolation {
+            rule: "CROSS_SURFACE_IMPORT",
+            from_module: from_mod.name.clone(),
+            to_module: to_mod.name.clone(),
+            violation: "Cross-surface import between sibling groups '${from_grp}' (${from_mod.name}) and '${to_grp}' (${to_mod.name}).",
+            why: "Surfaces (Web, CLI, MCP, macOS) must remain independent delivery adapters.",
+            fix: "Extract shared presentation or orchestration logic down into Data(2), Domain(1), or Contracts(0).",
+        })
+    }
+}
+
+priv fn dag_dfs_visit(
+    u: u64,
+    modules: [ModuleSpec],
+    adj: [Vec<u64>],
+    mut color: Vec<u8>,
+    mut stack: Vec<u64>,
+    mut violations: Vec<DagViolation>,
+) {
+    color[u] = 1u8
+    stack.push(u)
+    for v in adj[u] {
+        if color[v] == 1u8 {
+            violations.push(DagViolation {
+                rule: "IMPORT_CYCLE",
+                from_module: modules[u].name.clone(),
+                to_module: modules[v].name.clone(),
+                violation: "Import cycle detected closing edge '${modules[u].name}' -> '${modules[v].name}'.",
+                why: "Cyclic module dependencies break layered compilation, reasoning, and independent testing.",
+                fix: "Break the cycle by extracting shared contracts into a lower tier.",
+            })
+        } else if color[v] == 0u8 {
+            dag_dfs_visit(v, modules, adj, mut color, mut stack, mut violations)
+        }
+    }
+    let _ = try stack.pop()
+    color[u] = 2u8
+}
+
+priv fn dag_detect_cycles(modules: [ModuleSpec], edges: [ImportEdge], mut violations: Vec<DagViolation>) {
+    let n = modules.len()
+    let adj = Vec.with_capacity<Vec<u64>>(n)
+    let color = Vec.with_capacity<u8>(n)
+    for _i in 0u64..n {
+        adj.push([])
+        color.push(0u8)
+    }
+    for e in edges {
+        if dag_find_module(modules, e.from_module) is .Some(u) {
+            if dag_find_module(modules, e.to_module) is .Some(v) {
+                adj[u].push(v)
+            }
+        }
+    }
+    let stack: Vec<u64> = []
+    for i in 0u64..n {
+        if color[i] == 0u8 {
+            dag_dfs_visit(i, modules, adj.view_of(), mut color, mut stack, mut violations)
+        }
+    }
+}
+
+/// Verifies all modules and import edges against the strict 5-tier Spine architecture DAG.
+pub fn check_dag(modules: [ModuleSpec], edges: [ImportEdge]) -> DagReport {
+    let violations: Vec<DagViolation> = []
+    for m in modules {
+        dag_check_module_hygiene(m, mut violations)
+    }
+    for e in edges {
+        dag_check_edge_rules(modules, e, mut violations)
+    }
+    dag_detect_cycles(modules, edges, mut violations)
+    DagReport {
+        ok: violations.is_empty(),
+        module_count: modules.len(),
+        edge_count: edges.len(),
+        violations: violations,
+    }
+}

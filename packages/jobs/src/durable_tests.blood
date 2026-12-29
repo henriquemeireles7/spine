@@ -1,0 +1,120 @@
+namespace getzeny.jobs
+
+test "durable queue bridge supports idempotent enqueue, priority lease, and stale worker fencing" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        assert init_durable_queue(mut db) is .Ok(true)
+
+        let now = 100_000i64
+        let id1 = match enqueue_durable(mut db, bloodkit.queue.JobSpec {
+            id: "djob-low",
+            queue: "renders",
+            kind: "video.export",
+            payload_json: "{\"clip\":1}",
+            idempotency_key: "render:clip-1",
+            priority: 1i64,
+            max_attempts: 2i64,
+        }, now) {
+            .Ok(id) => id
+            .Err(_) => { assert false; return }
+        }
+        assert id1 == "djob-low"
+
+        // Duplicate idempotency_key returns original job id without creating a duplicate.
+        let dup = match enqueue_durable(mut db, bloodkit.queue.JobSpec {
+            id: "djob-dup",
+            queue: "renders",
+            kind: "video.export",
+            payload_json: "{\"clip\":1}",
+            idempotency_key: "render:clip-1",
+            priority: 50i64,
+            max_attempts: 2i64,
+        }, now + 10i64) {
+            .Ok(id) => id
+            .Err(_) => { assert false; return }
+        }
+        assert dup == "djob-low"
+
+        assert enqueue_durable(mut db, bloodkit.queue.JobSpec {
+            id: "djob-high",
+            queue: "renders",
+            kind: "video.export",
+            payload_json: "{\"clip\":2}",
+            priority: 10i64,
+            max_attempts: 2i64,
+        }, now + 20i64) is .Ok("djob-high")
+
+        // Highest priority leased first.
+        let leased = match lease_durable(mut db, "renders", "worker-1", 5_000i64, now + 30i64) {
+            .Ok(.Some(rec)) => rec
+            _ => { assert false; return }
+        }
+        assert leased.id == "djob-high"
+        assert leased.attempts == 1i64
+        assert leased.lease_owner == "worker-1"
+
+        // Stale/wrong worker cannot heartbeat or ack.
+        assert heartbeat_durable(mut db, "djob-high", "worker-other", 5_000i64, now + 100i64) is .Ok(false)
+        assert ack_durable(mut db, "djob-high", "worker-other", "{}", now + 100i64) is .Ok(false)
+        assert heartbeat_durable(mut db, "djob-high", "worker-1", 5_000i64, now + 100i64) is .Ok(true)
+        assert ack_durable(mut db, "djob-high", "worker-1", "{\"ok\":true}", now + 200i64) is .Ok(true)
+
+        let stats = match durable_queue_stats(mut db, "renders") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert stats.done == 1u64 && stats.queued == 1u64 && stats.total == 2u64
+    }
+}
+
+test "durable queue bridge handles backoff retry, crash reclaim, and dead-letter transition" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        assert init_durable_queue(mut db) is .Ok(true)
+
+        let now = 200_000i64
+        assert enqueue_durable(mut db, bloodkit.queue.JobSpec {
+            id: "djob-retry",
+            queue: "sync",
+            kind: "webhook.deliver",
+            max_attempts: 2i64,
+        }, now) is .Ok("djob-retry")
+
+        let first = match lease_durable(mut db, "sync", "w-a", 1_000i64, now) {
+            .Ok(.Some(rec)) => rec
+            _ => { assert false; return }
+        }
+        assert first.attempts == 1i64
+
+        // Fail attempt 1 -> requeued with backoff.
+        assert fail_durable(mut db, "djob-retry", "w-a", "upstream 503", 500i64, now + 100i64) is .Ok("queued")
+        // Not runnable before backoff elapses.
+        assert lease_durable(mut db, "sync", "w-b", 1_000i64, now + 200i64) is .Ok(.None)
+
+        // Lease attempt 2 after backoff, then fail -> dead-lettered.
+        let second = match lease_durable(mut db, "sync", "w-b", 1_000i64, now + 700i64) {
+            .Ok(.Some(rec)) => rec
+            _ => { assert false; return }
+        }
+        assert second.attempts == 2i64
+        assert fail_durable(mut db, "djob-retry", "w-b", "permanent 400", 500i64, now + 800i64) is .Ok("dead")
+
+        // Enqueue another job, let its lease expire, and prove crash-recovery reclaim.
+        assert enqueue_durable(mut db, bloodkit.queue.JobSpec {
+            id: "djob-crash",
+            queue: "sync",
+            kind: "webhook.deliver",
+            max_attempts: 3i64,
+        }, now + 900i64) is .Ok("djob-crash")
+        assert lease_durable(mut db, "sync", "w-crashed", 1_000i64, now + 900i64) is .Ok(.Some(_))
+        assert reclaim_durable_expired(mut db, "sync", now + 2_500i64) is .Ok(1u64)
+
+        let stats = match durable_queue_stats(mut db, "sync") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert stats.dead == 1u64 && stats.queued == 1u64 && stats.leased == 0u64
+    }
+}

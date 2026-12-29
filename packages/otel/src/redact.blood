@@ -1,0 +1,607 @@
+namespace getzeny.otel
+
+// Bitmask over ASCII 64..127 for trigger bytes:
+// @(64), A(65), B(66), C(67), E(69), P(80), S(83), T(84),
+// a(97), b(98), c(99), e(101), g(103), p(112), r(114), s(115), t(116), w(119), x(120)
+priv const REDACT_HI_MASK: u64 = 0x019D_00AE_0019_002Fu64
+
+@inline(always)
+@overflow(wrap)
+priv fn is_ascii_digit(b: u8) -> bool {
+    (b - 48u8) < 10u8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_ascii_alpha(b: u8) -> bool {
+    ((b | 32u8) - 97u8) < 26u8
+}
+
+@inline(always)
+priv fn is_num_body_byte(b: u8) -> bool {
+    b < 64u8 && ((1u64 << b.to_u64()) & NUM_BODY_LO_MASK) != 0u64
+}
+
+@inline(always)
+priv fn is_phone_sep(b: u8) -> bool {
+    b < 64u8 && ((1u64 << b.to_u64()) & PHONE_SEP_LO_MASK) != 0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn maybe_redact_lo(raw: [u8], i: u64, n: u64, b: u8) -> bool {
+    if ((1u64 << b.to_u64()) & REDACT_LO_MASK) == 0u64 {
+        return false
+    }
+    if (b - 48u8) < 10u8 {
+        return i + 9u64 < n
+            && is_num_body_byte(raw[i + 1u64])
+            && is_num_body_byte(raw[i + 5u64])
+            && is_num_body_byte(raw[i + 9u64])
+    }
+    if b == 45u8 {
+        return n >= 27u64 && i + 11u64 <= n && raw[i + 1u64] == 45u8 && raw[i + 2u64] == 45u8
+    }
+    if i + 10u64 >= n {
+        return false
+    }
+    let b1 = raw[i + 1u64]
+    if b == 40u8 {
+        return is_ascii_digit(b1) && is_num_body_byte(raw[i + 5u64]) && is_num_body_byte(raw[i + 10u64])
+    }
+    let plus_ok = is_ascii_digit(b1) || (b1 == 40u8 && is_ascii_digit(raw[i + 2u64]))
+    plus_ok && is_num_body_byte(raw[i + 5u64]) && is_num_body_byte(raw[i + 10u64])
+}
+
+@inline(always)
+priv fn maybe_redact_kv_or_prefix(b: u8, b1: u8) -> bool {
+    let lb = b | 32u8
+    let lb1 = b1 | 32u8
+    if lb == 115u8 { return (b == 115u8 && (b1 == 107u8 || b1 == 104u8)) || lb1 == 101u8 }
+    if lb == 97u8 { return (b == 65u8 && (b1 == 73u8 || b1 == 75u8)) || lb1 == 112u8 || lb1 == 117u8 || lb1 == 99u8 }
+    if lb == 112u8 { return lb1 == 97u8 || lb1 == 114u8 || (b == 112u8 && (b1 == 107u8 || b1 == 105u8)) }
+    if lb == 116u8 || lb == 99u8 { return lb1 == 111u8 }
+    if lb == 98u8 { return lb1 == 101u8 || lb1 == 97u8 }
+    if b == 114u8 { return b1 == 107u8 }
+    if b == 119u8 { return b1 == 104u8 }
+    if b == 103u8 { return b1 == 104u8 || b1 == 105u8 || b1 == 122u8 }
+    b == 120u8 && b1 == 111u8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn maybe_redact_at(raw: [u8], i: u64, n: u64, b: u8) -> bool {
+    if b < 64u8 { return maybe_redact_lo(raw, i, n, b) }
+    if b >= 128u8 || ((1u64 << (b - 64u8).to_u64()) & REDACT_HI_MASK) == 0u64 {
+        return false
+    }
+    if b == 64u8 { return true }
+    if b == 69u8 { return i + 15u64 < n && raw[i + 1u64] == 65u8 && raw[i + 2u64] == 65u8 }
+    if b == 101u8 { return i + 12u64 < n && raw[i + 1u64] == 121u8 && raw[i + 2u64] == 74u8 }
+    if i + 3u64 >= n { return false }
+    maybe_redact_kv_or_prefix(b, raw[i + 1u64])
+}
+
+@inline(always)
+priv fn is_token_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8 || b == 43u8 || b == 61u8
+}
+
+@inline(always)
+priv fn is_email_local_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 46u8 || b == 95u8 || b == 45u8 || b == 43u8
+}
+
+@inline(always)
+priv fn is_email_domain_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 46u8 || b == 45u8
+}
+
+priv fn matches_bytes(raw: [u8], at: u64, pat: [u8]) -> bool {
+    if at + pat.len() > raw.len() {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < pat.len() {
+        if raw[at + j] != pat[j] {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn matches_ci_bytes(raw: [u8], at: u64, lower_pat: [u8]) -> bool {
+    if at + lower_pat.len() > raw.len() {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < lower_pat.len() {
+        let expected = lower_pat[j]
+        if expected == 32u8 {
+            if raw[at + j] != 32u8 {
+                return false
+            }
+        } else if (raw[at + j] | 32u8) != expected {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn token_boundary_before(raw: [u8], at: u64) -> bool {
+    if at == 0u64 {
+        return true
+    }
+    let prev = raw[at - 1u64]
+    !is_ascii_alpha(prev) && !is_ascii_digit(prev) && prev != 95u8
+}
+
+priv fn scan_token_end(raw: [u8], start: u64) -> u64 {
+    let i = start
+    while i < raw.len() && is_token_char(raw[i]) {
+        i = i + 1u64
+    }
+    i
+}
+
+// Ad identifiers in URLs end at the next path separator.
+priv fn scan_ad_end(raw: [u8], start: u64) -> u64 {
+    let i = start
+    while i < raw.len() && (is_b64url_byte(raw[i]) || raw[i] == 46u8) { i += 1u64 }
+    i
+}
+
+priv fn has_interior_dot(raw: [u8], start: u64, end: u64) -> bool {
+    let j = start
+    while j + 1u64 < end {
+        if raw[j] == 46u8 { return true }
+        j += 1u64
+    }
+    false
+}
+
+priv fn has_secret_segment(raw: [u8], start: u64, end: u64) -> bool {
+    let j = start
+    while j + 8u64 < end {
+        if raw[j] == 95u8 && match_ci_ascii(raw, j, b"_secret_") { return true }
+        j += 1u64
+    }
+    false
+}
+
+priv fn match_ad_token(raw: [u8], at: u64, b: u8, mut pi_no_secret_until: u64) -> u64 {
+    if !token_boundary_before(raw, at) { return 0u64 }
+    if b == 'E' && matches_bytes(raw, at, b"EAA") {
+        let end = scan_ad_end(raw, at + 3u64)
+        return if end >= at + 16u64 { end } else { 0u64 }
+    }
+    if b == 's' && (matches_bytes(raw, at, b"shpat_") || matches_bytes(raw, at, b"shpca_") || matches_bytes(raw, at, b"shpss_")) {
+        let end = scan_ad_end(raw, at + 6u64)
+        return if end >= at + 16u64 { end } else { 0u64 }
+    }
+    if b == 'p' && matches_bytes(raw, at, b"pk_live_") {
+        let end = scan_ad_end(raw, at + 8u64)
+        return if end >= at + 18u64 { end } else { 0u64 }
+    }
+    if b == 'p' && matches_bytes(raw, at, b"pi_") {
+        if at < pi_no_secret_until { return 0u64 }
+        let end = scan_ad_end(raw, at + 3u64)
+        if end >= at + 20u64 && has_secret_segment(raw, at + 3u64, end) { return end }
+        pi_no_secret_until = end
+    }
+    0u64
+}
+
+priv fn match_secret_prefix(raw: [u8], at: u64, b: u8) -> u64 {
+    if !token_boundary_before(raw, at) {
+        return 0u64
+    }
+    if b == 115u8 {
+        if matches_bytes(raw, at, b"sk_") || matches_bytes(raw, at, b"sk-") {
+            return 3u64
+        }
+        if matches_bytes(raw, at, b"sh1.") {
+            return 4u64
+        }
+        return 0u64
+    }
+    if b == 114u8 && matches_bytes(raw, at, b"rk_") {
+        return 3u64
+    }
+    if b == 119u8 && matches_bytes(raw, at, b"whsec_") {
+        return 6u64
+    }
+    if b == 103u8 {
+        if matches_bytes(raw, at, b"gza_") {
+            return 4u64
+        }
+        if matches_bytes(raw, at, b"github_pat_") {
+            return 11u64
+        }
+        if matches_bytes(raw, at, b"ghp_")
+            || matches_bytes(raw, at, b"gho_")
+            || matches_bytes(raw, at, b"ghu_")
+            || matches_bytes(raw, at, b"ghs_")
+            || matches_bytes(raw, at, b"ghr_")
+        {
+            return 4u64
+        }
+        return 0u64
+    }
+    if b == 120u8 && (matches_bytes(raw, at, b"xoxb-") || matches_bytes(raw, at, b"xoxp-")) {
+        return 5u64
+    }
+    if b == 65u8 && (matches_bytes(raw, at, b"AIza") || matches_bytes(raw, at, b"AKIA")) {
+        return 4u64
+    }
+    0u64
+}
+
+priv fn match_auth_header(raw: [u8], at: u64) -> u64 {
+    if !token_boundary_before(raw, at) {
+        return 0u64
+    }
+    if matches_ci_bytes(raw, at, b"bearer ") {
+        return 7u64
+    }
+    if matches_ci_bytes(raw, at, b"basic ") {
+        return 6u64
+    }
+    0u64
+}
+
+priv fn try_match_email_at(raw: [u8], at_pos: u64, min_start: u64) -> (u64, u64) {
+    let local_start = at_pos
+    while local_start > min_start && is_email_local_char(raw[local_start - 1u64]) {
+        local_start = local_start - 1u64
+    }
+    if local_start == at_pos {
+        return (0u64, 0u64)
+    }
+    let dom_start = at_pos + 1u64
+    let j = dom_start
+    let last_dot: u64 = 0u64
+    while j < raw.len() && is_email_domain_char(raw[j]) {
+        if raw[j] == 46u8 {
+            last_dot = j
+        }
+        j = j + 1u64
+    }
+    if last_dot <= dom_start || last_dot + 2u64 >= j {
+        return (0u64, 0u64)
+    }
+    let end = if raw[j - 1u64] == 46u8 { j - 1u64 } else { j }
+    if last_dot >= end || end - last_dot < 3u64 {
+        return (0u64, 0u64)
+    }
+    (local_start, end)
+}
+
+@derive(Copy)
+priv struct RedactHit {
+    found: bool,
+    keep_until: u64,
+    resume_at: u64,
+    kind: u8,
+}
+
+priv fn no_hit() -> RedactHit {
+    RedactHit { found: false, keep_until: 0u64, resume_at: 0u64, kind: 0u8 }
+}
+
+priv fn miss_skip(next_i: u64) -> RedactHit {
+    RedactHit { found: false, keep_until: 0u64, resume_at: next_i, kind: 0u8 }
+}
+
+priv fn is_b64url_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 45u8 || b == 95u8 || b == 61u8
+}
+
+priv fn is_kv_val_byte(b: u8) -> bool {
+    b > 32u8 && b != 34u8 && b != 39u8 && b != 44u8 && b != 59u8 && b != 38u8 && b != 125u8 && b != 93u8
+}
+
+priv fn is_kv_key_boundary_before(raw: [u8], at: u64) -> bool {
+    if at == 0u64 { return true }
+    let prev = raw[at - 1u64]
+    !is_ascii_alpha(prev) && !is_ascii_digit(prev)
+}
+
+priv fn match_ci_ascii(raw: [u8], at: u64, lower_pat: [u8]) -> bool {
+    if at + lower_pat.len() > raw.len() { return false }
+    let j: u64 = 0u64
+    while j < lower_pat.len() {
+        let cur = raw[at + j]
+        let lc = if cur >= 65u8 && cur <= 90u8 { cur + 32u8 } else { cur }
+        if lc != lower_pat[j] { return false }
+        j += 1u64
+    }
+    true
+}
+
+priv fn scan_b64url_run(raw: [u8], start: u64) -> u64 {
+    let i = start
+    while i < raw.len() && is_b64url_byte(raw[i]) { i += 1u64 }
+    i
+}
+
+priv fn try_match_jwt(raw: [u8], at: u64) -> u64 {
+    let n = raw.len()
+    if at + 12u64 >= n || !token_boundary_before(raw, at) { return 0u64 }
+    if raw[at] != 101u8 || raw[at + 1u64] != 121u8 || raw[at + 2u64] != 74u8 { return 0u64 }
+    let end = scan_ad_end(raw, at + 3u64)
+    if end >= at + 24u64 && has_interior_dot(raw, at + 3u64, end) { return end }
+    let seg1_end = scan_b64url_run(raw, at)
+    if seg1_end - at < 6u64 || seg1_end >= n || raw[seg1_end] != 46u8 { return 0u64 }
+    let seg2_start = seg1_end + 1u64
+    let seg2_end = scan_b64url_run(raw, seg2_start)
+    if seg2_end - seg2_start < 4u64 { return 0u64 }
+    if seg2_end < n && raw[seg2_end] == 46u8 {
+        return scan_b64url_run(raw, seg2_end + 1u64)
+    }
+    seg2_end
+}
+
+priv fn match_kv_p_key(raw: [u8], at: u64) -> u64 {
+    if match_ci_ascii(raw, at, b"password") { return 8u64 }
+    if match_ci_ascii(raw, at, b"passwd") { return 6u64 }
+    if match_ci_ascii(raw, at, b"private_key") || match_ci_ascii(raw, at, b"private-key") { return 11u64 }
+    0u64
+}
+
+priv fn match_kv_a_key(raw: [u8], at: u64) -> u64 {
+    if match_ci_ascii(raw, at, b"authorization") { return 13u64 }
+    if match_ci_ascii(raw, at, b"api_key") || match_ci_ascii(raw, at, b"api-key") { return 7u64 }
+    if match_ci_ascii(raw, at, b"apikey") { return 6u64 }
+    if match_ci_ascii(raw, at, b"access_key") || match_ci_ascii(raw, at, b"access-key") { return 10u64 }
+    0u64
+}
+
+priv fn match_sensitive_kv_key(raw: [u8], at: u64, b: u8) -> u64 {
+    if !is_kv_key_boundary_before(raw, at) { return 0u64 }
+    let lb = b | 32u8
+    if lb == 112u8 { return match_kv_p_key(raw, at) }
+    if lb == 97u8 { return match_kv_a_key(raw, at) }
+    if lb == 115u8 && match_ci_ascii(raw, at, b"secret") { return 6u64 }
+    if lb == 116u8 && match_ci_ascii(raw, at, b"token") { return 5u64 }
+    if lb == 99u8 && match_ci_ascii(raw, at, b"cookie") { return 6u64 }
+    0u64
+}
+
+priv fn token_looks_like_kv_pair(raw: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let ch = raw[i]
+        if ch == 58u8 && i + 1u64 == end { return true }
+        if ch == 61u8 && i > start && i + 1u64 < end && raw[i + 1u64] != 61u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn extend_auth_scheme_span(raw: [u8], val_start: u64, first_end: u64) -> u64 {
+    let n = raw.len()
+    let q = first_end
+    if q >= n || raw[q] != 32u8 || token_looks_like_kv_pair(raw, val_start, first_end) {
+        return first_end
+    }
+    while q < n && raw[q] == 32u8 { q += 1u64 }
+    let t2_start = q
+    while q < n && is_kv_val_byte(raw[q]) { q += 1u64 }
+    if q > t2_start && !token_looks_like_kv_pair(raw, t2_start, q) {
+        return q
+    }
+    first_end
+}
+
+priv fn skip_spaces(raw: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < raw.len() && raw[p] == 32u8 { p += 1u64 }
+    p
+}
+
+priv fn scan_escaped_json_val(raw: [u8], start: u64) -> (u64, u64) {
+    let n = raw.len()
+    let p = start
+    while p + 1u64 < n && !(raw[p] == 92u8 && raw[p + 1u64] == 34u8) { p += 1u64 }
+    if p > start { (start, p) } else { (0u64, 0u64) }
+}
+
+priv fn scan_kv_value(raw: [u8], start: u64, esc_json: bool, is_auth: bool) -> (u64, u64) {
+    let n = raw.len()
+    if esc_json && start + 1u64 < n && raw[start] == 92u8 && raw[start + 1u64] == 34u8 {
+        return scan_escaped_json_val(raw, start + 2u64)
+    }
+    if start < n && (raw[start] == 34u8 || raw[start] == 39u8) {
+        let quote_b = raw[start]
+        let p = start + 1u64
+        while p < n && raw[p] != quote_b { p += 1u64 }
+        return if p > start + 1u64 { (start + 1u64, p) } else { (0u64, 0u64) }
+    }
+    // A second pass must consume the closing bracket of our own marker,
+    // without treating the enclosing array's bracket as part of the value.
+    let p = if matches_bytes(raw, start, b"[REDACTED]") { start + 10u64 } else { start }
+    while p < n && is_kv_val_byte(raw[p]) { p += 1u64 }
+    if p <= start { return (0u64, 0u64) }
+    let end = if is_auth { extend_auth_scheme_span(raw, start, p) } else { p }
+    (start, end)
+}
+
+priv fn try_match_kv_value_span(raw: [u8], after_key: u64, is_auth: bool) -> (u64, u64) {
+    let n = raw.len()
+    let p = after_key
+    let esc_json = p + 1u64 < n && raw[p] == 92u8 && raw[p + 1u64] == 34u8
+    if esc_json {
+        p += 2u64
+    } else if p < n && (raw[p] == 34u8 || raw[p] == 39u8) {
+        p += 1u64
+    }
+    p = skip_spaces(raw, p)
+    if p >= n || (raw[p] != 61u8 && raw[p] != 58u8) { return (0u64, 0u64) }
+    let val_pos = skip_spaces(raw, p + 1u64)
+    scan_kv_value(raw, val_pos, esc_json, is_auth)
+}
+
+priv fn probe_auth_or_prefix(raw: [u8], i: u64, b: u8, mut pi_no_secret_until: u64) -> RedactHit {
+    if b == 66u8 || b == 98u8 {
+        let auth_len = match_auth_header(raw, i)
+        if auth_len > 0u64 {
+            let tok_start = skip_spaces(raw, i + auth_len)
+            let tok_end = scan_token_end(raw, tok_start)
+            if tok_end > tok_start {
+                return RedactHit { found: true, keep_until: tok_start, resume_at: tok_end, kind: 1u8 }
+            }
+        }
+        return no_hit()
+    }
+    let ad_end = match_ad_token(raw, i, b, mut pi_no_secret_until)
+    if ad_end > i { return RedactHit { found: true, keep_until: i, resume_at: ad_end, kind: 1u8 } }
+    let sec_len = match_secret_prefix(raw, i, b)
+    if sec_len > 0u64 {
+        let tok_end = scan_token_end(raw, i + sec_len)
+        if tok_end >= i + sec_len + 4u64 {
+            return RedactHit { found: true, keep_until: i, resume_at: tok_end, kind: 1u8 }
+        }
+    }
+    let klen = match_sensitive_kv_key(raw, i, b)
+    if klen > 0u64 {
+        let span = try_match_kv_value_span(raw, i + klen, klen == 13u64)
+        if span.1 > span.0 {
+            return RedactHit { found: true, keep_until: span.0, resume_at: span.1, kind: 1u8 }
+        }
+    }
+    no_hit()
+}
+
+@cold
+priv fn probe_at(raw: [u8], i: u64, b: u8, copied: u64, mut pi_no_secret_until: u64) -> RedactHit {
+    if b == 64u8 {
+        let span = try_match_email_at(raw, i, copied)
+        if span.1 > span.0 {
+            return RedactHit { found: true, keep_until: span.0, resume_at: span.1, kind: 2u8 }
+        }
+        return no_hit()
+    }
+    if b < 64u8 { return probe_numeric_at(raw, i, b) }
+    if b == 101u8 {
+        let jwt_end = try_match_jwt(raw, i)
+        if jwt_end > i {
+            return RedactHit { found: true, keep_until: i, resume_at: jwt_end, kind: 1u8 }
+        }
+        return no_hit()
+    }
+    probe_auth_or_prefix(raw, i, b, mut pi_no_secret_until)
+}
+
+priv fn replacement_for(kind: u8) -> str {
+    if kind == 2u8 {
+        return "[REDACTED_EMAIL]"
+    }
+    if kind == 3u8 {
+        return "[REDACTED_CARD]"
+    }
+    if kind == 4u8 { return "[REDACTED_PHONE]" }
+    "[REDACTED]"
+}
+
+@inline(always)
+priv fn skip_digit_tail(raw: [u8], i: u64, n: u64) -> u64 {
+    let cur = i
+    while cur + 1u64 < n && is_ascii_digit(raw[cur + 1u64]) {
+        cur = cur + 1u64
+    }
+    cur
+}
+
+@cold
+priv fn push_redact_hit(
+    mut out: std.bytes.Bytes,
+    raw: [u8],
+    hit: RedactHit,
+    copied: u64,
+    n: u64,
+    started: bool,
+) {
+    if !started {
+        out = std.bytes.Bytes.with_capacity(n + 16u64)
+    }
+    if hit.keep_until > copied {
+        out.push_bytes(raw[copied..hit.keep_until])
+    }
+    out.push_str(replacement_for(hit.kind))
+}
+
+priv fn finalize_redacted(
+    move out: std.bytes.Bytes,
+    raw: [u8],
+    s: str,
+    copied: u64,
+    n: u64,
+    started: bool,
+    has_pem: bool,
+) -> Option<str> {
+    if !started {
+        return if has_pem { .Some(clot.lib.redact.redact(s)) } else { .None }
+    }
+    if copied < n {
+        out.push_bytes(raw[copied..n])
+    }
+    let res = try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+    if has_pem {
+        return .Some(clot.lib.redact.redact(res))
+    }
+    .Some(res)
+}
+
+priv fn redact_sensitive_if_changed(s: str) -> Option<str> {
+    let raw: [u8] = s
+    let n = raw.len()
+    let out = std.bytes.Bytes.new()
+    let started = false
+    let has_pem = false
+    let copied: u64 = 0u64
+    let pi_no_secret_until: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = raw[i]
+        if !maybe_redact_at(raw, i, n, b) {
+            i = i + 1u64
+            continue
+        }
+        if b == 45u8 {
+            if !has_pem && matches_bytes(raw, i, b"-----BEGIN ") {
+                has_pem = true
+            }
+            i = i + 1u64
+            continue
+        }
+        let hit = probe_at(raw, i, b, copied, mut pi_no_secret_until)
+        if hit.found {
+            push_redact_hit(mut out, raw, hit, copied, n, started)
+            started = true
+            i = hit.resume_at
+            copied = hit.resume_at
+            continue
+        }
+        if hit.resume_at > i { i = hit.resume_at; continue }
+        if is_ascii_digit(b) {
+            i = skip_digit_tail(raw, i, n)
+        }
+        i = i + 1u64
+    }
+
+    finalize_redacted(move out, raw, s, copied, n, started, has_pem)
+}
+
+/// Redacts formatted and tel: phone numbers, ad-platform credentials and API tokens (`sk_`, `sk-`, `rk_`, `whsec_`, `ghp_`, `github_pat_`, `Bearer `,
+/// `Basic `, etc.), email addresses, and 13-19 digit card-like runs before telemetry or
+/// support emission while preserving 13-digit Unix epoch ms timestamps.
+pub fn redact_sensitive(s: str) -> str {
+    match redact_sensitive_if_changed(s) {
+        .Some(clean) => clean
+        .None => s.clone()
+    }
+}

@@ -1,0 +1,368 @@
+namespace getzeny.web_core
+
+// Bug-back proofs: securing a response must keep every field. Before the fix, the security
+// middleware rebuilt the response and dropped file streaming, the SSE cursor and keep-alive,
+// so file downloads through the polled server arrived with an empty body.
+
+test "secure_response keeps every response field and adds headers once" {
+    let base = HttpResponse {
+        status: 206u16,
+        status_text: "Partial Content",
+        content_type: "image/png",
+        body: "txt",
+        body_bytes: [1u8, 255u8, 0u8],
+        extra_headers: "X-Trace: 1\r\n",
+        cache_control: "no-store",
+        is_sse: true,
+        keep_alive: true,
+        body_file: "/tmp/blob.bin",
+        body_file_offset: 7u64,
+        body_file_len: 9u64,
+        sse_stream_key: "job-9",
+        sse_cursor: 4u64,
+    }
+    let out = secure_response(base.clone(), default_security_policy())
+    assert out.status == 206u16
+    assert out.status_text == "Partial Content"
+    assert out.content_type == "image/png"
+    assert out.body == "txt"
+    assert out.body_bytes.len() == 3u64 && out.body_bytes[1u64] == 255u8
+    assert out.cache_control == "no-store"
+    assert out.is_sse
+    assert out.keep_alive
+    assert out.body_file == "/tmp/blob.bin"
+    assert out.body_file_offset == 7u64
+    assert out.body_file_len == 9u64
+    assert out.sse_stream_key == "job-9"
+    assert out.sse_cursor == 4u64
+    assert out.security_applied
+    assert out.extra_headers.starts_with("X-Trace: 1\r\n")
+    assert out.extra_headers.contains("X-Content-Type-Options: nosniff\r\n")
+    let copied = apply_security_headers(base, default_security_policy())
+    assert copied.body_file == "/tmp/blob.bin" && copied.sse_cursor == 4u64 && copied.keep_alive
+    let twice = secure_response(out, default_security_policy())
+    let marker = "X-Content-Type-Options"
+    assert twice.extra_headers.len() - twice.extra_headers.replace(marker, "").len() == marker.len()
+}
+
+priv fn v4_handler(req: HttpRequest, file_path: str) -> HttpResponse needs { std.sys.Fs } {
+    if req.path == "/file" { return file_response(file_path, "application/octet-stream", get_header(req, "range")) }
+    if req.path == "/late-events" { return sse_stream_response("job-late", 1u64) }
+    error_response(404u16, "nope")
+}
+
+priv fn v4_pull(s: SseStream) -> SseTick {
+    if s.key != "job-late" || s.cursor >= 3u64 { return sse_tick_done() }
+    SseTick { frames: format_sse_frame("progress", "{\"step\":${s.cursor}}"), cursor: s.cursor + 1u64, done: s.cursor + 1u64 >= 3u64 }
+}
+
+test "polled server streams file downloads and resumes SSE from the handler cursor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-v4")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(root, "blob.bin")
+        let total = 48_000u64
+        let data = v3_pattern_bytes(total)
+        let wf = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        let wrote = try { std.sys.Fs.write_all(wf, data.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move wf)?
+        assert wrote
+        let db = open_wal_db(std.path.join(root, "v4.db"))?
+        defer bsqlite.Database.close(move db)
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: bound.1 }
+
+        let c_file = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_file)
+        std.sys.Net.send(c_file, std.bytes.of_str("GET /file HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())?
+        let c_part = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_part)
+        std.sys.Net.send(c_part, std.bytes.of_str("GET /file HTTP/1.1\r\nHost: t\r\nRange: bytes=1000-1999\r\nConnection: close\r\n\r\n").view_of())?
+        let c_sse = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_sse)
+        std.sys.Net.send(c_sse, std.bytes.of_str("GET /late-events HTTP/1.1\r\nHost: t\r\n\r\n").view_of())?
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: bound.1,
+            read_timeout_ms: 2_000i64,
+            idle_max_ms: 2_000i64,
+            max_requests: 3u64,
+            sse_tick_ms: 10i64,
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_streaming_db(listener, mut db, cfg, { _hdb, req => v4_handler(req, path) }, { _hdb, s => v4_pull(s) })
+        }
+        assert served == .Ok(3u64)
+
+        let got = v3_recv_all(c_file)?
+        assert v3_text(got).starts_with("HTTP/1.1 200 OK\r\n")
+        assert v3_text(got).contains("Content-Length: 48000\r\n")
+        assert v3_text(got).contains("X-Content-Type-Options: nosniff\r\n")
+        assert v3_body_matches(got, v3_header_end(got), data, 0u64, total)
+
+        let part = v3_recv_all(c_part)?
+        assert v3_text(part).starts_with("HTTP/1.1 206 Partial Content\r\n")
+        assert v3_body_matches(part, v3_header_end(part), data, 1000u64, 1000u64)
+
+        let sse = v3_text(v3_recv_all(c_sse)?)
+        assert sse.contains("text/event-stream")
+        assert !sse.contains("{\"step\":0}")
+        assert sse.contains("event: progress\ndata: {\"step\":1}\n\n")
+        assert sse.contains("event: progress\ndata: {\"step\":2}\n\n")
+    }
+}
+
+// Speed round 2: keep-alive sockets now stay registered with the poller between requests.
+// The risky path is a reply too large for the socket buffer (Read -> Write), followed by the
+// next request on the same connection (Write -> Read). The SSE pull drains the slow client.
+
+priv fn v4_seen(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } {
+    let _ = try db.exec_params("INSERT INTO v4_seen(path) VALUES (?1)", [sql_text(path)])
+}
+
+priv fn v4_ka_handler(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    v4_seen(mut db, req.path)
+    if req.path == "/big" {
+        let body = std.bytes.Bytes.with_capacity(24u64 * 1_048_576u64)
+        for _ in 0u64..(24u64 * 1_048_576u64) { body.push_byte('a') }
+        return HttpResponse { content_type: "application/octet-stream", body_bytes: body.into_vec() }
+    }
+    if req.path == "/events" { return sse_stream_response("drain", 0u64) }
+    json_response(200u16, "{\"n\":2}")
+}
+
+priv fn v4_drain_pull(mut db: bsqlite.Database, s: SseStream, big_raw: i32, port: u16) -> SseTick needs { std.sys.Net, std.sys.Fs } {
+    let fd = std.os.from_raw(big_raw)
+    if s.cursor == 0u64 {
+        try { std.sys.Net.send(fd, std.bytes.of_str("GET /two HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())? } catch { std.sys.IoError { .. } => () }
+    }
+    let scratch = std.bytes.Bytes.with_capacity(1_048_576u64)
+    let seen_two = false
+    loop {
+        scratch.clear()
+        let n = try { std.sys.Net.recv_upto(fd, mut scratch, 1_048_576u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        if std.text.from_utf8_lossy(scratch.view_of()).contains("{\"n\":2}") { seen_two = true }
+    }
+    let _r = std.os.into_raw(move fd)
+    if seen_two {
+        v4_seen(mut db, "client-got-two")
+        return sse_tick_done()
+    }
+    if s.cursor >= 600u64 {
+        // Regression: the follow-up never got served. Unblock the loop with a marker request.
+        let c: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }, .None)?) } catch { std.sys.IoError { .. } => .None }
+        match move c {
+            .Some(cfd) => {
+                try { std.sys.Net.send(cfd, std.bytes.of_str("GET /stuck HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").view_of())? } catch { std.sys.IoError { .. } => () }
+                let _k = std.os.into_raw(move cfd)
+            }
+            .None => ()
+        }
+        return sse_tick_done()
+    }
+    SseTick { cursor: s.cursor + 1u64 }
+}
+
+test "keep-alive socket survives a blocked 24 MB reply and serves the next request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-v4ka")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "ka.db"))?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE v4_seen(path TEXT NOT NULL)")?
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+        let c_big = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_big)
+        std.sys.Net.send(c_big, std.bytes.of_str("GET /big HTTP/1.1\r\nHost: t\r\n\r\n").view_of())?
+        let _nb = std.sys.Net.set_nonblocking(c_big, true)?
+        let big_raw = c_big.borrow().raw_fd()
+        let c_sse = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c_sse)
+        std.sys.Net.send(c_sse, std.bytes.of_str("GET /events HTTP/1.1\r\nHost: t\r\n\r\n").view_of())?
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 2_000i64,
+            idle_max_ms: 5_000i64,
+            max_requests: 3u64,
+            sse_tick_ms: 10i64,
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_streaming_db(listener, mut db, cfg, { mut hdb, req => v4_ka_handler(mut hdb, req) }, { mut hdb, s => v4_drain_pull(mut hdb, s, big_raw, port) })
+        }
+        assert served == .Ok(3u64)
+        let rs = db.query("SELECT group_concat(path, ',') FROM (SELECT path FROM v4_seen ORDER BY rowid)")?
+        let seen = row_str(rs.rows[0u64], 0u64)
+        assert seen.contains("/big")
+        assert seen.contains("/two")
+        assert seen.contains("client-got-two")
+        assert !seen.contains("/stuck")
+    }
+}
+
+test "polled server: HTTP/1.1 pipelined keep-alive serves both requests from one write without blocking" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-pipe")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "pipe.db"))?
+        defer bsqlite.Database.close(move db)
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        // Send TWO pipelined requests in ONE single send() call WITHOUT shutdown_write.
+        let c = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c)
+        let wire = "POST /a HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nhelloGET /b HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+        std.sys.Net.send(c, std.bytes.of_str(wire).view_of())?
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 1_500i64,
+            idle_max_ms: 1_500i64,
+            max_requests: 2u64,
+            keep_alive: true,
+            keep_alive_max: 10u64,
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_listener_db(listener, mut db, cfg, { _hdb, req =>
+                json_response(200u16, "{\"p\":\"${req.path}\",\"b\":\"${req.body}\"}")
+            })
+        }
+        assert served == .Ok(2u64)
+        let resp = v3_text(v3_recv_all(c)?)
+        assert resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp.contains("{\"p\":\"/a\",\"b\":\"hello\"}")
+        assert resp.contains("{\"p\":\"/b\",\"b\":\"\"}")
+        assert resp.ends_with("{\"p\":\"/b\",\"b\":\"\"}")
+    }
+}
+
+test "polled server: one-shot sse_event forces Connection: close and terminates cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-sse1")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "sse1.db"))?
+        defer bsqlite.Database.close(move db)
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        let c = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c)
+        // HTTP/1.1 defaults to keep-alive, but one-shot sse_event omits Content-Length so server MUST close.
+        std.sys.Net.send(c, std.bytes.of_str("GET /ping HTTP/1.1\r\nHost: t\r\n\r\n").view_of())?
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 1_500i64,
+            idle_max_ms: 1_500i64,
+            max_requests: 1u64,
+            keep_alive: true,
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_listener_db(listener, mut db, cfg, { _hdb, _req => sse_event("ping", "{\"n\":1}") })
+        }
+        assert served == .Ok(1u64)
+        let resp = v3_text(v3_recv_all(c)?)
+        assert resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp.contains("Content-Type: text/event-stream; charset=utf-8\r\n")
+        assert !resp.contains("Content-Length:")
+        assert resp.contains("Connection: close\r\n")
+        assert !resp.contains("Connection: keep-alive")
+        assert resp.contains("event: ping\ndata: {\"n\":1}\n\n")
+    }
+}
+
+test "extra_headers rejects non-tchar names and forbidden framing or hop-by-hop headers" {
+    let res = json_response(200u16, "{\"ok\":true}")
+    res.extra_headers = "X-Good-Header: ok\r\nBad Header: nope\r\nX-(Bad): nope\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nKeep-Alive: timeout=999\r\nUpgrade: websocket\r\nX-Trace_1: kept\r\n"
+    let wire = encode_http_headers(res)
+    assert wire.contains("X-Good-Header: ok\r\n")
+    assert wire.contains("X-Trace_1: kept\r\n")
+    assert !wire.contains("Bad Header:")
+    assert !wire.contains("X-(Bad):")
+    assert !wire.contains("Content-Length: 999")
+    assert !wire.contains("Transfer-Encoding:")
+    assert !wire.contains("Keep-Alive: timeout=999")
+    assert !wire.contains("Upgrade: websocket")
+    assert !wire.contains("Connection: keep-alive")
+}
+
+test "body-cap path normalization blocks // and percent-encoded bypasses on polled server" {
+    let caps: Vec<RouteBodyCap> = [RouteBodyCap { prefix: "/api/login", max_bytes: 16u64 }]
+    assert body_cap_for_path(caps.view_of(), "//api/login", 1024u64) == 16u64
+    assert body_cap_for_path(caps.view_of(), "/api/%6cogin", 1024u64) == 16u64
+    assert body_cap_for_path(caps.view_of(), "/api//%6cogin?next=/", 1024u64) == 16u64
+    assert body_cap_for_path(caps.view_of(), "/api/upload/../login", 1024u64) == 16u64
+    assert body_cap_for_path(caps.view_of(), "/api/other", 1024u64) == 1024u64
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wc-capnorm")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "capnorm.db"))?
+        defer bsqlite.Database.close(move db)
+        let bound = bind_tcp_listener("127.0.0.1", 0u16)?
+        let listener = bound.0
+        let port = bound.1
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+
+        let big_body = "01234567890123456789012345678901"
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        std.sys.Net.send(c1, std.bytes.of_str("POST //api/login HTTP/1.1\r\nHost: t\r\nContent-Length: 32\r\n\r\n${big_body}").view_of())?
+        std.sys.Net.shutdown_write(c1)?
+
+        let c2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        std.sys.Net.send(c2, std.bytes.of_str("POST /api/%6cogin HTTP/1.1\r\nHost: t\r\nContent-Length: 32\r\n\r\n${big_body}").view_of())?
+        std.sys.Net.shutdown_write(c2)?
+
+        let c3 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c3)
+        std.sys.Net.send(c3, std.bytes.of_str("POST /api/other HTTP/1.1\r\nHost: t\r\nContent-Length: 32\r\n\r\n${big_body}").view_of())?
+        std.sys.Net.shutdown_write(c3)?
+
+        let cfg = PolledServerConfig {
+            host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 1_500i64,
+            idle_max_ms: 1_500i64,
+            max_requests: 3u64,
+            max_body_bytes: 1024u64,
+            body_caps: [RouteBodyCap { prefix: "/api/login", max_bytes: 16u64 }],
+            security: default_security_policy(),
+        }
+        let served = provide { std.sys.Poll.Live } {
+            serve_polled_listener_db(listener, mut db, cfg, { _hdb, _req => json_response(200u16, "{\"ok\":true}") })
+        }
+        assert served == .Ok(3u64)
+        assert v3_text(v3_recv_all(c1)?).starts_with("HTTP/1.1 413 ")
+        assert v3_text(v3_recv_all(c2)?).starts_with("HTTP/1.1 413 ")
+        assert v3_text(v3_recv_all(c3)?).starts_with("HTTP/1.1 200 OK\r\n")
+    }
+}

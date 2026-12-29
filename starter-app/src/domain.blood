@@ -1,0 +1,138 @@
+// Tier 1 (Domain): pure business rules, MoneyGate spend policy, TenantScope checks,
+// and getzeny.flows blueprint/transition planning. Zero host I/O.
+namespace starter_app
+
+/// Pure decision produced by `evaluate_checkout_policy` before any payment call.
+@derive(Eq, Show)
+pub struct CheckoutDomainDecision {
+    pub allowed: bool
+    pub mode: str
+    pub amount_cents: i64
+    pub money_gated: bool
+    pub dry_run: bool
+    pub approval_token_id: str = ""
+}
+
+/// Pure workflow transition plan derived from a compiled `getzeny.flows` blueprint.
+@derive(Eq, Show)
+pub struct FlowBlueprintPlan {
+    pub blueprint_id: str
+    pub initial_state: str
+    pub default_action: str
+    pub default_role: str
+    pub requires_money_approval: bool
+    pub require_version_match: bool
+}
+
+/// Fail-closed MoneyGate checkout policy:
+/// - Validates non-negative branded `Cents`.
+/// - `"test"` mode runs strictly dry-run with `money_gated = true`.
+/// - Non-test (`"live"`) mode delegates to `getzeny.guard.authorize_spend` and fails closed
+///   unless a matching, within-cap `FounderApprovalToken` is provided.
+pub fn evaluate_checkout_policy(
+    requested_mode: str,
+    amount_cents: i64,
+    approval_token: Option<getzeny.guard.FounderApprovalToken>,
+) -> CheckoutDomainDecision fails { getzeny.guard.SpineError } {
+    let cents = parse_cents(amount_cents)?
+    let mode = requested_mode.trim().lower()
+    if mode.is_empty() || mode == "test" {
+        return CheckoutDomainDecision {
+            allowed: true,
+            mode: "test",
+            amount_cents: cents.as_i64(),
+            money_gated: true,
+            dry_run: true,
+        }
+    }
+    let gate = getzeny.guard.MoneyGate.live_mode()
+    let auth = getzeny.guard.authorize_spend(gate, cents, "checkout.live", approval_token)?
+    CheckoutDomainDecision {
+        allowed: auth.authorized,
+        mode: mode,
+        amount_cents: auth.amount_cents,
+        money_gated: true,
+        dry_run: true,
+        approval_token_id: auth.approval_token_id,
+    }
+}
+
+/// Mints a verified `getzeny.guard.TenantScope` for authenticated tenant-scoped mutations.
+pub fn verify_workspace_tenant_scope(
+    tenant_id: str,
+    actor_id: str,
+    role: str,
+    session_verified: bool,
+) -> getzeny.guard.TenantScope fails { getzeny.guard.SpineError } {
+    getzeny.guard.verify_tenant_scope(tenant_id, actor_id, role, session_verified)?
+}
+
+/// Fails closed with HTTP 403 `CROSS_TENANT_ACCESS` if `target_tenant_id` differs from `scope`.
+pub fn assert_workspace_tenant_access(
+    scope: getzeny.guard.TenantScope,
+    target_tenant_id: str,
+) fails { getzeny.guard.SpineError } {
+    let clean = target_tenant_id.trim()
+    if clean.is_empty() {
+        return
+    }
+    getzeny.guard.TenantScope.assert_row_tenant(scope, clean)?
+}
+
+/// Resolves a canonical `getzeny.flows` blueprint ID (defaulting to an approval/onboarding blueprint).
+pub fn resolve_starter_blueprint_id(requested: str) -> str {
+    let clean = requested.trim()
+    if !clean.is_empty() {
+        if getzeny.flows.get_blueprint(clean) is .Some(_) {
+            return clean
+        }
+    }
+    if getzeny.flows.get_blueprint("collaboration") is .Some(_) {
+        return "collaboration"
+    }
+    let approvals = getzeny.flows.find_blueprints("approval")
+    if !approvals.is_empty() {
+        return approvals[0u64].id.clone()
+    }
+    let ids = getzeny.flows.list_blueprint_ids()
+    if !ids.is_empty() {
+        return ids[0u64].clone()
+    }
+    ""
+}
+
+/// Purely plans the initial role and first valid non-clock action for a `getzeny.flows` blueprint.
+pub fn plan_flow_blueprint(requested_id: str) -> FlowBlueprintPlan fails { getzeny.guard.SpineError } {
+    let bp_id = resolve_starter_blueprint_id(requested_id)
+    let .Some(spec) = getzeny.flows.get_blueprint(bp_id) else {
+        fail make_spine_error(
+            "FLOW_BLUEPRINT_NOT_FOUND",
+            .NotFound,
+            404u16,
+            "Workflow blueprint not found.",
+            "Unknown workflow blueprint '${requested_id}'.",
+            "Only registered bloodflows blueprints may execute state transitions.",
+            "Pass a valid blueprint_id from getzeny.flows.list_blueprint_ids().",
+        )
+    }
+    let base_role = if spec.roles.is_empty() { "admin" } else { spec.roles[0u64].clone() }
+    let picked_action = ""
+    let picked_role = base_role.clone()
+    let needs_money = false
+    for tr in spec.transitions {
+        if tr.from == spec.initial_state && !tr.by_clock && !tr.allowed_roles.is_empty() {
+            picked_action = tr.action.clone()
+            picked_role = tr.allowed_roles[0u64].clone()
+            needs_money = tr.requires_money_approval
+            break
+        }
+    }
+    FlowBlueprintPlan {
+        blueprint_id: spec.id.clone(),
+        initial_state: spec.initial_state.clone(),
+        default_action: picked_action,
+        default_role: picked_role,
+        requires_money_approval: needs_money,
+        require_version_match: spec.policy.require_version_match,
+    }
+}
