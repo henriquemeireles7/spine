@@ -633,8 +633,8 @@ test "attack: checkout blocks userinfo and backslash authority smuggling in redi
         customer_ref: "usr_1",
         plan_code: "pro",
         amount_cents: 1900i64,
-        success_url: "https://app.getzeny.com@evil.example/steal",
-        cancel_url: "https://app.getzeny.com/cancel",
+        success_url: "https://app.getzeny.app@evil.example/steal",
+        cancel_url: "https://app.getzeny.app/cancel",
     }
     let m1 = build_checkout_manifest(cfg, req_at)
     assert !m1.ok && m1.error_code == "INVALID_URLS"
@@ -644,8 +644,8 @@ test "attack: checkout blocks userinfo and backslash authority smuggling in redi
         customer_ref: "usr_1",
         plan_code: "pro",
         amount_cents: 1900i64,
-        success_url: "https://app.getzeny.com\\@evil.example/steal",
-        cancel_url: "https://app.getzeny.com/cancel",
+        success_url: "https://app.getzeny.app\\@evil.example/steal",
+        cancel_url: "https://app.getzeny.app/cancel",
     }
     let m2 = build_checkout_manifest(cfg, req_bs)
     assert !m2.ok && m2.error_code == "INVALID_URLS"

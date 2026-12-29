@@ -20,11 +20,11 @@ test "security policy headers apply strict defaults cors hsts and avoid duplicat
 
     // CORS + HSTS enabled + CRLF injection stripped.
     let custom = SecurityPolicy {
-        cors_origin: "https://app.getzeny.com\r\nX-Evil: 1",
+        cors_origin: "https://app.getzeny.app\r\nX-Evil: 1",
         enable_hsts: true,
     }
     let wire2 = encode_http_response(apply_security_headers(json_response(200u16, "{}"), custom))
-    assert wire2.contains("Access-Control-Allow-Origin: https://app.getzeny.comX-Evil: 1\r\n")
+    assert wire2.contains("Access-Control-Allow-Origin: https://app.getzeny.appX-Evil: 1\r\n")
     assert wire2.contains("Vary: Origin\r\n")
     assert wire2.contains("Strict-Transport-Security: ${DEFAULT_HSTS_VALUE}\r\n")
 }
@@ -34,58 +34,58 @@ test "csrf check_same_origin_mutation blocks cross-site and allows same-origin o
         method: "GET",
         path: "/api/items",
         query: "",
-        host: "app.getzeny.com",
+        host: "app.getzeny.app",
         origin: "https://evil.example",
         headers: [HttpHeader { name: "sec-fetch-site", value: "cross-site" }],
     }
-    assert check_same_origin_mutation(get_cross, "https://app.getzeny.com").is_ok()
+    assert check_same_origin_mutation(get_cross, "https://app.getzeny.app").is_ok()
 
     let post_cross_fetch = HttpRequest {
         method: "POST",
         path: "/api/items",
         query: "",
-        host: "app.getzeny.com",
-        origin: "https://app.getzeny.com",
+        host: "app.getzeny.app",
+        origin: "https://app.getzeny.app",
         headers: [HttpHeader { name: "sec-fetch-site", value: "cross-site" }],
     }
-    assert check_same_origin_mutation(post_cross_fetch, "https://app.getzeny.com") is .Err(r) && r.status == 403u16
+    assert check_same_origin_mutation(post_cross_fetch, "https://app.getzeny.app") is .Err(r) && r.status == 403u16
 
     let post_same_site = HttpRequest {
         method: "DELETE",
         path: "/api/items/1",
         query: "",
-        host: "app.getzeny.com",
+        host: "app.getzeny.app",
         headers: [HttpHeader { name: "sec-fetch-site", value: "same-site" }],
     }
-    assert check_same_origin_mutation(post_same_site, "https://app.getzeny.com") is .Err(r) && r.status == 403u16
+    assert check_same_origin_mutation(post_same_site, "https://app.getzeny.app") is .Err(r) && r.status == 403u16
 
     let post_null_origin = HttpRequest {
         method: "PUT",
         path: "/api/items/1",
         query: "",
-        host: "app.getzeny.com",
+        host: "app.getzeny.app",
         origin: "null",
     }
-    assert check_same_origin_mutation(post_null_origin, "https://app.getzeny.com") is .Err(r) && r.status == 403u16
+    assert check_same_origin_mutation(post_null_origin, "https://app.getzeny.app") is .Err(r) && r.status == 403u16
 
     let post_wrong_origin = HttpRequest {
         method: "PATCH",
         path: "/api/items/1",
         query: "",
-        host: "app.getzeny.com",
+        host: "app.getzeny.app",
         origin: "https://attacker.example",
     }
-    assert check_same_origin_mutation(post_wrong_origin, "https://app.getzeny.com") is .Err(r) && r.status == 403u16
+    assert check_same_origin_mutation(post_wrong_origin, "https://app.getzeny.app") is .Err(r) && r.status == 403u16
 
     let post_ok_allowed = HttpRequest {
         method: "POST",
         path: "/api/items",
         query: "",
-        host: "app.getzeny.com",
-        origin: "https://APP.GETZENY.COM/",
+        host: "app.getzeny.app",
+        origin: "https://APP.GETZENY.APP/",
         headers: [HttpHeader { name: "sec-fetch-site", value: "same-origin" }],
     }
-    assert check_same_origin_mutation(post_ok_allowed, "https://app.getzeny.com").is_ok()
+    assert check_same_origin_mutation(post_ok_allowed, "https://app.getzeny.app").is_ok()
 
     // Fallback to Host when allowed_origin is empty
     let post_ok_host = HttpRequest {
@@ -398,28 +398,28 @@ test "attack: CSRF Referer fallback blocks cross-origin POST when Origin is omit
         method: "POST",
         path: "/api/items",
         query: "",
-        host: "app.getzeny.com",
+        host: "app.getzeny.app",
         headers: [HttpHeader { name: "referer", value: "https://evil.example/phish?x=1" }],
     }
-    assert check_same_origin_mutation(evil_ref, "https://app.getzeny.com") is .Err(r) && r.status == 403u16
+    assert check_same_origin_mutation(evil_ref, "https://app.getzeny.app") is .Err(r) && r.status == 403u16
 
     let bad_ref = HttpRequest {
         method: "POST",
         path: "/api/items",
         query: "",
-        host: "app.getzeny.com",
+        host: "app.getzeny.app",
         headers: [HttpHeader { name: "referer", value: "javascript:alert(1)" }],
     }
-    assert check_same_origin_mutation(bad_ref, "https://app.getzeny.com") is .Err(r2) && r2.status == 403u16
+    assert check_same_origin_mutation(bad_ref, "https://app.getzeny.app") is .Err(r2) && r2.status == 403u16
 
     let good_ref = HttpRequest {
         method: "POST",
         path: "/api/items",
         query: "",
-        host: "app.getzeny.com",
-        headers: [HttpHeader { name: "referer", value: "https://app.getzeny.com/settings/team" }],
+        host: "app.getzeny.app",
+        headers: [HttpHeader { name: "referer", value: "https://app.getzeny.app/settings/team" }],
     }
-    assert check_same_origin_mutation(good_ref, "https://app.getzeny.com").is_ok()
+    assert check_same_origin_mutation(good_ref, "https://app.getzeny.app").is_ok()
 }
 
 test "attack: header-name whitespace smuggling and extra_headers response splitting are blocked" {

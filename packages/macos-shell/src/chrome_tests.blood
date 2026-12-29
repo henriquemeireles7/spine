@@ -96,7 +96,7 @@ test "optional NSStatusBar tray popover and tray-only LSUIElement plist mode" {
     cfg.chrome.tray_symbol = "bolt.horizontal.circle.fill"
     cfg.chrome.tray_popover_width = 420u32
     cfg.chrome.tray_popover_height = 520u32
-    cfg.chrome.updater_feed_url = "https://releases.getzeny.com/studio/appcast.json"
+    cfg.chrome.updater_feed_url = "https://releases.getzeny.app/studio/appcast.json"
 
     let swift = render_flagship_swift_launcher(cfg).ok() ?? ""
     assert swift.contains("NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)")
@@ -113,7 +113,7 @@ test "optional NSStatusBar tray popover and tray-only LSUIElement plist mode" {
     assert plist.contains("<key>NSAppTransportSecurity</key>")
     assert plist.contains("<key>NSAllowsArbitraryLoads</key><false/>")
     assert plist.contains("<key>NSAllowsLocalNetworking</key><true/>")
-    assert plist.contains("<key>SpineUpdateFeedURL</key><string>https://releases.getzeny.com/studio/appcast.json</string>")
+    assert plist.contains("<key>SpineUpdateFeedURL</key><string>https://releases.getzeny.app/studio/appcast.json</string>")
 
     // Non-tray-only bundle omits LSUIElement.
     let regular = sample_flagship_bundle()
@@ -202,7 +202,7 @@ test "attack: chrome config validation rejects bad SF symbols, tray_only without
     assert validate_mac_chrome_config(c3).is_err()
 
     let c4 = default_mac_chrome_config()
-    c4.updater_feed_url = "http://releases.getzeny.com/feed.json"
+    c4.updater_feed_url = "http://releases.getzeny.app/feed.json"
     assert validate_mac_chrome_config(c4).is_err()
 
     let c5 = default_mac_chrome_config()
@@ -323,7 +323,7 @@ test "bundle updater integration and flagship app bundle disk installation" {
 
         let cfg = sample_flagship_bundle()
         cfg.bundle.binary_path = bin_path.clone()
-        cfg.chrome.updater_feed_url = "https://releases.getzeny.com/studio/0.4.0.bin"
+        cfg.chrome.updater_feed_url = "https://releases.getzeny.app/studio/0.4.0.bin"
         cfg.chrome.tray_enabled = true
         cfg.chrome.metal_slot_enabled = true
 

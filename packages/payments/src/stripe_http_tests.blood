@@ -19,8 +19,8 @@ priv fn mk_http_checkout_req() -> CheckoutRequest {
         billing_mode: "subscription",
         amount_cents: 2900i64,
         currency: "USD",
-        success_url: "https://eddy.getzeny.com/welcome?session=ok",
-        cancel_url: "https://eddy.getzeny.com/pricing",
+        success_url: "https://eddy.getzeny.app/welcome?session=ok",
+        cancel_url: "https://eddy.getzeny.app/pricing",
         affiliate_code: "aff_creator_9",
         ad_key: "ad_meta_77",
         trial_days: 7i64,
@@ -35,7 +35,7 @@ test "stripe_http refuses live keys without founder_approval_token across checko
     let cfg_live_key = default_payment_config("eddy")
     cfg_live_key.api_key = live_key.clone()
     assert build_stripe_checkout_http(cfg_live_key, req, true).is_err()
-    assert build_stripe_portal_http(cfg_live_key, "cus_abc123", "https://eddy.getzeny.com/billing", true).is_err()
+    assert build_stripe_portal_http(cfg_live_key, "cus_abc123", "https://eddy.getzeny.app/billing", true).is_err()
     assert build_stripe_connect_transfer_http(cfg_live_key, "acct_123456", 5000i64, "USD", "grp_1", true).is_err()
 
     let cfg_live_mode = PaymentConfig {
@@ -45,7 +45,7 @@ test "stripe_http refuses live keys without founder_approval_token across checko
         founder_approval_token: "",
     }
     assert build_stripe_checkout_http(cfg_live_mode, req, true).is_err()
-    assert build_stripe_portal_http(cfg_live_mode, "cus_abc123", "https://eddy.getzeny.com/billing", true).is_err()
+    assert build_stripe_portal_http(cfg_live_mode, "cus_abc123", "https://eddy.getzeny.app/billing", true).is_err()
     assert build_stripe_connect_transfer_http(cfg_live_mode, "acct_123456", 5000i64, "USD", "grp_1", true).is_err()
 }
 
@@ -97,21 +97,21 @@ test "stripe_http portal strictly validates https return_url and customer_id" {
     let cfg = default_payment_config("eddy")
     cfg.api_key = "${"sk_test_"}portal_key_777"
 
-    let ok_req = match build_stripe_portal_http(cfg, "cus_NffrFeUfNV2Hib", "https://eddy.getzeny.com/account", true) {
+    let ok_req = match build_stripe_portal_http(cfg, "cus_NffrFeUfNV2Hib", "https://eddy.getzeny.app/account", true) {
         .Ok(r) => r
         .Err(_) => { assert false; return }
     }
     assert ok_req.url == "https://api.stripe.com/v1/billing_portal/sessions"
     assert ok_req.body.contains("customer=cus_NffrFeUfNV2Hib")
-    assert ok_req.body.contains("return_url=https%3A%2F%2Feddy.getzeny.com%2Faccount")
+    assert ok_req.body.contains("return_url=https%3A%2F%2Feddy.getzeny.app%2Faccount")
     assert ok_req.idempotency_key.starts_with("idem_portal_")
 
     // Reject plaintext HTTP, SSRF, javascript:, and bad customer IDs
-    assert build_stripe_portal_http(cfg, "cus_123", "http://eddy.getzeny.com/account", true).is_err()
+    assert build_stripe_portal_http(cfg, "cus_123", "http://eddy.getzeny.app/account", true).is_err()
     assert build_stripe_portal_http(cfg, "cus_123", "https://127.0.0.1/account", true).is_err()
     assert build_stripe_portal_http(cfg, "cus_123", "https://169.254.169.254/latest", true).is_err()
     assert build_stripe_portal_http(cfg, "cus_123", "javascript:alert(1)", true).is_err()
-    assert build_stripe_portal_http(cfg, "not_a_cus_id", "https://eddy.getzeny.com/account", true).is_err()
+    assert build_stripe_portal_http(cfg, "not_a_cus_id", "https://eddy.getzeny.app/account", true).is_err()
 }
 
 test "stripe_http connect transfer enforces Four-Stops founder_approval_token lock even in test dry_run" {
@@ -145,7 +145,7 @@ test "stripe_http connect transfer enforces Four-Stops founder_approval_token lo
     // Non-dry-run with empty api_key is rejected fail-closed
     let empty_key_cfg = default_payment_config("eddy")
     assert build_stripe_checkout_http(empty_key_cfg, mk_http_checkout_req(), false).is_err()
-    assert build_stripe_portal_http(empty_key_cfg, "cus_123", "https://eddy.getzeny.com/account", false).is_err()
+    assert build_stripe_portal_http(empty_key_cfg, "cus_123", "https://eddy.getzeny.app/account", false).is_err()
 }
 
 test "attack: stripe_http enforces money_gated and test-mode sk_test_/rk_test_ allowlist" {
@@ -156,23 +156,23 @@ test "attack: stripe_http enforces money_gated and test-mode sk_test_/rk_test_ a
     ungated.money_gated = false
     ungated.api_key = "${"sk_test_"}valid_123"
     assert build_stripe_checkout_http(ungated, req, true).is_err()
-    assert build_stripe_portal_http(ungated, "cus_123", "https://eddy.getzeny.com/account", true).is_err()
+    assert build_stripe_portal_http(ungated, "cus_123", "https://eddy.getzeny.app/account", true).is_err()
     assert build_stripe_connect_transfer_http(ungated, "acct_123", 1000i64, "USD", "grp_1", true).is_err()
 
     // In test mode with dry_run == false, non-test key prefixes (e.g. ek_live_ or arbitrary) are rejected by allowlist.
     let sneaky_cfg = default_payment_config("eddy")
     sneaky_cfg.api_key = "ek_live_sneaky_key_999"
     assert build_stripe_checkout_http(sneaky_cfg, req, false).is_err()
-    assert build_stripe_portal_http(sneaky_cfg, "cus_123", "https://eddy.getzeny.com/account", false).is_err()
+    assert build_stripe_portal_http(sneaky_cfg, "cus_123", "https://eddy.getzeny.app/account", false).is_err()
 
     // Valid sk_test_ and rk_test_ keys pass the allowlist when money_gated == true.
     let sk_cfg = default_payment_config("eddy")
     sk_cfg.api_key = "${"sk_test_"}allowed_non_dry_123"
     assert build_stripe_checkout_http(sk_cfg, req, false).is_ok()
-    assert build_stripe_portal_http(sk_cfg, "cus_123", "https://eddy.getzeny.com/account", false).is_ok()
+    assert build_stripe_portal_http(sk_cfg, "cus_123", "https://eddy.getzeny.app/account", false).is_ok()
 
     let rk_cfg = default_payment_config("eddy")
     rk_cfg.api_key = "${"rk_test_"}allowed_non_dry_456"
     assert build_stripe_checkout_http(rk_cfg, req, false).is_ok()
-    assert build_stripe_portal_http(rk_cfg, "cus_123", "https://eddy.getzeny.com/account", false).is_ok()
+    assert build_stripe_portal_http(rk_cfg, "cus_123", "https://eddy.getzeny.app/account", false).is_ok()
 }

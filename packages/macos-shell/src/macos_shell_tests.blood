@@ -12,10 +12,6 @@ priv fn sample_spec() -> AppBundleSpec {
     }
 }
 
-test "macos_shell package name" {
-    assert package_name() == "getzeny.macos_shell"
-}
-
 test "plist rendering escapes xml and includes url scheme" {
     let spec = sample_spec()
     let plist = render_info_plist(spec)
@@ -118,7 +114,7 @@ test "sha256 verification and atomic update dry-run vs apply" {
             app_name: "Eddy",
             current_version: "0.1.0",
             target_version: "0.2.0",
-            artifact_url: "https://releases.getzeny.com/eddy-0.2.0.bin",
+            artifact_url: "https://releases.getzeny.app/eddy-0.2.0.bin",
             artifact_path: art_path.clone(),
             target_binary_path: tgt_path.clone(),
             expected_sha256: hex.clone(),
@@ -137,7 +133,7 @@ test "sha256 verification and atomic update dry-run vs apply" {
             app_name: "Eddy",
             current_version: "0.1.0",
             target_version: "0.2.0",
-            artifact_url: "https://releases.getzeny.com/eddy-0.2.0.bin",
+            artifact_url: "https://releases.getzeny.app/eddy-0.2.0.bin",
             artifact_path: art_path.clone(),
             target_binary_path: tgt_path.clone(),
             expected_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -149,7 +145,7 @@ test "sha256 verification and atomic update dry-run vs apply" {
             app_name: "Eddy",
             current_version: "0.1.0",
             target_version: "0.2.0",
-            artifact_url: "https://releases.getzeny.com/eddy-0.2.0.bin",
+            artifact_url: "https://releases.getzeny.app/eddy-0.2.0.bin",
             artifact_path: "${dir}/../escape.bin",
             target_binary_path: tgt_path.clone(),
             expected_sha256: hex.clone(),
@@ -173,7 +169,7 @@ test "sha256 verification and atomic update dry-run vs apply" {
             app_name: "Eddy",
             current_version: "0.1.0",
             target_version: "0.2.0",
-            artifact_url: "https://releases.getzeny.com/eddy-0.2.0.bin",
+            artifact_url: "https://releases.getzeny.app/eddy-0.2.0.bin",
             artifact_path: tgt_path.clone(),
             target_binary_path: tgt_path.clone(),
             expected_sha256: hex.clone(),
@@ -189,7 +185,7 @@ test "sha256 verification and atomic update dry-run vs apply" {
             app_name: "Eddy",
             current_version: "0.1.0",
             target_version: "0.2.0",
-            artifact_url: "https://releases.getzeny.com/eddy-0.2.0.bin",
+            artifact_url: "https://releases.getzeny.app/eddy-0.2.0.bin",
             artifact_path: exec_art.clone(),
             target_binary_path: tgt_path.clone(),
             expected_sha256: exec_hex.clone(),
@@ -251,8 +247,8 @@ test "attack: updater rejects SSRF, userinfo, backslash, and empty-host artifact
             "https://0177.0.0.1/eddy.bin",
             "https://0x7f.0.0.1/eddy.bin",
             "https://127.0.0.01/eddy.bin",
-            "https://user:pass@releases.getzeny.com/eddy.bin",
-            "https://releases.getzeny.com\\@evil.example/eddy.bin",
+            "https://user:pass@releases.getzeny.app/eddy.bin",
+            "https://releases.getzeny.app\\@evil.example/eddy.bin",
             "https://",
         ]
         for bad_u in bad_urls {
@@ -270,7 +266,7 @@ test "attack: updater rejects SSRF, userinfo, backslash, and empty-host artifact
 
         // Public edge IPv4 ranges adjacent to RFC 1918 / CGNAT remain allowed.
         let ok_urls: [str] = [
-            "https://releases.getzeny.com/eddy.bin",
+            "https://releases.getzeny.app/eddy.bin",
             "https://172.15.0.1/eddy.bin",
             "https://172.32.0.1/eddy.bin",
             "https://100.63.0.1/eddy.bin",

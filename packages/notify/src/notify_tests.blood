@@ -8,11 +8,11 @@ priv fn mk_email(project_id: str, to_email: str, idem: str) -> EmailMessage {
     EmailMessage {
         project_id: project_id.clone(),
         to_email: to_email.clone(),
-        from_email: "hello@getzeny.com",
+        from_email: "hello@getzeny.app",
         subject: "Welcome to Eddy",
         text_body: "Your workspace is ready.",
         html_body: "<p>Your workspace is ready.</p>",
-        unsubscribe_url: "https://app.getzeny.com/unsub/abc123",
+        unsubscribe_url: "https://app.getzeny.app/unsub/abc123",
         tag: "onboarding",
         idempotency_key: idem.clone(),
     }
@@ -50,7 +50,7 @@ test "build_provider_email_request builds exact Resend and Postmark payloads wit
     assert r_req.idempotency_key == "idem_welcome_1"
     assert find_header(r_req.headers.view_of(), "Authorization") == .Some("Bearer ${p_re}demo_key_12345")
     assert r_req.body.contains("\"to\":[\"alice@example.com\"]")
-    assert r_req.body.contains("\"List-Unsubscribe\":\"<https://app.getzeny.com/unsub/abc123>\"")
+    assert r_req.body.contains("\"List-Unsubscribe\":\"<https://app.getzeny.app/unsub/abc123>\"")
     assert r_req.body.contains("\"List-Unsubscribe-Post\":\"List-Unsubscribe=One-Click\"")
     assert r_req.body.contains("\"project_id\"")
 
@@ -67,7 +67,7 @@ test "build_provider_email_request builds exact Resend and Postmark payloads wit
     assert find_header(pm_req.headers.view_of(), "X-Postmark-Server-Token") == .Some("pm_demo_token_67890")
     assert pm_req.body.contains("\"To\":\"alice@example.com\"")
     assert pm_req.body.contains("\"TextBody\":\"Your workspace is ready.\"")
-    assert pm_req.body.contains("\"Name\":\"List-Unsubscribe\",\"Value\":\"<https://app.getzeny.com/unsub/abc123>\"")
+    assert pm_req.body.contains("\"Name\":\"List-Unsubscribe\",\"Value\":\"<https://app.getzeny.app/unsub/abc123>\"")
     assert pm_req.body.contains("\"Name\":\"List-Unsubscribe-Post\",\"Value\":\"List-Unsubscribe=One-Click\"")
 
     // Live mode without api_key fails closed
@@ -200,7 +200,7 @@ test "hardening: verify_signed_webhook blocks negative ts overflow, conflicting 
 test "attack: notify blocks RFC8058 angle-bracket injection, strict invalid emails, millis ts, and oversized webhook payloads" {
     let cfg = default_email_provider_config("resend")
     let inj = mk_email("eddy", "user@example.com", "k_inj_1")
-    inj.unsubscribe_url = "https://app.getzeny.com/unsub>,<mailto:attacker@evil.example"
+    inj.unsubscribe_url = "https://app.getzeny.app/unsub>,<mailto:attacker@evil.example"
     assert build_provider_email_request(cfg, inj).is_err()
 
     assert !is_valid_email(".leading@example.com")

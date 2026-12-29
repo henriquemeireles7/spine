@@ -1,0 +1,120 @@
+namespace spine.cli
+
+/// Returns true when the standard `NO_COLOR` environment variable is set and non-empty.
+pub fn no_color_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+}
+
+/// Strips ANSI CSI escape sequences from `s` (zero-copy fast path when no ESC byte is present).
+pub fn strip_ansi(s: str) -> str {
+    if !s.contains("\x1b") {
+        return s.clone()
+    }
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 27u8 && i + 1u64 < raw.len() && raw[i + 1u64] == 91u8 {
+            i = i + 2u64
+            while i < raw.len() {
+                let c = raw[i]
+                i = i + 1u64
+                if c >= 64u8 && c <= 126u8 {
+                    break
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Generates shell completion scripts for `bash`, `zsh`, or `fish`.
+pub fn generate_completions(shell: str) -> Option<str> {
+    if shell == "bash" {
+        return .Some("# bash completion for spine\n_spine_completions() {\n  local cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n  local cmds=\"new add dev doctor bench bundle deploy gen check-gen check-dag verify completions help version\"\n  if [[ $${COMP_CWORD} -eq 1 ]]; then\n    COMPREPLY=( $$(compgen -W \"$${cmds}\" -- \"$${cur}\") )\n    return 0\n  fi\n  case \"$${COMP_WORDS[1]}\" in\n    completions) COMPREPLY=( $$(compgen -W \"bash zsh fish\" -- \"$${cur}\") ) ;;\n    new) COMPREPLY=( $$(compgen -W \"--name --out --profile --git-tag --dry-run --force --json\" -- \"$${cur}\") ) ;;\n    add) COMPREPLY=( $$(compgen -W \"ui flows auth pay macos observe contract guard ai media --dir --dry-run --json\" -- \"$${cur}\") ) ;;\n    dev) COMPREPLY=( $$(compgen -W \"--dir --host --port --dry-run --json\" -- \"$${cur}\") ) ;;\n    doctor|check-gen|check-dag) COMPREPLY=( $$(compgen -W \"--dir --json\" -- \"$${cur}\") ) ;;\n    gen) COMPREPLY=( $$(compgen -W \"--dir --contract --out --dry-run --json\" -- \"$${cur}\") ) ;;\n    verify) COMPREPLY=( $$(compgen -W \"--dir --dry-run --json\" -- \"$${cur}\") ) ;;\n    deploy) COMPREPLY=( $$(compgen -W \"--dir --target --host --dry-run --json\" -- \"$${cur}\") ) ;;\n    bundle) COMPREPLY=( $$(compgen -W \"--dir --out --bin --bundle-id --dry-run --json\" -- \"$${cur}\") ) ;;\n  esac\n}\ncomplete -F _spine_completions spine\n")
+    }
+    if shell == "zsh" {
+        return .Some("#compdef spine\n_spine() {\n  local -a commands\n  commands=(\n    'new:Scaffold a new 5-Tier DAG Blood application'\n    'add:Opt into an additional spine module'\n    'dev:Run or preview local development server'\n    'doctor:Inspect manifest, packages, and workspace health'\n    'bench:Run deterministic CLI benchmarks'\n    'bundle:Build or preview macOS .app bundle'\n    'deploy:Preview or run static-edge or bloodserver deploy'\n    'gen:Generate all 8 contract artifacts from app.contract.json'\n    'check-gen:Fail-closed check for generated artifact drift'\n    'check-dag:Verify 5-Tier Strict One-Way DAG imports'\n    'verify:Run doctor + check-dag + check-gen together'\n    'completions:Print shell completions (bash, zsh, fish)'\n    'help:Show CLI help'\n    'version:Print CLI version'\n  )\n  if (( CURRENT == 2 )); then\n    _describe 'command' commands\n    return\n  fi\n  case \"$$words[2]\" in\n    completions) _values 'shell' bash zsh fish ;;\n    add) _values 'module' ui flows auth pay macos observe contract guard ai media ;;\n  esac\n}\ncompdef _spine spine\n")
+    }
+    if shell == "fish" {
+        return .Some("# fish completion for spine\ncomplete -c spine -f\ncomplete -c spine -n '__fish_use_subcommand' -a 'new' -d 'Scaffold a 5-Tier DAG application'\ncomplete -c spine -n '__fish_use_subcommand' -a 'add' -d 'Add a spine module'\ncomplete -c spine -n '__fish_use_subcommand' -a 'dev' -d 'Run local dev server'\ncomplete -c spine -n '__fish_use_subcommand' -a 'doctor' -d 'Inspect workspace health'\ncomplete -c spine -n '__fish_use_subcommand' -a 'bench' -d 'Run CLI benchmarks'\ncomplete -c spine -n '__fish_use_subcommand' -a 'bundle' -d 'Build macOS .app bundle'\ncomplete -c spine -n '__fish_use_subcommand' -a 'deploy' -d 'Plan or run deploy'\ncomplete -c spine -n '__fish_use_subcommand' -a 'gen' -d 'Generate 8 contract artifacts'\ncomplete -c spine -n '__fish_use_subcommand' -a 'check-gen' -d 'Verify zero contract drift'\ncomplete -c spine -n '__fish_use_subcommand' -a 'check-dag' -d 'Verify 5-Tier one-way DAG'\ncomplete -c spine -n '__fish_use_subcommand' -a 'verify' -d 'Run doctor + check-dag + check-gen'\ncomplete -c spine -n '__fish_use_subcommand' -a 'completions' -d 'Print shell completions'\ncomplete -c spine -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'\n")
+    }
+    .None
+}
+
+/// Executes `spine completions <bash|zsh|fish>`.
+pub fn cmd_completions(args: [str]) -> CliOutput {
+    let as_json = getzeny.mcp_kit.has_flag(args, "--json")
+    let pos = extract_positionals(args)
+    if pos.len() < 2u64 {
+        return fail_output(make_cli_error(
+            "missing_shell",
+            "Expected shell name: bash, zsh, or fish",
+            "Run `spine completions bash`, `spine completions zsh`, or `spine completions fish`",
+        ), as_json)
+    }
+    let sh = pos[1u64].trim().lower()
+    match generate_completions(sh) {
+        .Some(script) => {
+            if as_json {
+                let w = std.json.Writer.with_capacity(256u64)
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("shell", sh)
+                w.field_str("script", script)
+                w.end_object()
+                return CliOutput { code: 0u8, body: w.finish() }
+            }
+            CliOutput { code: 0u8, body: script }
+        }
+        .None => fail_output(make_cli_error(
+            "unsupported_shell:${sh}",
+            "Shell '${sh}' is not supported for completions",
+            "Pass one of: bash, zsh, fish",
+        ), as_json)
+    }
+}
+
+test "spine completions supports bash zsh fish and rejects unknown shells" {
+    provide { std.sys.Host } {
+        let b = dispatch_cli(["completions", "bash"])
+        assert b.code == 0u8
+        assert b.body.contains("complete -F _spine_completions spine")
+        assert b.body.contains("check-dag")
+
+        let z = dispatch_cli(["completions", "zsh"])
+        assert z.code == 0u8
+        assert z.body.contains("#compdef spine")
+        assert z.body.contains("compdef _spine spine")
+
+        let f = dispatch_cli(["completions", "fish"])
+        assert f.code == 0u8
+        assert f.body.contains("complete -c spine")
+        assert f.body.contains("bash zsh fish")
+
+        let h = dispatch_cli(["completions", "--help"])
+        assert h.code == 0u8
+        assert h.body.contains("spine completions")
+
+        let bad = dispatch_cli(["completions", "nushell", "--json"])
+        assert bad.code == 2u8
+        assert bad.body.contains("\"violation\":\"unsupported_shell:nushell\"")
+
+        let missing = dispatch_cli(["completions", "--json"])
+        assert missing.code == 2u8
+        assert missing.body.contains("\"violation\":\"missing_shell\"")
+    }
+}
+
+test "spine strip_ansi strips ANSI CSI escape codes cleanly" {
+    assert strip_ansi("spine 1.0.0") == "spine 1.0.0"
+    assert strip_ansi("\x1b[32mok\x1b[0m dag_ok=true") == "ok dag_ok=true"
+    assert strip_ansi("\x1b[1;31merror\x1b[0m") == "error"
+}

@@ -302,8 +302,8 @@ test "v3 revenue attribution: sanitization, checkout attachment, receipt metadat
         billing_mode: "subscription",
         amount_cents: 2900i64,
         currency: "USD",
-        success_url: "https://eddy.getzeny.com/ok",
-        cancel_url: "https://eddy.getzeny.com/cancel",
+        success_url: "https://eddy.getzeny.app/ok",
+        cancel_url: "https://eddy.getzeny.app/cancel",
     }
     let attached = attach_attribution_to_checkout(base_req, dirty)
     assert attached.affiliate_code == "aff_henrique_01DROPTABLE"

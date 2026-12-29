@@ -304,10 +304,10 @@ test "hardening: SSRF blocks 6to4, Teredo, SIIT, RFC8215 NAT64, TEST-NET, home.a
 }
 
 test "attack: SSRF guard blocks angle-bracket and quote injection in outbound URLs" {
-    assert validate_outbound_url("https://app.getzeny.com/unsub>,<mailto:evil@attacker.com", false).is_err()
-    assert validate_outbound_url("https://app.getzeny.com/path?a=\"evil\"", false).is_err()
-    assert validate_outbound_url("https://app.getzeny.com/path?a=<script>", false).is_err()
-    assert validate_outbound_url("https://app.getzeny.com/`whoami`", false).is_err()
+    assert validate_outbound_url("https://app.getzeny.app/unsub>,<mailto:evil@attacker.com", false).is_err()
+    assert validate_outbound_url("https://app.getzeny.app/path?a=\"evil\"", false).is_err()
+    assert validate_outbound_url("https://app.getzeny.app/path?a=<script>", false).is_err()
+    assert validate_outbound_url("https://app.getzeny.app/`whoami`", false).is_err()
 }
 
 test "perf: circuit breaker Map index survives a 5,000-host eviction storm and never drops open circuits while closed hosts exist" {

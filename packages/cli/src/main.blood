@@ -1,7 +1,8 @@
 namespace spine.cli
 
-priv fn write_line(s: str) needs { std.sys.Stdio } {
-    let body = if s.ends_with("\n") { s } else { "${s}\n" }
+priv fn write_line(s: str) needs { std.sys.Stdio, std.sys.Env } {
+    let clean = if no_color_enabled() { strip_ansi(s) } else { s.clone() }
+    let body = if clean.ends_with("\n") { clean } else { "${clean}\n" }
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(body))
 }
 
@@ -18,6 +19,7 @@ pub fn format_global_help(as_json: bool) -> str {
         "check-gen [dir] [--dir PATH] [--json]",
         "check-dag [dir] [--dir PATH] [--json]",
         "verify [dir] [--dir PATH] [--dry-run] [--json]",
+        "completions <bash|zsh|fish> [--json]",
         "help [subcommand]",
     ]
     if as_json {
@@ -73,6 +75,9 @@ priv fn subcommand_usage(sub: str) -> Option<str> {
     }
     if sub == "verify" {
         return .Some("spine verify [dir] [--dir PATH] [--dry-run] [--json]")
+    }
+    if sub == "completions" {
+        return .Some("spine completions <bash|zsh|fish> [--json]")
     }
     .None
 }
@@ -134,10 +139,11 @@ priv fn dispatch_command(cmd: str, args: [str], as_json: bool) -> CliOutput need
     if cmd == "check-gen" { return cmd_check_gen(args) }
     if cmd == "check-dag" { return cmd_check_dag(args) }
     if cmd == "verify" { return cmd_verify(args) }
+    if cmd == "completions" { return cmd_completions(args) }
     fail_output(make_cli_error(
         "unknown_command:${cmd}",
         "Command '${cmd}' is not supported by spine CLI",
-        "Use one of: new, add, dev, doctor, bench, bundle, deploy, gen, check-gen, check-dag, verify, help, version",
+        "Use one of: new, add, dev, doctor, bench, bundle, deploy, gen, check-gen, check-dag, verify, completions, help, version",
     ), as_json)
 }
 

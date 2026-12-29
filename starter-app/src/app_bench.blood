@@ -58,8 +58,8 @@ priv fn bench_storage_payments(cfg: StarterConfig, n: u64) -> (u64, u64) needs {
         customer_ref: "cust_bench",
         plan_code: "pro_monthly",
         amount_cents: 1900i64,
-        success_url: "https://app.getzeny.com/ok",
-        cancel_url: "https://app.getzeny.com/cancel",
+        success_url: "https://app.getzeny.app/ok",
+        cancel_url: "https://app.getzeny.app/cancel",
     }
     let t1 = std.sys.Clock.now()
     let j = 0u64

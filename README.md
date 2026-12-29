@@ -16,9 +16,12 @@
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="docs/INTEGRATIONS.md">Integrations</a> ·
   <a href="#agent-skill">Agent Skill</a> ·
   <a href="#contributing">Contributing</a>
 </p>
+
+<img src="assets/demo-animated.svg" alt="spine animated demo: 5-tier strict one-way DAG composing web-core, sqlite, bloodui, and bloodflows into a single native binary" width="820">
 
 </div>
 
@@ -145,7 +148,8 @@ Pay only for what your product needs. See [FRAMEWORK.md §4](FRAMEWORK.md#4-the-
 
 - **Single fail-closed gate:** Run `blood check && blood test` on the workspace, or `spine verify <app-dir> --json` on any scaffolded app (`doctor` + `check-dag` + `check-gen`).
 - **Read-only previews first:** Always pass `--dry-run --json` on `spine gen`, `spine bundle`, and `spine deploy` before writing files or touching servers.
-- **Machine-readable output:** All verification commands emit single-document JSON with `--json` and exit `0` clean, `1` finding/failure, `2` usage error.
+- **Machine-readable output & Schemas:** All verification commands emit single-document JSON with `--json` and exit `0` clean, `1` finding/failure, `2` usage error. Validate `spine.toml` / `spine.json` fields against [`schemas/manifest.schema.json`](schemas/manifest.schema.json).
+- **Shell Completions & `NO_COLOR=1`:** Run `spine completions <bash|zsh|fish>` for shell tab completions; CLI honors `NO_COLOR=1`. See [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) for Claude Code, Codex, Cursor, GitHub Actions, and sibling repo integrations.
 
 ## Platform & Prerequisites
 
@@ -170,6 +174,8 @@ Pay only for what your product needs. See [FRAMEWORK.md §4](FRAMEWORK.md#4-the-
 | [`packages/`](packages/) | 18 Blood workspace packages implementing the 12 Core Features, `spine` CLI (`packages/cli`), and opt-in `media` slot |
 | [`starter-app/`](starter-app/FEATURES.md) | Complete 5-tier DAG reference app proving all 12 core features end to end |
 | [`examples/`](examples/README.md) | 60-second quickstart walkthrough for `starter-app` and `spine` CLI |
+| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Copy-paste setup for Claude Code, Codex, Cursor, GitHub Actions, shell completions, and sibling repos |
+| [`schemas/manifest.schema.json`](schemas/manifest.schema.json) | Checked-in JSON Schema for `SpineManifest` (`spine.toml` / `spine.json`) |
 | [`skills/spine/SKILL.md`](skills/spine/SKILL.md) | Portable AI agent skill for scaffolding, verifying, and extending `spine` |
 | [`ops/`](ops/README.md) | Hardened VPS hosting templates, WAL SQLite backups, health probes, and atomic deploy scripts |
 | [`FRAMEWORK.md`](FRAMEWORK.md) | Full v1.0 architecture specification, 12 principles, and 6-profile matrix |

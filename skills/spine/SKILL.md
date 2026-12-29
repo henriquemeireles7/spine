@@ -47,7 +47,10 @@ blood build spine.cli.main -o build/spine
 ./build/spine gen /tmp/acme-app --dry-run --json
 ./build/spine gen /tmp/acme-app --json
 ./build/spine verify /tmp/acme-app --json
+./build/spine completions bash
 ```
+
+- **Schemas, Completions & Integrations:** Validate `spine.toml` / `spine.json` fields against [`schemas/manifest.schema.json`](../../schemas/manifest.schema.json). Generate shell completions via `spine completions <bash|zsh|fish>` (honors `NO_COLOR=1`). Copy-paste agent/CI wiring lives in [`docs/INTEGRATIONS.md`](../../docs/INTEGRATIONS.md).
 
 ## Non-Negotiable Layer & Safety Rules
 

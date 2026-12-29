@@ -28,7 +28,7 @@ test "meta and generic HMAC-SHA256 verification accepts valid and rejects forged
 }
 
 test "inbound email parser handles Resend/Postmark/generic payloads, strips quoted chains, blocks injection" {
-    let resend_json = "{\"type\":\"email.received\",\"data\":{\"email_id\":\"em_101\",\"from\":\"Alice Smith <Alice@Example.com>\",\"to\":[\"support@getzeny.com\"],\"subject\":\"Re: Billing question\",\"headers\":{\"In-Reply-To\":\"<msg_orig_1@getzeny.com>\"},\"text\":\"Yes, please switch us to annual.\\r\\n\\r\\n> Old quoted line\\r\\nOn Mon, Dec 28, 2026 at 10:00 AM Support <support@getzeny.com> wrote:\\r\\n> Thanks for reaching out!\",\"timestamp\":1750001000}}"
+    let resend_json = "{\"type\":\"email.received\",\"data\":{\"email_id\":\"em_101\",\"from\":\"Alice Smith <Alice@Example.com>\",\"to\":[\"support@getzeny.app\"],\"subject\":\"Re: Billing question\",\"headers\":{\"In-Reply-To\":\"<msg_orig_1@getzeny.app>\"},\"text\":\"Yes, please switch us to annual.\\r\\n\\r\\n> Old quoted line\\r\\nOn Mon, Dec 28, 2026 at 10:00 AM Support <support@getzeny.app> wrote:\\r\\n> Thanks for reaching out!\",\"timestamp\":1750001000}}"
     let ev = match parse_inbound_email_webhook("eddy", resend_json, 1_750_000_000i64) {
         .Ok(v) => v
         .Err(_) => { assert false; return }
@@ -36,20 +36,20 @@ test "inbound email parser handles Resend/Postmark/generic payloads, strips quot
     assert ev.channel == "email"
     assert ev.provider == "resend"
     assert ev.sender == "alice@example.com"
-    assert ev.recipient == "support@getzeny.com"
+    assert ev.recipient == "support@getzeny.app"
     assert ev.external_id == "em_101"
-    assert ev.in_reply_to == "<msg_orig_1@getzeny.com>"
+    assert ev.in_reply_to == "<msg_orig_1@getzeny.app>"
     assert ev.text == "Yes, please switch us to annual."
     assert ev.timestamp_s == 1_750_001_000i64
 
     // Postmark format with Headers array and wrapped 2-line On ... wrote: + signature
-    let pm_json = "{\"MessageID\":\"pm_202\",\"From\":\"Bob <bob@acme.io>\",\"To\":\"help@getzeny.com\",\"Subject\":\"Re: Setup\",\"Headers\":[{\"Name\":\"In-Reply-To\",\"Value\":\"<pm_root@getzeny.com>\"}],\"TextBody\":\"Line one\\nLine two\\n\\nOn Tue, Dec 29, 2026 at 09:00 AM\\nTeam <help@getzeny.com> wrote:\\n> Previous message\"}"
+    let pm_json = "{\"MessageID\":\"pm_202\",\"From\":\"Bob <bob@acme.io>\",\"To\":\"help@getzeny.app\",\"Subject\":\"Re: Setup\",\"Headers\":[{\"Name\":\"In-Reply-To\",\"Value\":\"<pm_root@getzeny.app>\"}],\"TextBody\":\"Line one\\nLine two\\n\\nOn Tue, Dec 29, 2026 at 09:00 AM\\nTeam <help@getzeny.app> wrote:\\n> Previous message\"}"
     let pm_ev = match parse_inbound_email_webhook("eddy", pm_json, 1_750_002_000i64) {
         .Ok(v) => v
         .Err(_) => { assert false; return }
     }
     assert pm_ev.provider == "postmark"
-    assert pm_ev.in_reply_to == "<pm_root@getzeny.com>"
+    assert pm_ev.in_reply_to == "<pm_root@getzeny.app>"
     assert pm_ev.text == "Line one\nLine two"
 
     // Verified email webhook wrapper rejects forged signature and accepts valid HMAC
@@ -299,9 +299,9 @@ test "freewill CRM event payload builder produces valid redacted JSON and blocks
         channel: "email",
         provider: "resend",
         external_id: "em_999",
-        in_reply_to: "<orig@getzeny.com>",
+        in_reply_to: "<orig@getzeny.app>",
         sender: "buyer@example.com",
-        recipient: "support@getzeny.com",
+        recipient: "support@getzeny.app",
         subject: "Re: API key",
         text: "Oops leaked ${p_sk}1234567890abcdef12345678 in chat",
         raw_text: "raw",
@@ -316,11 +316,11 @@ test "freewill CRM event payload builder produces valid redacted JSON and blocks
     assert schema == "crm.message.v1"
     assert ch == "email"
 
-    let req = match build_freewill_crm_request("https://crm.getzeny.com/", "fw_tok_demo", evt, true) {
+    let req = match build_freewill_crm_request("https://crm.getzeny.app/", "fw_tok_demo", evt, true) {
         .Ok(r) => r
         .Err(_) => { assert false; return }
     }
-    assert req.url == "https://crm.getzeny.com/api/crm/messages"
+    assert req.url == "https://crm.getzeny.app/api/crm/messages"
     assert req.dry_run
 
     // SSRF target blocked
@@ -352,13 +352,13 @@ test "deliverability validators check SPF/DKIM/DMARC, reject +all and >10 lookup
     assert ok_dkim.score == 100i64
 
     // DMARC p=reject with rua= scored 100; p=none warns; invalid policy rejected
-    let ok_dmarc = validate_dmarc_record("v=DMARC1; p=reject; sp=reject; pct=100; rua=mailto:dmarc@getzeny.com")
+    let ok_dmarc = validate_dmarc_record("v=DMARC1; p=reject; sp=reject; pct=100; rua=mailto:dmarc@getzeny.app")
     assert ok_dmarc.valid
     assert ok_dmarc.policy == "reject"
     assert ok_dmarc.score == 100i64
     assert ok_dmarc.warnings.is_empty()
 
-    let none_dmarc = validate_dmarc_record("v=DMARC1; p=none; rua=mailto:dmarc@getzeny.com")
+    let none_dmarc = validate_dmarc_record("v=DMARC1; p=none; rua=mailto:dmarc@getzeny.app")
     assert none_dmarc.valid
     assert none_dmarc.score == 50i64
     assert !none_dmarc.warnings.is_empty()
@@ -371,14 +371,14 @@ test "deliverability validators check SPF/DKIM/DMARC, reject +all and >10 lookup
 
     // Combined report
     let report = evaluate_deliverability(
-        "GetZeny.com",
+        "GetZeny.app",
         "v=spf1 include:_spf.resend.com -all",
         "v=DKIM1; k=ed25519; p=MCowBQYDK2VwAyEAb3F5c2VjdXJlZWRrZXk0NTY3ODkwMTIzNDU2Nzg=",
-        "v=DMARC1; p=reject; rua=mailto:dmarc@getzeny.com",
+        "v=DMARC1; p=reject; rua=mailto:dmarc@getzeny.app",
     )
     assert report.ready
     assert report.score == 100i64
-    assert report.domain == "getzeny.com"
+    assert report.domain == "getzeny.app"
 
     // Warmup ramp curve is monotonically non-decreasing
     assert warmup_daily_limit(0u64) == 0u64
@@ -479,14 +479,14 @@ priv fn median5(mut vals: Vec<u64>) -> u64 {
 test "bench channels webhook parse hmac strip and feedback circuit breaker" {
     provide { std.sys.Host } {
         let email_secret = "bench_email_secret_2026"
-        let email_body = "{\"type\":\"email.received\",\"data\":{\"email_id\":\"em_bench_1\",\"from\":\"Alice Smith <Alice@Example.com>\",\"to\":[\"support@getzeny.com\"],\"subject\":\"Re: Annual plan upgrade\",\"headers\":{\"In-Reply-To\":\"<root_1@getzeny.com>\"},\"text\":\"Sounds great, please upgrade our team to annual!\\r\\nLet us know when the invoice lands.\\r\\n\\r\\nOn Mon, Dec 28, 2026 at 10:00 AM Support <support@getzeny.com> wrote:\\r\\n> Hi Alice, ready to upgrade?\\r\\n> Best,\\r\\n> Team\",\"timestamp\":1750001000}}"
+        let email_body = "{\"type\":\"email.received\",\"data\":{\"email_id\":\"em_bench_1\",\"from\":\"Alice Smith <Alice@Example.com>\",\"to\":[\"support@getzeny.app\"],\"subject\":\"Re: Annual plan upgrade\",\"headers\":{\"In-Reply-To\":\"<root_1@getzeny.app>\"},\"text\":\"Sounds great, please upgrade our team to annual!\\r\\nLet us know when the invoice lands.\\r\\n\\r\\nOn Mon, Dec 28, 2026 at 10:00 AM Support <support@getzeny.app> wrote:\\r\\n> Hi Alice, ready to upgrade?\\r\\n> Best,\\r\\n> Team\",\"timestamp\":1750001000}}"
         let email_sig = sign_meta_signature(email_secret, email_body)
 
         let wa_secret = "bench_wa_secret_2026"
         let wa_body = "{\"object\":\"whatsapp_business_account\",\"entry\":[{\"id\":\"WABA1\",\"changes\":[{\"value\":{\"metadata\":{\"display_phone_number\":\"+15550001111\",\"phone_number_id\":\"987654321\"},\"messages\":[{\"from\":\"15551234567\",\"id\":\"wamid.bench1\",\"timestamp\":\"1750000000\",\"type\":\"text\",\"context\":{\"id\":\"wamid.prev0\"},\"text\":{\"body\":\"Hey, can I upgrade my subscription?\"}}]}}]}]}"
         let wa_sig = sign_meta_signature(wa_secret, wa_body)
 
-        let reply_raw = "Sounds great, please upgrade our team to annual!\r\nLet us know when the invoice lands.\r\n\r\n> Prior quote 1\r\nOn Mon, Dec 28, 2026 at 10:00 AM Support <support@getzeny.com> wrote:\r\n> Hi Alice, ready to upgrade?\r\n> Best,\r\n> Team"
+        let reply_raw = "Sounds great, please upgrade our team to annual!\r\nLet us know when the invoice lands.\r\n\r\n> Prior quote 1\r\nOn Mon, Dec 28, 2026 at 10:00 AM Support <support@getzeny.app> wrote:\r\n> Hi Alice, ready to upgrade?\r\n> Best,\r\n> Team"
 
         let db = open_notify_memory()?
         defer bsqlite.Database.close(move db)

@@ -7,7 +7,7 @@ namespace getzeny.connectors
 test "public TLS fence allows public docs and marketing HTTPS URLs" {
     let allowed: [str] = [
         "https://docs.blood-lang.org/guide/getting-started",
-        "https://getzeny.com/pricing?plan=pro&lang=en",
+        "https://getzeny.app/pricing?plan=pro&lang=en",
         "https://example.org/blog/payload-optimization",
         "https://news.ycombinator.com/item?id=42",
     ]

@@ -105,7 +105,7 @@ priv fn route_magic_link(
     let mail = getzeny.notify.EmailMessage {
         project_id: cfg.project_id.clone(),
         to_email: issued.email_norm.clone(),
-        from_email: "noreply@getzeny.com",
+        from_email: "noreply@getzeny.app",
         subject: "Sign in to ${cfg.app_name}",
         text_body: "Your one-time sign-in code for ${cfg.app_name}: ${issued.raw_token}\nIt expires in ${ttl_s / 60i64} minutes. If you did not ask for it, ignore this email.",
         tag: "auth-magic-link",
@@ -410,7 +410,7 @@ priv fn route_support(
         status: "ok",
         attrs: "ticket=${ticket_id} category=${ticket.category} summary=${ticket.summary}",
     })
-    let push_req = getzeny.connectors.build_freewill_support_push("https://freewill.getzeny.com/mcp", "", mcp_json, true)
+    let push_req = getzeny.connectors.build_freewill_support_push("https://freewill.getzeny.app/mcp", "", mcp_json, true)
     let push_res = getzeny.connectors.execute_outbound(push_req)
     let w = std.json.Writer.with_capacity(mcp_json.len() + span_jsonl.len() + 256u64)
     w.begin_object()

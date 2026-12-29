@@ -19,10 +19,6 @@ priv fn make_5000_words() -> Vec<WordToken> {
     words
 }
 
-test "media package name" {
-    assert package_name() == "getzeny.media"
-}
-
 test "media spec guards lufs upscale and safe paths" {
     assert is_lufs_in_range(-14.0)
     assert is_lufs_in_range(-15.0)

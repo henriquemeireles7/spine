@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spine.getzeny.app/schemas/manifest.schema.json",
+  "title": "Spine Project Manifest (spine.toml / spine.json)",
+  "description": "Machine-readable schema for `SpineManifest` validating a 5-Tier Strict One-Way DAG Spine application manifest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["slug", "name", "profile"],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "spine.manifest.v1",
+      "default": "spine.manifest.v1"
+    },
+    "dag_layout": {
+      "type": "string",
+      "const": "5-tier-one-way-dag.v1",
+      "default": "5-tier-one-way-dag.v1"
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,46}[a-z0-9]$",
+      "minLength": 2,
+      "maxLength": 48,
+      "description": "Lowercase hyphenated application slug (2..48 chars)."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable display name for the application."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$",
+      "default": "0.1.0"
+    },
+    "profile": {
+      "type": "string",
+      "enum": ["site", "tool", "desktop", "saas", "ai", "media"],
+      "description": "Opt-in Spine deployment profile."
+    },
+    "modules": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": ["ui", "flows", "auth", "pay", "macos", "observe", "contract", "guard", "ai", "media"]
+      },
+      "default": []
+    },
+    "deploy_target": {
+      "type": "string",
+      "enum": ["static-edge", "bloodserver"],
+      "default": "bloodserver"
+    },
+    "bundle_id": {
+      "type": "string",
+      "default": "",
+      "description": "Reverse-DNS macOS bundle identifier when using the desktop profile or macos module."
+    },
+    "money_gated": {
+      "type": "boolean",
+      "default": true,
+      "description": "Fail-closed money gate lock; keep true until live billing is explicitly approved."
+    },
+    "git_tag": {
+      "type": "string",
+      "default": "",
+      "description": "Optional pinned Spine release tag used when scaffolding .Git dependencies."
+    }
+  }
+}

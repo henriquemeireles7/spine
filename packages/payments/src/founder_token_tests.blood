@@ -83,8 +83,8 @@ test "security: request_refund refuses token x (cl-c9a7 repro) and a weak matchi
 test "parity: streaming encode_form_pairs matches percent-encoding spec" {
     let body = encode_form_pairs([
         ("mode", "subscription"),
-        ("success_url", "https://eddy.getzeny.com/ok?session=1&plan=pro"),
+        ("success_url", "https://eddy.getzeny.app/ok?session=1&plan=pro"),
         ("line_items[0][quantity]", "1"),
     ])
-    assert body == "mode=subscription&success_url=https%3A%2F%2Feddy.getzeny.com%2Fok%3Fsession%3D1%26plan%3Dpro&line_items%5B0%5D%5Bquantity%5D=1"
+    assert body == "mode=subscription&success_url=https%3A%2F%2Feddy.getzeny.app%2Fok%3Fsession%3D1%26plan%3Dpro&line_items%5B0%5D%5Bquantity%5D=1"
 }

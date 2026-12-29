@@ -155,7 +155,7 @@ pub fn is_sms_help_keyword(text: str) -> bool {
 /// Formats a compliant SMS HELP auto-reply message.
 pub fn build_sms_help_reply(brand_name: str, support_contact: str) -> str {
     let brand = if brand_name.trim().is_empty() { "Support" } else { brand_name.trim() }
-    let contact = if support_contact.trim().is_empty() { "help@getzeny.com" } else { support_contact.trim() }
+    let contact = if support_contact.trim().is_empty() { "help@getzeny.app" } else { support_contact.trim() }
     "${brand}: Help & support at ${contact}. Reply STOP to unsubscribe. Msg & data rates may apply."
 }
 
